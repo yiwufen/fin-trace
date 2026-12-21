@@ -1,0 +1,50 @@
+name: Rollback
+
+# 人工回滚：把指定 tag（已存在于 GHCR）重新部署到服务器。
+# 不经过构建/扫描；仍执行 git pull、compose pull、健康检查与镜像 ID 校验。
+# 失败时不再自动回滚（避免在旧版本之间来回抖动）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "要回滚到的镜像 tag，例如 v1.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: Validate input
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::invalid image tag: $IMAGE_TAG"; exit 1; }
+
+      - name: Rollback on server
+        uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f # v1.2.2
+        env:
+          TAG: ${{ inputs.image_tag }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          timeout: 10m
+          command_timeout: 10m
+          envs: TAG
+          script: |
+            set -euo pipefail
+            cd ~/fin-trace
+            if [ ! -f scripts/deploy.sh ]; then
+              echo "bootstrap: syncing main to fetch scripts/deploy.sh"
+              git pull --ff-only origin main
+            fi
+            bash scripts/deploy.sh --tag "${TAG}" --rollback

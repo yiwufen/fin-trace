@@ -3,25 +3,46 @@
 ## 架构
 
 ```
-GitHub Actions (美国)                       百度服务器 (北京)
-┌─────────────────────────────┐            ┌─────────────────────────┐
-│ 发布: push tag vX.Y.Z 触发   │            │ 运行                    │
-│  1. typecheck               │    SSH     │  1. git pull（同步配置） │
-│  2. docker build (buildx)   │──触发──→   │  2. 写 .env IMAGE_TAG   │
-│  3. push ghcr.io/...:vX.Y.Z │            │  3. compose pull (代理)  │
-│     + :latest               │            │  4. compose up -d       │
-│                             │            │  5. health check        │
-│ 验证: push main / PR        │            │                         │
-│   typecheck + docker build  │            │ 镜像: GHCR public       │
-└─────────────────────────────┘            └─────────────────────────┘
+GitHub Actions (美国)                         百度服务器 (北京)
+┌───────────────────────────────┐            ┌──────────────────────────────┐
+│ 验证: push main / PR           │            │ 运行（edge 入口层 + 应用）     │
+│  typecheck + 单元测试          │            │                              │
+│  docker build（仅验证）        │            │  edge-caddy (~/edge/)        │
+│                               │            │    │ edge-net: fin-trace:3001  │
+│ 发布: push tag vX.Y.Z          │    SSH     │    ▼                         │
+│  tag-on-main 校验              │──触发──→   │  fin-trace (:3001)           │
+│  typecheck + 单元测试          │            │    ├─ /api/health            │
+│  buildx 构建镜像 + SBOM        │            │    └─ data/ (volume)         │
+│  Trivy CRITICAL 扫描           │            │                              │
+│  push ghcr.io/...:vX.Y.Z       │            │  edge-cloudflared            │
+│  bash scripts/deploy.sh        │            │    └─ Cloudflare Tunnel      │
+│    预检→pull→up --wait→健康检查 │            │                              │
+│    失败自动回滚                 │            │ 镜像: GHCR public             │
+└───────────────────────────────┘            └──────────────────────────────┘
 ```
 
 **核心原则**：build once, deploy many —— 镜像只在 CI 构建一次，服务器只拉取运行。**打 tag 即发布**。
 
-- 镜像：`ghcr.io/yiwufen/fin-trace`（GHCR package 为 public，服务器匿名拉取）
+- 镜像：`ghcr.io/yiwufen/fin-trace`（GHCR package 为 public，服务器匿名拉取；带 provenance + SBOM）
 - 服务器 dockerd 走代理（`127.0.0.1:7890`）拉取 ghcr.io
-- **tag 必须打在 main 分支的提交上**（部署时服务器 `git pull origin main` 同步 compose/脚本）
+- **tag 必须打在 main 分支的提交上**（`deploy.yml` 校验 tag commit 是 main 祖先；服务器部署时 `git pull origin main` 同步 compose/脚本）
 - 版本号 `vX.Y.Z`：X 破坏性变更、Y 功能、Z 修复
+- 入口层：Caddy 与 Cloudflare Tunnel 属于独立的 `edge` 项目（`~/edge/`，容器 `edge-caddy` / `edge-cloudflared`），通过 external 网络 `edge-net` 反代 `fin-trace:3001`。fin-trace 只使用 `edge-net`。
+
+## CI/CD 流水线
+
+| Workflow | 触发 | 作用 |
+|----------|------|------|
+| `ci.yml` | push main / PR | 质量门禁：`npm ci` → typecheck → 单元测试 → buildx 镜像构建验证（不推送） |
+| `deploy.yml` | push tag `vX.Y.Z` | 发布：tag-on-main 校验 → 测试 → 构建推送 GHCR（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ Trivy 扫描（应用依赖阻断 / OS 报告）→ SSH 部署 → 健康检查/自动回滚 |
+| `rollback.yml` | 手动 `workflow_dispatch` | 把指定旧 tag 重新部署到服务器（不构建、不扫描） |
+
+发布质量门禁：
+
+- **单元测试**：`npm run test:unit`（`tests/unit/` + `tests/archive-restore.test.ts`，不依赖外部 KG/LLM）
+- **镜像扫描**：Trivy 对应用依赖的 `CRITICAL`（且已有修复）阻断发布；OS 包 `CRITICAL` 仅报告（通过升级基础镜像修复，不阻塞业务发布）
+- **供应链**：所有 GitHub Actions 固定到 commit SHA；镜像带 OCI labels、provenance 与 SBOM
+- **可复现**：`npm ci` 失败即构建失败，不再回退到 `npm install`
 
 ## 初次部署
 
@@ -99,29 +120,65 @@ git checkout main && git pull origin main
 git tag vX.Y.Z main && git push origin vX.Y.Z
 ```
 
-CI 自动完成：typecheck → 构建镜像推 GHCR → SSH 部署该 tag → 健康检查（重试 ~1 分钟）。
+CI 自动完成：
+
+1. 校验 tag commit 在 main 上（否则立即失败）
+2. typecheck + 单元测试
+3. buildx 构建镜像，推送 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
+4. Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
+5. SSH 服务器执行 `bash scripts/deploy.sh --tag vX.Y.Z`
+6. 部署脚本：预检 → `git pull --ff-only` → 写 `.env` → `compose pull` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
+7. 任一步失败：自动回滚到部署前的 tag（仅当旧 tag 也是 `vX.Y.Z`）
 
 **package 可见性**：公开仓库经 Actions 推送的 GHCR package **自动 public**（2026-08-16 v1.0.0 首发实测），服务器匿名拉取，无需手动设置。仅当仓库转为私有后，才需在 GitHub UI 将 package 保持 public（或给服务器配置 ghcr 登录）。
 
 ## 回滚
 
+优先使用 GitHub Actions 的 **Rollback** workflow（`rollback.yml`）：填入旧 tag（如 `v1.2.0`）即可，不重新构建。
+
+手动回滚（等价）：
+
 ```bash
-ssh deployer@182.61.1.77 'cd ~/fin-trace && echo "IMAGE_TAG=vX.Y.旧版" > .env && docker compose pull && docker compose up -d'
+ssh deployer@182.61.1.77 'cd ~/fin-trace && bash scripts/deploy.sh --tag vX.Y.Z --rollback'
 ```
 
-GHCR 保留全部历史 tag。回滚后下一个正常 release 会覆盖 `.env`，无需手动恢复。
+- `--rollback` 表示人工回滚：仍执行 `git pull`、`compose pull`、健康检查与镜像 ID 校验，但失败时不再自动回滚，避免在旧版本之间来回抖动。
+- 健康检查兼容旧镜像：优先 `/api/health`，旧版本没有该端点时回退到 `/`。
+- GHCR 保留全部历史 tag。回滚后下一个正常 release 会覆盖 `.env`，无需手动恢复。
 
 ## 运维
 
 ```bash
-# 查看容器状态 / 日志 / 重启
+# 应用容器状态 / 日志 / 重启
 ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose ps'
 ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose logs -f fin-trace'
 ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose restart fin-trace'
 
 # 当前运行版本
 ssh deployer@182.61.1.77 'cat ~/fin-trace/.env'
+ssh deployer@182.61.1.77 'curl -fsS http://127.0.0.1:3001/api/health'
+
+# 入口层（Caddy 属 edge 项目）
+ssh deployer@182.61.1.77 'docker logs edge-caddy'
+ssh deployer@182.61.1.77 'docker logs edge-cloudflared'
+ssh deployer@182.61.1.77 'docker restart edge-caddy'   # 应用 Caddyfile 变更
+ssh deployer@182.61.1.77 'docker network inspect edge-net'
 ```
+
+`docker network inspect edge-net` 应看到 `fin-trace` / `lura-web` / `edge-caddy` / `edge-cloudflared` 四个成员。
+
+**端口**：compose 只把 3001 绑到 `127.0.0.1`，公网流量一律经 `edge-caddy`（Cloudflare Tunnel）进入；不要改回 `0.0.0.0:3001`。
+
+## 生产加固
+
+- **非 root**：容器以 `node`（uid 1000）运行，与宿主机 `deployer` 的 uid 一致，`data/` 卷可读写
+- **read-only rootfs**：`read_only: true` + `/tmp` tmpfs；`config.json` 以 `:ro` 挂载；运行时只写 `data/`
+- **最小权限**：`cap_drop: [ALL]` + `security_opt: [no-new-privileges:true]` + `pids_limit: 256`
+- **日志轮转**：json-file，单文件 10m × 5，避免磁盘被日志打满
+- **资源限制**：`mem_limit: 1536m`、`mem_reservation: 256m`、`cpus: 1.5`
+- **优雅退出**：应用处理 `SIGTERM`/`SIGINT`，排空空闲连接；SSE 最多保留 15s，compose `stop_grace_period: 30s`
+- **健康检查**：独立 `/api/health`（无需 admin token），返回 `status/version/uptime`；容器 HEALTHCHECK 优先用它，旧镜像回退 `/`
+- **运行时**：`node:22-slim`（Node 22 LTS）；`npm ci --omit=dev`，不回退 `npm install`
 
 ## 数据备份
 
@@ -137,7 +194,9 @@ ssh deployer@182.61.1.77 'tar czf - ~/fin-trace/data' > fin-trace-data-backup-$(
 | 用户 | deployer (uid 1000) |
 | 代理 | 127.0.0.1:7890（dockerd systemd drop-in） |
 | 项目路径 | ~/fin-trace/（compose/配置载体，不再构建） |
-| 镜像 | ghcr.io/yiwufen/fin-trace（public） |
+| 镜像 | ghcr.io/yiwufen/fin-trace（public，provenance/SBOM） |
+| 入口层 | ~/edge/（edge-caddy / edge-cloudflared，external 网络 edge-net） |
+| 域名 | https://fin.yiyiyiwufeng.cn（Caddy → fin-trace:3001） |
 | Admin token | 见服务器 `~/fin-trace/data/settings.json`（**不要写入文档/git**） |
 
 ## Web 前端与账户系统
@@ -145,7 +204,7 @@ ssh deployer@182.61.1.77 'tar czf - ~/fin-trace/data' > fin-trace-data-backup-$(
 - **无独立前端服务**：镜像构建已包含 web 前端（Dockerfile 多阶段构建中执行 `npm run build -w web`），由同一容器托管
 - **账户注册需邀请码**：邀请码在管理后台（`/admin`）维护，存于 `data/settings.json` 的 `web.invite_codes`
 - **用户数据**：`data/users.json`；备份 `data/` 目录即覆盖会话、设置（admin_token/邀请码）、分享令牌与用户
-- **健康检查**：CI 部署后 curl 重试循环（Dockerfile HEALTHCHECK 同源 `/`）
+- **健康检查**：容器 HEALTHCHECK + CI 部署脚本均使用 `/api/health`（旧镜像回退 `/`）
 
 ## 踩坑记录
 
@@ -155,7 +214,24 @@ pull 走 dockerd 代理（systemd drop-in）。失败时依次检查：`systemct
 
 ### 服务器 checkout 必须保持干净
 
-deploy 脚本的 `git pull origin main` 会因本地未提交修改而中止（2026-08-16 首次部署实际遇到：服务器上手工改过的 `docker-compose.yml` 阻塞 pull，报 `Your local changes ... would be overwritten by merge`）。服务器上的配置修改一律提交进仓库、随 release 下发；如遇此错，`git status` 确认改动已被仓库内容覆盖后 `git checkout -- <file>`，再 re-run 失败的 deploy job。
+部署脚本的预检会拒绝脏工作区（`git status --porcelain --untracked-files=no` 非空即失败）。2026-08-16 首次部署曾因服务器手改 `docker-compose.yml` 阻塞 `git pull`；2026-12-21 入口层迁移时也出现过同样的本地改动。处理原则：
+
+1. 确认仓库已包含等价改动（本仓库 compose 已指向 `edge-net`）
+2. `git status` 确认改动归属
+3. `git checkout -- <file>` 丢弃服务器手改，再重新执行部署
+
+服务器上的配置修改一律提交进仓库、随 release 下发，不在服务器上手改。
+
+### 部署失败 / 健康检查失败
+
+`scripts/deploy.sh` 会打印容器日志并自动回滚到部署前的 tag（仅当旧 tag 为 `vX.Y.Z`）。若自动回滚也失败：
+
+```bash
+ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose logs --tail 100 fin-trace'
+ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose ps'
+```
+
+修复后重新打 tag，或用 `Rollback` workflow 部署已知可用版本。**不要**在服务器上手工 `docker compose up` 绕过脚本，否则 `.env` 与实际运行版本可能不一致。
 
 ### 历史遗留：本地 Registry（已于 2026-08 下线）
 

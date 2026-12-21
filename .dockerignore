@@ -9,27 +9,43 @@ web/dist/
 packages/*/dist/
 **/*.tsbuildinfo
 
-# 运行时数据（通过 volume 挂载，绝不进镜像）
+# 运行时数据与密钥（通过 volume 挂载，绝不进镜像）
 data/
 config.json
+.env
+.env.*
 
-# 版本控制与编辑器
+# 版本控制、编辑器与 agent 工具
 .git/
 .gitignore
+.gitattributes
+.github/
+.githooks/
+.zcode/
+.dsh/
 .claude/
 .vscode/
 .idea/
+
+# 与运行时无关的目录
+design-docs/
+docs/
+eval/
+tests/
+skills/
+packages/
+scripts/
+registry-data/
+registry-auth/
+
+# 部署描述文件本身不需要进入构建上下文
+docker-compose*.yml
+Dockerfile
+.dockerignore
 
 # 日志与临时文件
 *.log
 e2e-*.json
 e2e-*.log
 probe-*.json
-.env
-
-# 文档（不影响运行）
-design-docs/
-docs/
-README.md
-AGENTS.md
-CLAUDE.md
+deploy-image.sh

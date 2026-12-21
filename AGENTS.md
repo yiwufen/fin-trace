@@ -56,11 +56,13 @@ npm run build       # tsc && build web workspace → dist/ + web/dist/
 npm run dev         # build web then tsx src/index.ts (development run)
 npm start           # node dist/index.js (production run)
 npm run typecheck   # tsc --noEmit (type check only)
+npm test            # deterministic unit + integration tests
 ```
 
-No unit test runner is configured. Verification tooling:
+Verification tooling:
 
 - `npm run typecheck`
+- `npm test` / `npm run test:unit` — deterministic tests (`tests/unit/`, `tests/archive-restore.test.ts`); no external KG/LLM required
 - `tests/e2e/` — smoke scenarios with captured outputs (`npx tsx tests/e2e/run-scenarios.ts`)
 - `eval/` — golden-set evaluation: `npx tsx eval/cli.ts run | judge | report` (specs in `docs/superpowers/specs/`; `eval/runs/`, `eval/judgments/` artifacts are gitignored)
 
@@ -72,35 +74,42 @@ No unit test runner is configured. Verification tooling:
 - `design-docs/` — agent-core specification; `README.md` is the master index
 - `web/` — npm workspace for the frontend (Vite + React + Tailwind, PWA)
 - `eval/` — golden-set evaluation framework
-- `tests/e2e/` — e2e smoke scenarios
+- `tests/` — deterministic unit/integration tests (`tests/unit/`, `tests/archive-restore.test.ts`) and e2e smoke scenarios (`tests/e2e/`)
+- `scripts/` — deployment automation (`deploy.sh` runs on the server; never edit deploy logic inline in workflows)
 - `skills/` — cross-platform skill definitions (e.g. `fin-trace.md`)
 - `docs/` — deployment guide (`deploy.md`), dsh plugin release guide (`plugin-release.md`), ops runbook, historical specs/plans (`docs/superpowers/`)
-- `.github/workflows/` — CI/CD pipeline
+- `.github/workflows/` — CI/CD pipeline (`ci.yml` quality gate, `deploy.yml` release, `rollback.yml` manual rollback, plugin lanes)
 
 ## Deployment Architecture
 
 ```
-GitHub Actions                       百度服务器 182.61.1.77
-push tag vX.Y.Z ─→ typecheck         git pull（仅同步配置）
-                    buildx 构建镜像    写 .env IMAGE_TAG
-                    push GHCR ──SSH──→ compose pull + up -d
-                                      health check (curl localhost:3001/)
-push main / PR ─→ CI 仅验证（typecheck + docker build）
+GitHub Actions                       百度服务器 182.61.1.77（edge 入口层）
+push tag vX.Y.Z ─→ tag-on-main 校验   git pull（仅同步配置/脚本）
+                    typecheck+tests   bash scripts/deploy.sh --tag vX.Y.Z
+                    buildx + SBOM     compose pull + up -d --wait
+                    push GHCR ──SSH──→ /api/health + 镜像 ID 校验
+                    Trivy CRITICAL      失败自动回滚上一版
+push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建）
 
-镜像: ghcr.io/yiwufen/fin-trace:vX.Y.Z（+ latest，package public）
+镜像: ghcr.io/yiwufen/fin-trace:vX.Y.Z（+ latest，package public，provenance/SBOM）
 环境: deployer@182.61.1.77, ~/fin-trace/（配置载体，不构建）, 3.8 GB 内存
 ```
 
 ### 部署关键约束
 
 - **build once, deploy many** — 镜像只在 GitHub Actions 构建，服务器不构建；服务器 `git pull` 仅同步 compose/脚本
-- **tag 打在 main 提交上** — 部署时服务器 `git pull origin main`，tag 指向非 main 提交会导致 compose 与镜像不一致
+- **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；服务器部署时 `git pull origin main` 同步 compose/脚本
 - **服务器无法直连外网** — dockerd 走代理 `127.0.0.1:7890` 拉取 ghcr.io（systemd drop-in，已配置）；重启 docker 会中断所有容器
-- **服务器 checkout 保持干净** — deploy 的 `git pull` 会被未提交的本地修改阻塞；配置修改一律提交进仓库、随 release 下发，不在服务器上手改
+- **服务器 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；配置修改一律提交进仓库、随 release 下发，不在服务器上手改
 - **GHCR package 为 public** — 服务器匿名拉取，无服务器侧凭据；镜像不含密钥（config/data 均为 volume 挂载，`.dockerignore` 排除）
-- **回滚 = 重部署旧 tag** — `echo "IMAGE_TAG=<旧版>" > .env && docker compose pull && docker compose up -d`
+- **入口层已独立为 edge 项目** — Caddy 在 `~/edge/`（容器 `edge-caddy`），全站共享网络为 `edge-net`（external）；fin-trace compose 只加入 `edge-net`，Caddy 路由 `fin-trace:3001` 不变
+- **宿主机端口只绑 127.0.0.1** — 公网流量一律经 edge-caddy / Cloudflare Tunnel，禁止直接暴露 3001
+- **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制
+- **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建；tag 发布额外做 Trivy 扫描（应用依赖 CRITICAL 阻断，OS 包 CRITICAL 报告）、SBOM/provenance
+- **部署脚本统一入口** — `scripts/deploy.sh`：预检 → git pull → compose pull → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前 tag
+- **回滚 = 重部署旧 tag** — `bash scripts/deploy.sh --tag <旧版> --rollback`，或 GitHub Actions `Rollback` workflow
 - **旧 Registry 数据目录不可 `--delete` 同步** — `registry-data/`、`registry-auth/` 需排除（本地 registry 已于 2026-08 下线，目录待清理）
-- **Caddy 修改后必须 `docker restart`** — `caddy reload` 有 bind mount 缓存（Caddy 属外部 knowledge-net 部署，不在本仓库）
+- **Caddy 修改后必须 `docker restart edge-caddy`** — `caddy reload` 有 bind mount 缓存（Caddy 属外部 `edge` 项目部署，在 `~/edge/`，不在本仓库）
 - **CI 用独立 SSH 密钥对** — `ssh-keygen -t ed25519 -C "fin-trace-ci"` 生成，公钥写入 `authorized_keys`，私钥存 GitHub Secrets
 - 完整部署文档：`docs/deploy.md`
 - `config.json` — runtime configuration (gitignored; see `config.example.json`，首次启动会自动生成)

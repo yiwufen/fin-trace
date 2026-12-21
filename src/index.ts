@@ -82,6 +82,26 @@ async function main() {
   const httpServer = createServer(async (req, res) => {
     const url = req.url ?? "/";
 
+    // 0. 健康检查（无需鉴权；容器 HEALTHCHECK 与部署脚本使用）
+    if (
+      url.split("?")[0] === "/api/health" &&
+      (req.method === "GET" || req.method === "HEAD")
+    ) {
+      const body = JSON.stringify({
+        status: "ok",
+        version: process.env.APP_VERSION ?? "dev",
+        uptime: Math.round(process.uptime()),
+      });
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
+
     // 1. A2A Agent Card discovery (/.well-known/agent-card.json)
     if (url === "/.well-known/agent-card.json" || url === "/.well-known/agent.json") {
       const card = buildAgentCard(baseUrl);
@@ -122,7 +142,34 @@ async function main() {
   log.info({ endpoint: `${baseUrl}/mcp` }, "MCP endpoint");
   log.info({ endpoint: `${baseUrl}/api/sessions` }, "API endpoint");
   log.info({ endpoint: baseUrl }, "Web UI");
+  log.info({ endpoint: `${baseUrl}/api/health` }, "Health endpoint");
   });
+
+  // 优雅退出：SIGTERM/SIGINT 时停止接收新请求并排空空闲连接。
+  // SSE 长连接最多保留 15s，超时强制关闭（compose stop_grace_period=30s）。
+  let shuttingDown = false;
+  const shutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info({ signal }, "收到终止信号，开始优雅退出");
+
+    const forceExit = setTimeout(() => {
+      log.warn("优雅退出超时，强制关闭剩余连接");
+      httpServer.closeAllConnections();
+      process.exit(0);
+    }, 15000);
+    forceExit.unref();
+
+    httpServer.close(() => {
+      clearTimeout(forceExit);
+      log.info("HTTP 服务已关闭");
+      process.exit(0);
+    });
+    httpServer.closeIdleConnections();
+  };
+
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 
   // 自动打开浏览器（仅本地开发；HEADLESS=true 时跳过，如容器环境）
   if (!headless) {
