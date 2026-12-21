@@ -51,6 +51,14 @@ COPY --from=builder /app/config.example.json ./config.example.json
 # data/ 通过 volume 挂载，持久化 sessions / settings / users / share tokens
 RUN mkdir -p data
 
+# 运行时只需要 node：移除 npm / corepack 及其捆绑的 node_modules（约 80MB）。
+# 应用依赖在上一条 npm ci 时已装好；之后不再需要包管理器。顺带消除基础镜像自带
+# npm 的漏洞面——Trivy 会把它当作 library 扫描，2026-12 曾因其捆绑的
+# cross-spawn@7.0.6（CVE-2026-137199，Windows 命令注入）阻断发布。
+RUN rm -rf /usr/local/lib/node_modules \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/pnpm /usr/local/bin/pnpx
+
 # node:22-slim 自带 uid 1000 的 node 用户。
 # 让 /app 整体归 node 用户，使以 user 1000 运行时能写 data 卷。
 RUN chown -R node:node /app

@@ -7,14 +7,14 @@ GitHub Actions (美国)                         百度服务器 (北京)
 ┌───────────────────────────────┐            ┌──────────────────────────────┐
 │ 验证: push main / PR           │            │ 运行（edge 入口层 + 应用）     │
 │  typecheck + 单元测试          │            │                              │
-│  docker build（仅验证）        │            │  edge-caddy (~/edge/)        │
+│  docker build + Trivy 扫描     │            │  edge-caddy (~/edge/)        │
 │                               │            │    │ edge-net: fin-trace:3001  │
 │ 发布: push tag vX.Y.Z          │    SSH     │    ▼                         │
 │  tag-on-main 校验              │──触发──→   │  fin-trace (:3001)           │
 │  typecheck + 单元测试          │            │    ├─ /api/health            │
-│  buildx 构建镜像 + SBOM        │            │    └─ data/ (volume)         │
-│  Trivy CRITICAL 扫描           │            │                              │
-│  push ghcr.io/...:vX.Y.Z       │            │  edge-cloudflared            │
+│  buildx 构建镜像(本地)         │            │    └─ data/ (volume)         │
+│  Trivy CRITICAL 扫描(阻断)     │            │                              │
+│  通过后 push + SBOM            │            │  edge-cloudflared            │
 │  bash scripts/deploy.sh        │            │    └─ Cloudflare Tunnel      │
 │    预检→pull→up --wait→健康检查 │            │                              │
 │    失败自动回滚                 │            │ 镜像: GHCR public             │
@@ -23,7 +23,7 @@ GitHub Actions (美国)                         百度服务器 (北京)
 
 **核心原则**：build once, deploy many —— 镜像只在 CI 构建一次，服务器只拉取运行。**打 tag 即发布**。
 
-- 镜像：`ghcr.io/yiwufen/fin-trace`（GHCR package 为 public，服务器匿名拉取；带 provenance + SBOM）
+- 镜像：`ghcr.io/yiwufen/fin-trace`（GHCR package 为 public，服务器匿名拉取；带 provenance + SBOM；Trivy 扫描通过后才推送）
 - 服务器 dockerd 走代理（`127.0.0.1:7890`）拉取 ghcr.io
 - **tag 必须打在 main 分支的提交上**（`deploy.yml` 校验 tag commit 是 main 祖先；服务器部署时 `git pull origin main` 同步 compose/脚本）
 - 版本号 `vX.Y.Z`：X 破坏性变更、Y 功能、Z 修复
@@ -33,15 +33,17 @@ GitHub Actions (美国)                         百度服务器 (北京)
 
 | Workflow | 触发 | 作用 |
 |----------|------|------|
-| `ci.yml` | push main / PR | 质量门禁：`npm ci` → typecheck → 单元测试 → buildx 镜像构建验证（不推送） |
-| `deploy.yml` | push tag `vX.Y.Z` | 发布：tag-on-main 校验 → 测试 → 构建推送 GHCR（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ Trivy 扫描（应用依赖阻断 / OS 报告）→ SSH 部署 → 健康检查/自动回滚 |
+| `ci.yml` | push main / PR | 质量门禁：`npm ci` → typecheck → 单元测试 → buildx 镜像构建 → Trivy 扫描（应用依赖 CRITICAL 阻断，与发布同一规则；不推送） |
+| `deploy.yml` | push tag `vX.Y.Z` | 发布：tag-on-main + 版本一致性校验 → 测试 → 本地构建 → Trivy 扫描（应用依赖阻断 / OS 报告）→ 通过后推送 GHCR（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ SSH 部署 → 健康检查/自动回滚 |
 | `rollback.yml` | 手动 `workflow_dispatch` | 把指定旧 tag 重新部署到服务器（不构建、不扫描） |
 
 发布质量门禁：
 
 - **单元测试**：`npm run test:unit`（`tests/unit/` + `tests/archive-restore.test.ts`，不依赖外部 KG/LLM）
-- **镜像扫描**：Trivy 对应用依赖的 `CRITICAL`（且已有修复）阻断发布；OS 包 `CRITICAL` 仅报告（通过升级基础镜像修复，不阻塞业务发布）
-- **供应链**：所有 GitHub Actions 固定到 commit SHA；镜像带 OCI labels、provenance 与 SBOM
+- **镜像扫描**：Trivy 对应用依赖的 `CRITICAL`（且已有修复）阻断——PR 阶段与 tag 发布使用同一规则；Release 中先本地构建扫描、通过后才推送，带已知 CRITICAL 的镜像不会进入 GHCR。OS 包 `CRITICAL` 仅报告（通过升级基础镜像修复，不阻塞业务发布）
+- **供应链**：所有 GitHub Actions 固定到 commit SHA；镜像带 OCI labels、provenance 与 SBOM；两次构建使用同一 `SOURCE_DATE_EPOCH`，推送的镜像与扫描的镜像逐字节一致
+- **版本一致性**：tag `vX.Y.Z` 必须等于 `package.json` 的 `version`（`deploy.yml` 校验）；发布前在 PR 中执行 `npm version X.Y.Z --no-git-tag-version`，避免镜像版本号与代码漂移
+- **依赖更新**：Dependabot（`.github/dependabot.yml`）每周检查 npm / GitHub Actions、每月检查基础镜像，PR 同样经过上述门禁
 - **可复现**：`npm ci` 失败即构建失败，不再回退到 `npm install`
 
 ## 初次部署
@@ -114,7 +116,8 @@ ssh deployer@182.61.1.77 'grep admin_token ~/fin-trace/data/settings.json'
 **push main 对所有人禁止**（见 AGENTS.md「git 工作流拦截」）：改动一律经分支 + PR 合并进 main，再打 tag。
 
 ```bash
-# 1. 改动在 feature 分支提交 → PR 合并进 main（GitHub UI 或 gh pr merge）
+# 1. 改动在 feature 分支提交；发布前在同一 PR 执行 npm version X.Y.Z --no-git-tag-version
+#    （deploy.yml 要求 tag 与 package.json version 一致）→ PR 合并进 main
 # 2. 同步本地 main，打 tag 触发部署
 git checkout main && git pull origin main
 git tag vX.Y.Z main && git push origin vX.Y.Z
@@ -122,13 +125,17 @@ git tag vX.Y.Z main && git push origin vX.Y.Z
 
 CI 自动完成：
 
-1. 校验 tag commit 在 main 上（否则立即失败）
+1. 校验 tag commit 在 main 上，且 `vX.Y.Z` 与 `package.json` 的 `version` 一致（否则立即失败）
 2. typecheck + 单元测试
-3. buildx 构建镜像，推送 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
-4. Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
+3. buildx 本地构建镜像 → Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
+4. 扫描通过后推送 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
 5. SSH 服务器执行 `bash scripts/deploy.sh --tag vX.Y.Z`
 6. 部署脚本：预检 → `git pull --ff-only` → 写 `.env` → `compose pull` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
 7. 任一步失败：自动回滚到部署前的 tag（仅当旧 tag 也是 `vX.Y.Z`）
+
+**Trivy 阻断处理**：日志会列出包名 / CVE / 修复版本。在分支执行 `npm audit fix`（或升级对应依赖）→ `npm audit --omit=dev` 清零 → PR 合并（CI 用同一规则扫描）→ `npm version` 升版 → 打**新** tag。已推送的 tag 不要复用或强推；2026-12-21 之前发布的镜像是在推送后才扫描，`v1.2.2` 是唯一一个带已知 CRITICAL 进入 GHCR 的版本（未部署），可删除。
+
+注意 Trivy 扫描的是**整个镜像**：基础镜像自带的 npm/corepack 捆绑依赖也会计入 `library` 类型，且它们只能等 Node 官方发新版才能修复。本仓库因此在运行时镜像中移除了 npm/corepack（见 `Dockerfile`）；若将来再出现来自 `/usr/local/lib/node_modules/` 的阻断，优先移除或升级基础镜像，而不是加 ignore。
 
 **package 可见性**：公开仓库经 Actions 推送的 GHCR package **自动 public**（2026-08-16 v1.0.0 首发实测），服务器匿名拉取，无需手动设置。仅当仓库转为私有后，才需在 GitHub UI 将 package 保持 public（或给服务器配置 ghcr 登录）。
 
@@ -178,7 +185,7 @@ ssh deployer@182.61.1.77 'docker network inspect edge-net'
 - **资源限制**：`mem_limit: 1536m`、`mem_reservation: 256m`、`cpus: 1.5`
 - **优雅退出**：应用处理 `SIGTERM`/`SIGINT`，排空空闲连接；SSE 最多保留 15s，compose `stop_grace_period: 30s`
 - **健康检查**：独立 `/api/health`（无需 admin token），返回 `status/version/uptime`；容器 HEALTHCHECK 优先用它，旧镜像回退 `/`
-- **运行时**：`node:22-slim`（Node 22 LTS）；`npm ci --omit=dev`，不回退 `npm install`
+- **运行时**：`node:22-slim`（Node 22 LTS）；`npm ci --omit=dev`，不回退 `npm install`；装完依赖后**移除 npm / corepack 及其捆绑 node_modules**（运行时只需 `node`，镜像更小，且 Trivy 不再扫到基础镜像自带 npm 的漏洞）
 
 ## 数据备份
 

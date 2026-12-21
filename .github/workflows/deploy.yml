@@ -1,10 +1,13 @@
 name: Release
 
 # 发布流程：push tag vX.Y.Z 触发。
-#   1. 校验 tag 打在 main 提交上（防止 compose 与镜像不一致）
-#   2. typecheck + 单元测试 + buildx 构建镜像 → 推 GHCR（:vX.Y.Z 与 :latest）
-#      附带 provenance + SBOM；Trivy 扫描 CRITICAL（仅统计已修复项）
-#   3. SSH 服务器：bash scripts/deploy.sh --tag vX.Y.Z
+#   1. 校验 tag 打在 main 提交上，且与 package.json 的 version 一致（防止 compose / 镜像 / 版本号不一致）
+#   2. typecheck + 单元测试
+#   3. buildx 构建镜像到本地 → Trivy 扫描（应用依赖 CRITICAL 阻断；OS 包 CRITICAL 仅报告）
+#      → 扫描通过后才推送 GHCR（:vX.Y.Z 与 :latest，附 provenance + SBOM）
+#      带已知 CRITICAL 漏洞的镜像不会进入 registry；两次构建使用相同 SOURCE_DATE_EPOCH，
+#      推送的镜像与扫描的镜像逐字节一致
+#   4. SSH 服务器：bash scripts/deploy.sh --tag vX.Y.Z
 #      预检 → git pull → compose pull → up -d --wait → /api/health
 #      → 校验运行镜像 ID；失败自动回滚到上一版
 #
@@ -25,6 +28,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/yiwufen/fin-trace
+  LOCAL_IMAGE: fin-trace:release
 
 jobs:
   release:
@@ -45,6 +49,10 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve commit timestamp (reproducible image timestamps)
+        id: epoch
+        run: echo "value=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -57,6 +65,15 @@ jobs:
       - name: Install dependencies
         run: npm ci --include-workspace-root
 
+      - name: Verify tag matches package.json version
+        run: |
+          set -euo pipefail
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$PKG_VERSION" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} != package.json version ${PKG_VERSION}; bump package.json in a PR before tagging"
+            exit 1
+          fi
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -66,6 +83,42 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 
+      - name: Build image locally (for scanning)
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
+        with:
+          context: .
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          build-args: |
+            APP_VERSION=${{ github.ref_name }}
+          cache-from: type=gha,scope=fin-trace
+          cache-to: type=gha,mode=max,scope=fin-trace
+
+      - name: Scan app dependencies (Trivy, blocking)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          exit-code: 1
+          ignore-unfixed: true
+          vuln-type: library
+          severity: CRITICAL
+
+      - name: Scan OS packages (Trivy, report only)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          exit-code: 0
+          ignore-unfixed: true
+          vuln-type: os
+          severity: CRITICAL
+
       - name: Login to GHCR
         uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
@@ -73,9 +126,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Push scanned image
         id: build
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
         with:
           context: .
           push: true
@@ -89,29 +144,8 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.ref_name }}
           cache-from: type=gha,scope=fin-trace
-          cache-to: type=gha,mode=max,scope=fin-trace
           provenance: true
           sbom: true
-
-      - name: Scan app dependencies (Trivy, blocking)
-        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE }}:${{ github.ref_name }}
-          format: table
-          exit-code: 1
-          ignore-unfixed: true
-          vuln-type: library
-          severity: CRITICAL
-
-      - name: Scan OS packages (Trivy, report only)
-        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE }}:${{ github.ref_name }}
-          format: table
-          exit-code: 0
-          ignore-unfixed: true
-          vuln-type: os
-          severity: CRITICAL
 
       - name: Image digest
         run: echo "digest=${{ steps.build.outputs.digest }}"

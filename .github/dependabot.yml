@@ -1,0 +1,39 @@
+# 依赖自动更新：npm（根 workspace + web）、GitHub Actions、Docker 基础镜像。
+# 同一生态的更新合并为一个 PR，减少噪音；所有 PR 与人工提交一样经过 CI 质量门禁
+# （typecheck + 测试 + 构建 + Trivy），合并后不会绕过任何检查。
+
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      npm-web:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # 基础镜像（node:22-slim）的 OS 安全补丁：月度跟进，OS CRITICAL 在发布门禁中仅报告
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 1
