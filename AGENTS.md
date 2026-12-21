@@ -84,14 +84,14 @@ Verification tooling:
 
 ```
 GitHub Actions                       百度服务器 182.61.1.77（edge 入口层）
-push tag vX.Y.Z ─→ tag-on-main 校验   git pull（仅同步配置/脚本）
+push tag vX.Y.Z ─→ tag/版本校验       git pull（仅同步配置/脚本）
                     typecheck+tests   bash scripts/deploy.sh --tag vX.Y.Z
-                    buildx + SBOM     compose pull + up -d --wait
+                    buildx+Trivy扫描   compose pull + up -d --wait
                     push GHCR ──SSH──→ /api/health + 镜像 ID 校验
-                    Trivy CRITICAL      失败自动回滚上一版
-push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建）
+                    通过才 push+SBOM   失败自动回滚上一版
+push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy）
 
-镜像: ghcr.io/yiwufen/fin-trace:vX.Y.Z（+ latest，package public，provenance/SBOM）
+镜像: ghcr.io/yiwufen/fin-trace:vX.Y.Z（+ latest，package public，provenance/SBOM，Trivy 通过后才推送）
 环境: deployer@182.61.1.77, ~/fin-trace/（配置载体，不构建）, 3.8 GB 内存
 ```
 
@@ -99,13 +99,14 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建）
 
 - **build once, deploy many** — 镜像只在 GitHub Actions 构建，服务器不构建；服务器 `git pull` 仅同步 compose/脚本
 - **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；服务器部署时 `git pull origin main` 同步 compose/脚本
+- **tag 必须与 `package.json` version 一致** — `deploy.yml` 校验 `vX.Y.Z == v<version>`；发布前在 PR 中 `npm version X.Y.Z --no-git-tag-version`，避免版本号漂移
 - **服务器无法直连外网** — dockerd 走代理 `127.0.0.1:7890` 拉取 ghcr.io（systemd drop-in，已配置）；重启 docker 会中断所有容器
 - **服务器 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；配置修改一律提交进仓库、随 release 下发，不在服务器上手改
 - **GHCR package 为 public** — 服务器匿名拉取，无服务器侧凭据；镜像不含密钥（config/data 均为 volume 挂载，`.dockerignore` 排除）
 - **入口层已独立为 edge 项目** — Caddy 在 `~/edge/`（容器 `edge-caddy`），全站共享网络为 `edge-net`（external）；fin-trace compose 只加入 `edge-net`，Caddy 路由 `fin-trace:3001` 不变
 - **宿主机端口只绑 127.0.0.1** — 公网流量一律经 edge-caddy / Cloudflare Tunnel，禁止直接暴露 3001
 - **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制
-- **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建；tag 发布额外做 Trivy 扫描（应用依赖 CRITICAL 阻断，OS 包 CRITICAL 报告）、SBOM/provenance
+- **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布先本地构建 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后才推 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
 - **部署脚本统一入口** — `scripts/deploy.sh`：预检 → git pull → compose pull → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前 tag
 - **回滚 = 重部署旧 tag** — `bash scripts/deploy.sh --tag <旧版> --rollback`，或 GitHub Actions `Rollback` workflow
 - **旧 Registry 数据目录不可 `--delete` 同步** — `registry-data/`、`registry-auth/` 需排除（本地 registry 已于 2026-08 下线，目录待清理）
@@ -134,7 +135,7 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建）
   - 服务端：GitHub ruleset `main-branch-protection`（要求 PR 合并、禁删除/强推、无 bypass，管理员同受限）——**权威拦截**，`--no-verify` 绕过本地钩子也会被拒
 - push 拦截范围（两层本地钩子一致）：目标为 main 的 refspec（`main` / `HEAD:main` / `+main` / `:main` 删除 / `--delete main` / `refs/heads/main`）、`--all` / `--mirror`、以及 main 分支上的裸 `git push` 与 `HEAD`/`@` refspec；`--dry-run` 放行（ZCode 层）
 - **main 上提交被拦截**（ZCode 层）：开发必须在 feature 分支上进行（见上文「开发任务启动流程」），`.zcode/hooks/block-git-commit-main.py` **硬拦截** main 分支上的 `git commit` / `merge` / `cherry-pick` / `revert` / `rebase`；`--dry-run` 放行（`-n` 是 `--no-verify`，不放行），`git pull` 放行（fast-forward 同步属允许的准备工作）
-- 发布 lane：分支 → PR 合并 → `git checkout main && git pull origin main` → `git tag vX.Y.Z main && git push origin vX.Y.Z`（tag 推送不拦，仍由人工执行；ruleset 只管分支）；子 shell/续行等混淆写法本地钩子不覆盖——服务端 ruleset 是兜底
+- 发布 lane：分支（含 `package.json` version bump 到 X.Y.Z）→ PR 合并 → `git checkout main && git pull origin main` → `git tag vX.Y.Z main && git push origin vX.Y.Z`（`deploy.yml` 校验 tag 与 version 一致；tag 推送不拦，仍由人工执行；ruleset 只管分支）；子 shell/续行等混淆写法本地钩子不覆盖——服务端 ruleset 是兜底
 
 ## Design Document Index
 
