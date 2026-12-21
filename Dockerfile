@@ -7,7 +7,7 @@
 # 数据与配置均通过 volume 挂载，镜像不含任何密钥。
 
 # ─── 构建阶段 ───
-FROM node:22-slim AS builder
+FROM node:25-slim AS builder
 
 WORKDIR /app
 ENV npm_config_update_notifier=false
@@ -26,7 +26,7 @@ COPY . .
 RUN npm run build
 
 # ─── 运行阶段（slim）───
-FROM node:22-slim AS runner
+FROM node:25-slim AS runner
 
 WORKDIR /app
 
