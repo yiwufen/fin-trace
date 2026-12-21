@@ -105,7 +105,7 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy
 - **GHCR package 为 public** — 服务器匿名拉取，无服务器侧凭据；镜像不含密钥（config/data 均为 volume 挂载，`.dockerignore` 排除）
 - **入口层已独立为 edge 项目** — Caddy 在 `~/edge/`（容器 `edge-caddy`），全站共享网络为 `edge-net`（external）；fin-trace compose 只加入 `edge-net`，Caddy 路由 `fin-trace:3001` 不变
 - **宿主机端口只绑 127.0.0.1** — 公网流量一律经 edge-caddy / Cloudflare Tunnel，禁止直接暴露 3001
-- **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制
+- **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制；运行时镜像移除 npm/corepack（Trivy 会扫描其捆绑依赖，曾因此阻断发布）
 - **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布先本地构建 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后才推 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
 - **部署脚本统一入口** — `scripts/deploy.sh`：预检 → git pull → compose pull → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前 tag
 - **回滚 = 重部署旧 tag** — `bash scripts/deploy.sh --tag <旧版> --rollback`，或 GitHub Actions `Rollback` workflow
