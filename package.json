@@ -19,7 +19,9 @@
     "build": "tsc && npm run build -w web",
     "dev": "npm run build -w web && tsx src/index.ts",
     "start": "node dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run test:unit",
+    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts"
   },
   "keywords": [
     "fin-trace",
@@ -44,5 +46,8 @@
     "@types/node": "^25.9.1",
     "@types/pino": "^7.0.4",
     "tsx": "^4.22.4"
+  },
+  "engines": {
+    "node": ">=20.19"
   }
 }

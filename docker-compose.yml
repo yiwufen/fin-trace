@@ -1,33 +1,71 @@
-# fin-trace
+# fin-trace — production service definition
 #
-# 部署流程（CI，push tag v*.*.* 触发）:
-#   GitHub Actions: docker build → push ghcr.io/yiwufen/fin-trace:vX.Y.Z (+ latest)
-#   → SSH 服务器: git pull（同步配置）→ 写 .env (IMAGE_TAG)
-#     → docker compose pull → up -d → 健康检查
+# 部署流程（push tag vX.Y.Z 触发 GitHub Actions Release）:
+#   CI: typecheck + unit tests + docker build → push GHCR (:vX.Y.Z, :latest)
+#   → SSH 服务器: bash scripts/deploy.sh --tag vX.Y.Z
+#     （预检 → git pull → compose pull → up -d --wait → /api/health → 失败自动回滚）
 #
-# IMAGE_TAG 由部署脚本写入 .env（gitignored）；缺省 latest。
+# IMAGE_TAG 由 scripts/deploy.sh 写入 .env（gitignored）；缺省 latest 仅用于首次启动。
 # GHCR package 为 public，服务器匿名拉取（dockerd 走代理）。
+#
+# 入口层：Caddy 属外部 edge 项目（~/edge/，容器 edge-caddy），通过 external
+# 网络 edge-net 反代 fin-trace:3001。本服务只使用 edge-net，不加入其他共享网络。
 
 services:
-  # ─── 应用 ───
   fin-trace:
     image: ghcr.io/yiwufen/fin-trace:${IMAGE_TAG:-latest}
     container_name: fin-trace
     restart: unless-stopped
     user: "1000:1000"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 仅本机健康检查使用；公网流量一律经 edge-caddy，不直接暴露 3001
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     environment:
+      - NODE_ENV=production
       - BASE_URL=https://fin.yiyiyiwufeng.cn
       - HEADLESS=true
       - PORT=3001
     volumes:
       - ./data:/app/data
-      - ./config.json:/app/config.json
+      - ./config.json:/app/config.json:ro
+    healthcheck:
+      # 兼容旧镜像（无 /api/health 时回退到 /），保证自动回滚也能通过健康检查
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const p = process.env.PORT || 3001;
+          fetch('http://localhost:' + p + '/api/health')
+            .then(r => r.ok
+              ? r.json().then(b => process.exit(b.status === 'ok' ? 0 : 1))
+              : fetch('http://localhost:' + p + '/').then(x => process.exit(x.ok ? 0 : 1)))
+            .catch(() => process.exit(1));
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    stop_grace_period: 30s
+    mem_limit: 1536m
+    mem_reservation: 256m
+    cpus: 1.5
+    pids_limit: 256
     networks:
-      - default
-      - knowledge-net
+      - edge-net
 
 networks:
-  knowledge-net:
+  edge-net:
     external: true

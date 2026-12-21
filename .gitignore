@@ -6,6 +6,7 @@ data/
 registry-data/
 registry-auth/
 .env
+.deploy/
 *.tsbuildinfo
 .claude/
 e2e-*.json

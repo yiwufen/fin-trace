@@ -1,6 +1,6 @@
 name: CI
 
-# PR / push main: 代码验证。typecheck + docker build（只验证构建，不推送不部署）。
+# PR / push main: 代码质量门禁。typecheck + 单元测试 + 镜像构建验证。
 # 发布走 deploy.yml（push tag vX.Y.Z 触发）。
 
 on:
@@ -8,23 +8,47 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  check:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --include-workspace-root
 
       - name: Typecheck
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm ci --include-workspace-root && npm run typecheck
+        run: npm run typecheck
 
-      - name: Docker build (validation only)
-        run: docker build -t fin-trace:ci .
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build image (validation only)
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          push: false
+          tags: fin-trace:ci
+          cache-from: type=gha,scope=fin-trace
+          cache-to: type=gha,mode=max,scope=fin-trace
