@@ -136,7 +136,7 @@ CI 自动完成：
 2. typecheck + 单元测试
 3. buildx 单次构建带 provenance/SBOM 的 OCI 归档 → 解包为 OCI layout 后由 Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
 4. 扫描通过后用 Skopeo 保留 digest 推送同一归档到 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
-5. SSH 服务器执行 `bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...`
+5. SSH 服务器先执行 `git pull --ff-only origin main` 同步部署工具，再调用 `bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...`；Release 与 Rollback 都在调用脚本前同步，避免旧脚本不识别新参数
 6. 部署脚本：预检 → `git pull --ff-only` 同步工具 → 生成目标 tag 配置快照 → 按 digest 拉取并校验 Compose → 原子写 `.env` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
 7. 切换后失败：自动回滚到部署前的 digest 与 Compose 配置快照（仅当旧 tag 也是 `vX.Y.Z`）；配置校验失败发生在写 `.env` 之前，不会留下错误版本记录
 

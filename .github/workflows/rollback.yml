@@ -63,8 +63,5 @@ jobs:
           script: |
             set -euo pipefail
             cd ~/fin-trace
-            if [ ! -f scripts/deploy.sh ]; then
-              echo "bootstrap: syncing main to fetch scripts/deploy.sh"
-              git pull --ff-only origin main
-            fi
+            git pull --ff-only origin main
             bash scripts/deploy.sh --tag "${TAG}" --digest "${DIGEST}" --rollback

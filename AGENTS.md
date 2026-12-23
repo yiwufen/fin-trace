@@ -99,7 +99,7 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy
 ### 部署关键约束
 
 - **build once, deploy many** — Release 只构建一个 OCI 归档，Trivy 扫描该归档解包出的 OCI layout 后，由 Skopeo 以 `--preserve-digests` 推送同一产物；扫描与推送之间不重新构建，服务器只按 digest 拉取
-- **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；服务器 `git pull origin main` 仅同步部署工具，实际 Compose 配置从目标 tag 的提交快照生成
+- **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；Release 与 Rollback 都在调用 `deploy.sh` 前执行 `git pull --ff-only origin main`，确保服务器使用当前部署脚本；实际 Compose 配置从目标 tag 的提交快照生成
 - **tag 必须与 `package.json` version 一致** — `deploy.yml` 校验 `vX.Y.Z == v<version>`；发布前在 PR 中 `npm version X.Y.Z --no-git-tag-version`，避免版本号漂移
 - **服务器无法直连外网** — dockerd 走代理 `127.0.0.1:7890` 拉取 ghcr.io（systemd drop-in，已配置）；重启 docker 会中断所有容器
 - **服务器 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；配置修改一律提交进仓库、随 release 下发，不在服务器上手改
