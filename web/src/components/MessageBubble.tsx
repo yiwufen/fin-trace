@@ -44,12 +44,13 @@ export function MessageBubble({ message, onOpenResearch }: Props) {
     );
   }
 
-  // 混合内容块
+  // 混合内容块（历史会话里助手消息常把 text + tool_use + tool_result 放在同一条里，
+  // 必须透传 onOpenResearch，否则结果卡片没有「打开调查工作台」入口）
   return (
     <div className="flex justify-start">
       <div className="max-w-[90%] space-y-3">
         {message.content.map((block, i) => (
-          <ContentBlockView key={i} block={block} />
+          <ContentBlockView key={i} block={block} onOpenResearch={onOpenResearch} />
         ))}
       </div>
     </div>
