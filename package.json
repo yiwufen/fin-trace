@@ -1,6 +1,6 @@
 {
   "name": "fin-trace",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Multi-hop relationship reasoning agent for financial knowledge graphs",
   "main": "dist/index.js",
   "bin": {
@@ -21,7 +21,7 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "npm run test:unit",
-    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts"
+    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts && tsx tests/deploy-script.test.ts"
   },
   "keywords": [
     "fin-trace",
