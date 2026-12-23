@@ -87,7 +87,7 @@ GitHub Actions                       百度服务器 182.61.1.77（edge 入口�
 push tag vX.Y.Z ─→ tag/版本校验       git pull（仅同步部署工具）
                     typecheck+tests   目标 tag 的 Compose 配置快照
                     单次 OCI 构建      bash scripts/deploy.sh --tag --digest
-                    Trivy 扫描归档     digest pull + up -d --wait
+                    解包扫描 OCI layout     digest pull + up -d --wait
                     Skopeo 保留 digest ─SSH─→ /api/health + 镜像 ID 校验
                     推送同一归档      失败回滚旧 digest + 旧配置
 push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy）
@@ -98,7 +98,7 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy
 
 ### 部署关键约束
 
-- **build once, deploy many** — Release 只构建一个 OCI 归档，Trivy 扫描该归档后由 Skopeo 以 `--preserve-digests` 推送同一产物；扫描与推送之间不重新构建，服务器只按 digest 拉取
+- **build once, deploy many** — Release 只构建一个 OCI 归档，Trivy 扫描该归档解包出的 OCI layout 后，由 Skopeo 以 `--preserve-digests` 推送同一产物；扫描与推送之间不重新构建，服务器只按 digest 拉取
 - **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；服务器 `git pull origin main` 仅同步部署工具，实际 Compose 配置从目标 tag 的提交快照生成
 - **tag 必须与 `package.json` version 一致** — `deploy.yml` 校验 `vX.Y.Z == v<version>`；发布前在 PR 中 `npm version X.Y.Z --no-git-tag-version`，避免版本号漂移
 - **服务器无法直连外网** — dockerd 走代理 `127.0.0.1:7890` 拉取 ghcr.io（systemd drop-in，已配置）；重启 docker 会中断所有容器

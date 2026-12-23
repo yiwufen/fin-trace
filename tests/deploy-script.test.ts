@@ -141,15 +141,24 @@ function linesContaining(text: string, fragment: string): string[] {
   return text.split(/\r?\n/).filter((line) => line.includes(fragment));
 }
 
-await test("工作流只构建一次，扫描和推送同一个 OCI 归档", () => {
+await test("工作流只构建一次，扫描解包布局并推送同一归档", () => {
   const workflow = readFileSync(join(ROOT, ".github", "workflows", "deploy.yml"), "utf8");
   assert.equal((workflow.match(/uses: docker\/build-push-action@/g) ?? []).length, 1);
   assert.ok(!workflow.includes("push: true"));
   assert.ok(workflow.includes("outputs: type=oci,dest=${{ env.OCI_ARCHIVE }}"));
-  assert.equal((workflow.match(/input: \$\{\{ env\.OCI_ARCHIVE \}\}/g) ?? []).length, 2);
+  assert.equal((workflow.match(/input: \$\{\{ env\.OCI_LAYOUT \}\}/g) ?? []).length, 2);
+  assert.ok(workflow.includes('tar -xf "$OCI_ARCHIVE" -C "$OCI_LAYOUT"'));
+  assert.ok(workflow.includes('test -s "$OCI_LAYOUT/index.json"'));
   assert.ok(workflow.includes("skopeo copy --all --preserve-digests --digestfile"));
   assert.ok(workflow.includes("digest: ${{ steps.publish.outputs.digest }}"));
   assert.ok(workflow.includes('bash scripts/deploy.sh --tag "${TAG}" --digest "${DIGEST}"'));
+});
+
+await test("CI 使用与 Release 相同的 OCI 归档解包扫描路径", () => {
+  const workflow = readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
+  assert.ok(workflow.includes("outputs: type=oci,dest=${{ env.OCI_ARCHIVE }}"));
+  assert.ok(workflow.includes('tar -xf "$OCI_ARCHIVE" -C "$OCI_LAYOUT"'));
+  assert.equal((workflow.match(/input: \$\{\{ env\.OCI_LAYOUT \}\}/g) ?? []).length, 1);
 });
 
 await test("Release 与 Rollback 共用生产并发组并传递 digest", () => {
