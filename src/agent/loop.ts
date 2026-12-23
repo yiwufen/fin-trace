@@ -51,7 +51,7 @@ import {
   determineCompletionReason,
   type ToolCallCandidate,
 } from "./error-handler.js";
-import { validateThreads } from "./threads.js";
+import { appendReliabilityNote, mergeThreadWarnings, validateThreads } from "./threads.js";
 import { readConfig, type LlmConfig } from "./config.js";
 import { createLlmClient, type LlmClient } from "../llm/client.js";
 import { classifyLlmError, isDeterministicLlmFailure, MODEL_UNAVAILABLE_PREFIX } from "../llm/errors.js";
@@ -1519,19 +1519,16 @@ function handleFinalize(
 
     const threadsDropped = rawThreads.length - validThreads.length;
     if (threadsDropped > 0) {
-      const existing = state.reliability_note ?? "";
-      const note = `${threadsDropped} threads 被丢弃（验证失败）`;
-      state.reliability_note = existing ? `${existing}；${note}` : note;
+      state.reliability_note = appendReliabilityNote(
+        state.reliability_note,
+        `${threadsDropped} threads 被丢弃（验证失败）`,
+      );
     }
 
     // 关系边被删、事件不在归档、因果顺序错误等验证告警必须进入可靠性备注，
     // 否则路径被删掉部分关系后仍以“完整脉络”呈现。
     if (warnings.length > 0) {
-      const uniqueWarnings = Array.from(new Set(warnings));
-      const overflow = uniqueWarnings.length > 4 ? ` 等 ${uniqueWarnings.length} 条` : "";
-      const note = uniqueWarnings.slice(0, 4).join("；") + overflow;
-      const existing = state.reliability_note ?? "";
-      state.reliability_note = existing ? `${existing}；${note}` : note;
+      state.reliability_note = mergeThreadWarnings(state.reliability_note, warnings);
     }
 
     if (validThreads.length === 0 && state.raw_event_archive.length >= 3) {

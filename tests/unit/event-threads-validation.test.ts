@@ -8,7 +8,7 @@
 
 import { strict as assert } from "node:assert";
 import type { EventThread, RawEvent, ThreadEvent, ThreadRelation } from "../../src/agent/state.js";
-import { validateThreads } from "../../src/agent/threads.js";
+import { appendReliabilityNote, mergeThreadWarnings, validateThreads } from "../../src/agent/threads.js";
 
 const failures: string[] = [];
 let passed = 0;
@@ -400,6 +400,50 @@ await test("事件全为不可解析时间时回退字符串排序且不崩溃",
 
   // 不足 3 个事件会被丢弃，此处只验证不抛错
   assert.ok(Array.isArray(threads));
+});
+
+// ─── 补充：验证告警并入 reliability_note ───
+// 回归背景：warnings 曾被调用方丢弃，关系边被删后路径仍以“完整脉络”呈现。
+
+await test("告警去重后并入备注，已有备注用“；”连接", () => {
+  const merged = mergeThreadWarnings("已有备注", [
+    "边 0→3 已删除",
+    "事件 ku_x 不在归档中",
+    "边 0→3 已删除",
+  ]);
+  assert.equal(merged, "已有备注；边 0→3 已删除；事件 ku_x 不在归档中");
+});
+
+await test("告警超过 4 条时只保留前 4 条并提示总数", () => {
+  assert.equal(mergeThreadWarnings(undefined, ["a", "b", "c", "d", "e", "f"]), "a；b；c；d 等 6 条");
+});
+
+await test("恰好 4 条时不带溢出提示", () => {
+  assert.equal(mergeThreadWarnings(null, ["a", "b", "c", "d"]), "a；b；c；d");
+});
+
+await test("无告警时保持原备注", () => {
+  assert.equal(mergeThreadWarnings("原备注", []), "原备注");
+  assert.equal(mergeThreadWarnings(undefined, []), "");
+});
+
+await test("追加备注：无已有备注时直接返回新说明", () => {
+  assert.equal(appendReliabilityNote(undefined, "新说明"), "新说明");
+  assert.equal(appendReliabilityNote(null, "新说明"), "新说明");
+  assert.equal(appendReliabilityNote("旧", "新"), "旧；新");
+});
+
+await test("真实校验产生的告警经合并后全部进入备注（端到端）", () => {
+  const input = thread({
+    thread_events: [threadEvent("ku_1"), threadEvent("ku_2"), threadEvent("ku_3")],
+    relationships: [relation(0, 99)],
+  });
+  const { warnings } = validateThreads([input], ARCHIVE);
+  assert.ok(warnings.length > 0, "越界关系应产生告警");
+  const note = mergeThreadWarnings("", warnings);
+  for (const w of Array.from(new Set(warnings)).slice(0, 4)) {
+    assert.ok(note.includes(w), `备注缺少告警: ${w}`);
+  }
 });
 
 // ─── 汇总 ───

@@ -39,6 +39,22 @@ export interface ResearchSelection {
   edgeIndex: number;
 }
 
+/** 按原始 index 查找路径中的关系边。过滤无效边后 index 不连续，不能按数组位置取。 */
+export function findPathEdge(
+  path: ResearchPath | undefined,
+  edgeIndex: number,
+): ResearchPathEdge | undefined {
+  return path?.edges.find((item) => item.index === edgeIndex);
+}
+
+/** 按原始 index 查找路径中的事件节点，与 findPathEdge 同一规则。 */
+export function findPathNode(
+  path: ResearchPath | undefined,
+  nodeIndex: number,
+): ResearchPathNode | undefined {
+  return path?.nodes.find((item) => item.index === nodeIndex);
+}
+
 export type InvestigationTone = "complete" | "limited" | "unavailable" | "cancelled";
 
 export interface InvestigationStatus {

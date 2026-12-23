@@ -6,6 +6,8 @@ import {
   buildEvidenceIndex,
   buildResearchPaths,
   createRelationFollowUpPrompt,
+  findPathEdge,
+  findPathNode,
   getInvestigationStatus,
   type ResearchPath,
 } from "../../web/src/research/model.ts";
@@ -130,6 +132,27 @@ test("剔除 null 事件后重排节点与边下标，边保留原始 index", ()
   // index 是原始 relationship 下标，过滤后可能不连续，消费方必须按 index 查找
   assert.equal(path.edges[0].index, 0);
   assert.ok(path.edges.find((item) => item.index === 0));
+});
+
+test("按 index 查找边与节点：下标不连续时不错位、不越界", () => {
+  // 回归背景：证据面板曾按数组位置取边，边下标不连续时选中后整块空白
+  const summary = legacySummary();
+  summary.event_threads[0].relationships = [
+    { from_idx: 0, to_idx: 99, type: "temporal", reasoning: "越界，会被过滤" },
+    { from_idx: 1, to_idx: 0, type: "temporal", reasoning: "保留，原始 index 为 1" },
+  ];
+  const path = buildResearchPaths(summary)[0];
+  assert.equal(path.edges.length, 1);
+  assert.equal(path.edges[0].index, 1);
+  // 数组位置 0 上放的是 index 1 的边，按位置取会错位
+  assert.equal(findPathEdge(path, 1)?.reasoning, "保留，原始 index 为 1");
+  assert.equal(findPathEdge(path, 0), undefined);
+  assert.equal(findPathEdge(path, 1), path.edges[0]);
+  assert.equal(findPathEdge(undefined, 0), undefined);
+  assert.equal(findPathNode(path, 0)?.event.ku_id, "ku-b");
+  assert.equal(findPathNode(path, 1)?.event.ku_id, "ku-a");
+  assert.equal(findPathNode(path, 999), undefined);
+  assert.equal(findPathNode(undefined, 0), undefined);
 });
 
 test("畸形摘要不抛错：非字符串可靠性备注、null 事件", () => {

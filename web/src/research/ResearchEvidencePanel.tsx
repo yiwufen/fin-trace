@@ -4,6 +4,8 @@ import {
   buildEvidenceIndex,
   createFindingFollowUpPrompt,
   createRelationFollowUpPrompt,
+  findPathEdge,
+  findPathNode,
   formatEventDate,
   suggestRelationQuestions,
   CONFIDENCE_LABELS,
@@ -47,10 +49,10 @@ export function ResearchEvidencePanel({
   const path = selection && selection.type !== "finding" ? paths[selection.pathIndex] : undefined;
   // 边的 index 是原始 relationship 下标，过滤无效边后不连续，必须按 index 查找而不是按数组位置
   const edge = path && selection && selection.type === "edge"
-    ? path.edges.find((item) => item.index === selection.edgeIndex)
+    ? findPathEdge(path, selection.edgeIndex)
     : undefined;
   const node = path && selection && selection.type === "node"
-    ? path.nodes.find((item) => item.index === selection.nodeIndex)
+    ? findPathNode(path, selection.nodeIndex)
     : undefined;
   const relatedFindingIds = finding
     ? [finding.id]
@@ -131,9 +133,9 @@ export function ResearchEvidencePanel({
                     {RELATION_LABELS[edge.type]}
                   </div>
                   <h3 className="research-selection-title">
-                    {path.nodes.find((item) => item.index === edge.from_idx)?.event.entity}
+                    {findPathNode(path, edge.from_idx)?.event.entity}
                     <span aria-hidden="true"> → </span>
-                    {path.nodes.find((item) => item.index === edge.to_idx)?.event.entity}
+                    {findPathNode(path, edge.to_idx)?.event.entity}
                   </h3>
                   <div className="research-reasoning">
                     <span>模型关系理由</span>
@@ -156,7 +158,7 @@ export function ResearchEvidencePanel({
                   return <EvidenceCard key={kuId} kuId={kuId} record={record} />;
                 })}
                 {edge && path && [edge.from_idx, edge.to_idx].map((eventIndex, position) => {
-                  const event = path.nodes.find((item) => item.index === eventIndex)?.event;
+                  const event = findPathNode(path, eventIndex)?.event;
                   if (!event) return null;
                   const record = evidenceIndex.get(event.ku_id);
                   return <EvidenceCard key={`${position}-${event.ku_id}`} kuId={event.ku_id} record={record} />;

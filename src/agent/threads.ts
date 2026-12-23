@@ -217,3 +217,28 @@ export function validateThreads(
 
   return { threads: validThreads, warnings };
 }
+
+/** 在已有可靠性备注后追加一条说明，用“；”连接；无已有备注时直接返回新说明。 */
+export function appendReliabilityNote(
+  existingNote: string | null | undefined,
+  note: string,
+): string {
+  const existing = existingNote ?? "";
+  return existing ? `${existing}；${note}` : note;
+}
+
+/**
+ * 把 validateThreads 产生的告警并入可靠性备注。
+ * 去重后最多保留 4 条，超出部分以“等 N 条”提示。
+ * 关系边被删、事件不在归档、因果顺序错误等告警必须进入备注，
+ * 否则路径被删掉部分关系后仍以“完整脉络”呈现。
+ */
+export function mergeThreadWarnings(
+  existingNote: string | null | undefined,
+  warnings: readonly string[],
+): string {
+  if (warnings.length === 0) return existingNote ?? "";
+  const uniqueWarnings = Array.from(new Set(warnings));
+  const overflow = uniqueWarnings.length > 4 ? ` 等 ${uniqueWarnings.length} 条` : "";
+  return appendReliabilityNote(existingNote, uniqueWarnings.slice(0, 4).join("；") + overflow);
+}
