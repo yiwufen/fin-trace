@@ -75,7 +75,7 @@ LLM 输出包含两个部分：
 - relationships（from_idx + to_idx + type + reasoning）
 - time_span
 - confidence
-- source_finding_ids
+- source_finding_ids（可选；缺失时由代码置为 `[]`，不从 LLM 输出推断）
 
 ---
 
@@ -85,11 +85,15 @@ LLM 输出包含两个部分：
 |--------|------|---------|
 | 1. ku_id 存在性 | 每个 thread_event 的 ku_id 必须在 raw_event_archive 中 | 移除幻觉事件，剩余 <3 则丢弃整条 Thread |
 | 1b. 快照过滤 | event_data_type=streaming_snapshot 的事件不入因果链 | 移除（快照是瞬时观测值，不能承载因果关系，见 data-taxonomy.md） |
-| 2. 时间线一致性 | causal 关系的 from_event 必须在 to_event 之前（支持 ISO/季度/月份/年份时间格式解析） | 标注问题但保留 |
+| 1c. 归档回填 | 保留事件的 ku_id / entity / event_type / timestamp / description 一律取 raw_event_archive 同 KU 记录，ThreadEvent 仍为这五个字段 | LLM 复述与原文不一致时以归档覆盖，工作台证据面板与路径节点同源 |
+| 1d. 下标重排 | 剔除事件后按 index map（旧下标 → 新下标）改写 relationships 的 from_idx / to_idx | 任一端引用已剔除事件、下标非整数或越界 → 整条边删除；不改指向其他事件，也不补边 |
+| 2. 时间线一致性 | causal 关系的 from_event 必须在 to_event 之前（支持 ISO/季度/月份/年份时间格式解析），时间取回填后的归档值 | 标注问题但保留 |
 | 3. 关系类型 | 只允许 4 种类型 | 非法类型钳制为 entity_shared |
 | 4. Thread 长度 | >10 个事件可能是过度串连 | 标注警告但保留 |
 
-移除幻觉/快照事件后需要重新计算 relationship 的索引（越界引用直接过滤）。
+输出归一化只补缺失字段：`time_span` 缺失时按保留事件的归档时间计算 earliest / latest；`source_finding_ids` 缺失时置为 `[]`；`relationships` / `thread_events` 缺失或非数组时按空数组处理。`summary` / `narrative` / `confidence` 以及已有的 `time_span` 不因事件剔除而改写。
+
+测试：`npx tsx tests/unit/event-threads-validation.test.ts`，覆盖中间事件剔除后的下标重排、引用已剔除事件的边删除、无效 KU 剔除、流式快照剔除、字段以归档为准、越界关系不崩溃、旧输入缺字段兼容。
 
 ---
 

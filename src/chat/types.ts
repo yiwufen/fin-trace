@@ -2,8 +2,10 @@
 //
 // ChatMessage 对应 Anthropic API 的 message 格式，支持多模态 content blocks。
 // ExplorationSummary 是探索结果的截断摘要，注入外层对话上下文。
+// 其中 reliability_note / evidence_records 只供工作台（SSE / 持久化 tool_result）使用，
+// 送外层 LLM 前由 result-formatter.sanitizeToolResultForLlm 剔除（见 loop.ts）。
 
-import type { Finding, EventThread } from "../agent/state.js";
+import type { Finding, EventThread, EventDataType } from "../agent/state.js";
 
 // ─── 对话消息 ───
 
@@ -36,6 +38,21 @@ export interface ToolResultBlock {
 
 // ─── 探索摘要 — 存在 tool_result 中，注入外层上下文 ───
 
+/**
+ * 工作台证据记录：只包含本次结果实际引用的 KU，不是完整事件归档。
+ * 字段与 RawEvent 一致；由 thread_events 退回构造时 source_step / event_data_type 缺省。
+ */
+export interface EvidenceRecord {
+  ku_id: string;
+  entity: string;
+  event_type: string;
+  timestamp: string;
+  description: string;
+  cluster_id?: string;
+  source_step?: number;
+  event_data_type?: EventDataType;
+}
+
 export interface ExplorationSummary {
   goal: string;
   seed_entities: string[];
@@ -48,4 +65,8 @@ export interface ExplorationSummary {
     events_buffered: number;
     completion_reason: string;
   };
+  /** 调查降级、强制终止与覆盖局限；旧会话可能没有此字段。 */
+  reliability_note?: string | null;
+  /** 供工作台核验的引用证据；不注入外层 LLM 上下文。 */
+  evidence_records?: EvidenceRecord[];
 }

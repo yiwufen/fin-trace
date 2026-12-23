@@ -1042,6 +1042,9 @@ export async function runExploration(
         // 快速结束：使用已有 findings，不生成 event threads
         state.final_findings = deduplicateFindings(state.key_insights);
         state.event_threads = [];
+        // 落到 state，assembleOutput 才能据此给出 cancelled 与取消备注
+        state.cancelled = true;
+        state.reliability_note = "用户取消探索";
         onStep?.({
           type: "finalize",
           step: state.step_count,
@@ -1518,6 +1521,16 @@ function handleFinalize(
     if (threadsDropped > 0) {
       const existing = state.reliability_note ?? "";
       const note = `${threadsDropped} threads 被丢弃（验证失败）`;
+      state.reliability_note = existing ? `${existing}；${note}` : note;
+    }
+
+    // 关系边被删、事件不在归档、因果顺序错误等验证告警必须进入可靠性备注，
+    // 否则路径被删掉部分关系后仍以“完整脉络”呈现。
+    if (warnings.length > 0) {
+      const uniqueWarnings = Array.from(new Set(warnings));
+      const overflow = uniqueWarnings.length > 4 ? ` 等 ${uniqueWarnings.length} 条` : "";
+      const note = uniqueWarnings.slice(0, 4).join("；") + overflow;
+      const existing = state.reliability_note ?? "";
       state.reliability_note = existing ? `${existing}；${note}` : note;
     }
 

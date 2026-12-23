@@ -190,6 +190,18 @@ export type ChatContentBlock =
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
   | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
 
+/** 工作台证据记录：只包含本次结果实际引用的 KU，不是完整事件归档。 */
+export interface EvidenceRecord {
+  ku_id: string;
+  entity: string;
+  event_type: string;
+  timestamp: string;
+  description: string;
+  cluster_id?: string;
+  source_step?: number;
+  event_data_type?: "structural_fact" | "streaming_snapshot" | "aggregate_metric" | "unknown";
+}
+
 export interface ExplorationSummary {
   goal: string;
   seed_entities: string[];
@@ -202,6 +214,10 @@ export interface ExplorationSummary {
     events_buffered: number;
     completion_reason: string;
   };
+  /** 调查降级、强制终止与覆盖局限；旧会话可能没有此字段。 */
+  reliability_note?: string | null;
+  /** 供工作台核验的引用证据；不注入外层 LLM 上下文。 */
+  evidence_records?: EvidenceRecord[];
 }
 
 // ─── 聊天 SSE 事件类型 ───

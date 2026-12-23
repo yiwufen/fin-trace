@@ -16,7 +16,7 @@
 import { randomUUID } from "node:crypto";
 import type { ChatMessage, ContentBlock, TextBlock, ToolUseBlock, ToolResultBlock } from "./types.js";
 import { getSystemPrompt, getEnvironmentContext, type ChatMode } from "./prompt.js";
-import { formatExplorationResult } from "./result-formatter.js";
+import { formatExplorationResult, sanitizeToolResultForLlm } from "./result-formatter.js";
 import { createLlmClient } from "../llm/client.js";
 import { toLlmApiError } from "../llm/errors.js";
 import { createLogger } from "../logger.js";
@@ -107,6 +107,8 @@ export async function handleUserMessage(
 //
 // 关键规则：Anthropic API 要求 tool_result 必须在 user 消息中。
 // 按块顺序扫描，遇到 tool_result 时分叉为独立的 user 消息。
+// 持久化的 tool_result 含工作台字段（reliability_note / evidence_records），
+// 送 LLM 前经 sanitizeToolResultForLlm 剔除：只改写送 LLM 的副本，不改持久化消息。
 
 function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
   const result: MessageParam[] = [];
@@ -129,7 +131,7 @@ function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
         pendingToolResults.push({
           type: "tool_result",
           tool_use_id: block.tool_use_id,
-          content: block.content,
+          content: sanitizeToolResultForLlm(block.content),
           ...(block.is_error ? { is_error: true } : {}),
         });
       } else {
@@ -165,7 +167,7 @@ function blockToApiBlock(block: ContentBlock): LlmContentBlock {
       return {
         type: "tool_result",
         tool_use_id: block.tool_use_id,
-        content: block.content,
+        content: sanitizeToolResultForLlm(block.content),
         ...(block.is_error ? { is_error: true } : {}),
       };
   }
@@ -339,7 +341,7 @@ async function runOuterTurn(
         };
 
         // 执行内层探索，透传 step/finalize 事件，注入 tool_use_id 供前端区分并行交织
-        const { output } = await runExploration(
+        const { output, state } = await runExploration(
           explorationInput,
           (event: StepEvent) => {
             const enriched = { ...event, tool_use_id: tb.id };
@@ -355,10 +357,12 @@ async function runOuterTurn(
           signal,
         );
 
+        // 第四参数：state.raw_event_archive 用于提取被引用 KU 的完整证据记录（不导出完整 archive）
         const summary = formatExplorationResult(
           output,
           explorationInput.goal,
           explorationInput.seed_entities,
+          state.raw_event_archive,
         );
 
         broadcast("tool_result", {
@@ -367,6 +371,7 @@ async function runOuterTurn(
           result: summary,
         });
 
+        // 持久化与广播使用含工作台字段的 JSON；送外层 LLM 的副本在下方收集时剔除这两个字段
         resultByToolUseId.set(tb.id, { summaryJson: JSON.stringify(summary) });
       } catch (err) {
         const errorMsg = String((err as Error)?.message ?? err);
@@ -401,10 +406,11 @@ async function runOuterTurn(
           tool_use_id: tb.id,
           content: result.summaryJson,
         });
+        // 外层 LLM 只能看到剔除 reliability_note / evidence_records 后的旧形状
         apiToolResults.push({
           type: "tool_result",
           tool_use_id: tb.id,
-          content: result.summaryJson,
+          content: sanitizeToolResultForLlm(result.summaryJson),
         });
       } else if (result.error) {
         toolResultBlocks.push({
