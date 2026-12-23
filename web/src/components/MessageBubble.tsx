@@ -2,12 +2,14 @@ import type { ChatMessage, ChatContentBlock, ExplorationSummary } from "../types
 import { StreamingText } from "./StreamingText";
 import { FindingCard } from "./FindingCard";
 import { ThreadTimeline } from "./ThreadTimeline";
+import { getInvestigationStatus } from "../research/model";
 
 interface Props {
   message: ChatMessage;
+  onOpenResearch?: (summary: ExplorationSummary) => void;
 }
 
-export function MessageBubble({ message }: Props) {
+export function MessageBubble({ message, onOpenResearch }: Props) {
   const isUser = message.role === "user";
 
   if (isUser) {
@@ -16,7 +18,7 @@ export function MessageBubble({ message }: Props) {
       return (
         <div className="space-y-3 max-w-[90%]">
           {message.content.map((block, i) => (
-            <ContentBlockView key={i} block={block} />
+            <ContentBlockView key={i} block={block} onOpenResearch={onOpenResearch} />
           ))}
         </div>
       );
@@ -54,7 +56,7 @@ export function MessageBubble({ message }: Props) {
   );
 }
 
-function ContentBlockView({ block }: { block: ChatContentBlock }) {
+function ContentBlockView({ block, onOpenResearch }: { block: ChatContentBlock; onOpenResearch?: (summary: ExplorationSummary) => void }) {
   switch (block.type) {
     case "text":
       return (
@@ -88,12 +90,17 @@ function ContentBlockView({ block }: { block: ChatContentBlock }) {
 
       let summary: ExplorationSummary | null = null;
       try {
-        summary = JSON.parse(block.content) as ExplorationSummary;
+        const parsed: unknown = JSON.parse(block.content);
+        // JSON.parse("null") / "1" 不抛错，但不是可用摘要
+        summary = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as ExplorationSummary)
+          : null;
       } catch {
         return null;
       }
+      if (!summary) return null;
 
-      return <ExplorationResultInline summary={summary} />;
+      return <ExplorationResultInline summary={summary} onOpenResearch={onOpenResearch} />;
     }
 
     default:
@@ -110,33 +117,48 @@ function renderTextBlocks(blocks: ChatContentBlock[]): string {
 
 // ─── 内联探索结果 ───
 
-export function ExplorationResultInline({ summary }: { summary: ExplorationSummary }) {
-  const hasFindings = summary.findings.length > 0;
-  const hasThreads = summary.event_threads.length > 0;
-  const isMcpUnavailable = summary.stats.completion_reason === "mcp_unavailable";
+export function ExplorationResultInline({ summary, onOpenResearch }: { summary: ExplorationSummary; onOpenResearch?: (summary: ExplorationSummary) => void }) {
+  const findings = Array.isArray(summary.findings) ? summary.findings : [];
+  const threads = Array.isArray(summary.event_threads) ? summary.event_threads : [];
+  const hasFindings = findings.length > 0;
+  const hasThreads = threads.length > 0;
+  const isMcpUnavailable = summary.stats?.completion_reason === "mcp_unavailable";
+  const status = getInvestigationStatus(summary);
+  const hasContent = hasFindings || hasThreads;
 
   return (
     <div className="bg-white border border-gray-200 rounded-2xl rounded-bl-md p-4 space-y-3">
-      <div className="flex items-center gap-2 text-xs text-gray-500">
-        <span className="font-medium text-gray-700">探索完成</span>
-        <span>深度 {summary.stats.steps} 步</span>
-        <span>·</span>
-        <span>{summary.stats.entities_visited} 实体</span>
-        <span>·</span>
-        <span>{summary.stats.findings_count} 发现</span>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs text-gray-500 min-w-0">
+          <span className="font-medium text-gray-700">{status.title}</span>
+          <span>深度 {summary.stats?.steps ?? 0} 步</span>
+          <span>·</span>
+          <span>{summary.stats?.entities_visited ?? 0} 实体</span>
+          <span>·</span>
+          <span>{summary.stats?.findings_count ?? findings.length} 发现</span>
+        </div>
+        {onOpenResearch && hasContent && (
+          <button
+            type="button"
+            onClick={() => onOpenResearch(summary)}
+            className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            打开调查工作台 <span aria-hidden="true">↗</span>
+          </button>
+        )}
       </div>
 
       {hasFindings && (
         <div className="space-y-2">
           <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-            Findings ({summary.findings.length})
+            Findings ({findings.length})
           </h4>
-          {summary.findings.slice(0, 10).map((f) => (
+          {findings.slice(0, 10).map((f) => (
             <FindingCard key={f.id} finding={f} />
           ))}
-          {summary.findings.length > 10 && (
+          {findings.length > 10 && (
             <p className="text-xs text-gray-400">
-              ... 还有 {summary.findings.length - 10} 条 finding
+              ... 还有 {findings.length - 10} 条 finding
             </p>
           )}
         </div>
@@ -145,22 +167,36 @@ export function ExplorationResultInline({ summary }: { summary: ExplorationSumma
       {hasThreads && (
         <div className="space-y-2">
           <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-            事件脉络 ({summary.event_threads.length})
+            事件脉络 ({threads.length})
           </h4>
-          {summary.event_threads.map((t) => (
+          {threads.map((t) => (
             <ThreadTimeline key={t.id} thread={t} />
           ))}
         </div>
       )}
 
-      {!hasFindings && !hasThreads && isMcpUnavailable && (
+      {summary.reliability_note && (
+        <p className="text-xs text-amber-700">{summary.reliability_note}</p>
+      )}
+
+      {!hasContent && isMcpUnavailable && (
         <p className="text-sm text-amber-600">
           知识图谱服务暂不可用，未能执行探索。请稍后重试。
         </p>
       )}
 
-      {!hasFindings && !hasThreads && !isMcpUnavailable && (
+      {!hasContent && !isMcpUnavailable && (
         <p className="text-sm text-gray-400">未发现相关线索</p>
+      )}
+
+      {onOpenResearch && hasContent && (
+        <button
+          type="button"
+          onClick={() => onOpenResearch(summary)}
+          className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs font-medium text-gray-700 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+        >
+          查看关系路径、证据与调查局限 <span aria-hidden="true">→</span>
+        </button>
       )}
     </div>
   );

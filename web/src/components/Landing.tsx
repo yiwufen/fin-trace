@@ -2,6 +2,8 @@ import { useState, useEffect } from "react";
 import type { Session } from "../types";
 import { getAccountConfig, getPublicDemo, type AccountConfig } from "../api";
 import { MessageBubble } from "./MessageBubble";
+import { ResearchWorkbench } from "../research/ResearchWorkbench";
+import type { ExplorationSummary } from "../types";
 
 /**
  * 公开落地页（未登录访客的首屏）。
@@ -17,6 +19,7 @@ export function Landing() {
   const [demo, setDemo] = useState<Session | null>(null);
   const [demoLoading, setDemoLoading] = useState(true);
   const [demoExpanded, setDemoExpanded] = useState(false);
+  const [researchSummary, setResearchSummary] = useState<ExplorationSummary | null>(null);
 
   // 加载账号配置（决定 CTA 文案）+ 公开 demo（只读，不计次）
   useEffect(() => {
@@ -97,11 +100,15 @@ export function Landing() {
       {/* ─── 真实案例 Demo ─── */}
       <section className="max-w-3xl mx-auto px-4 pb-12">
         <DemoSection
+          onOpenResearch={setResearchSummary}
           demo={demo}
           loading={demoLoading}
           expanded={demoExpanded}
           onToggle={() => setDemoExpanded((v) => !v)}
         />
+        {researchSummary && (
+          <ResearchWorkbench summary={researchSummary} onClose={() => setResearchSummary(null)} />
+        )}
       </section>
 
       {/* ─── dsh 插件（终端形态）─── */}
@@ -135,11 +142,13 @@ function DemoSection({
   loading,
   expanded,
   onToggle,
+  onOpenResearch,
 }: {
   demo: Session | null;
   loading: boolean;
   expanded: boolean;
   onToggle: () => void;
+  onOpenResearch: (summary: ExplorationSummary) => void;
 }) {
   if (loading) {
     return (
@@ -223,7 +232,7 @@ function DemoSection({
           {messages.length > 0 ? (
             <div className="pt-4 space-y-4">
               {messages.map((msg, i) => (
-                <MessageBubble key={i} message={msg} />
+                <MessageBubble key={i} message={msg} onOpenResearch={onOpenResearch} />
               ))}
             </div>
           ) : (

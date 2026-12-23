@@ -94,6 +94,8 @@ export interface ExplorationState {
   final_findings?: Finding[];
   event_threads?: EventThread[];
   reliability_note?: string;
+  /** 用户取消探索：completion_reason 必须落到 cancelled，不能被后续判定覆盖 */
+  cancelled?: boolean;
 
   // ─── 时间上下文（运行时注入）───
   temporal_context?: TemporalContext;

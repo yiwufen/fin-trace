@@ -1,9 +1,10 @@
-import { useRef, useEffect } from "react";
+import { useCallback, useRef, useEffect, useState } from "react";
 import type { ChatMessage, TurnSegment, ToolSegment } from "../types";
 import { MessageBubble, ExplorationResultInline } from "./MessageBubble";
 import { ChatInput } from "./ChatInput";
 import { StreamingText } from "./StreamingText";
 import { StepProgress } from "./StepProgress";
+import { ResearchWorkbench } from "../research/ResearchWorkbench";
 
 interface Props {
   sessionId: string;
@@ -25,6 +26,9 @@ export function ChatView({
   reconnecting,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [researchSummary, setResearchSummary] = useState<import("../types").ExplorationSummary | null>(null);
+  const [researchDraft, setResearchDraft] = useState("");
+  const consumeResearchDraft = useCallback(() => setResearchDraft(""), []);
 
   // 自动滚到底部
   useEffect(() => {
@@ -44,7 +48,7 @@ export function ChatView({
           <div className="max-w-3xl mx-auto px-4 py-4 space-y-4">
             {/* 历史消息 */}
             {messages.map((msg, i) => (
-              <MessageBubble key={i} message={msg} />
+              <MessageBubble key={i} message={msg} onOpenResearch={setResearchSummary} />
             ))}
 
             {/* 实时流式 segments */}
@@ -61,7 +65,7 @@ export function ChatView({
                     );
                   }
                   // tool segment
-                  return <ExplorationBlock key={seg.tool_use_id} segment={seg} />;
+                  return <ExplorationBlock key={seg.tool_use_id} segment={seg} onOpenResearch={setResearchSummary} />;
                 })}
               </div>
             )}
@@ -83,7 +87,14 @@ export function ChatView({
         )}
       </div>
 
-      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} />
+      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={researchDraft} onDraftConsumed={consumeResearchDraft} />
+      {researchSummary && (
+        <ResearchWorkbench
+          summary={researchSummary}
+          onClose={() => setResearchSummary(null)}
+          onFollowUp={(prompt) => { setResearchDraft(prompt); setResearchSummary(null); }}
+        />
+      )}
     </div>
   );
 }
@@ -113,7 +124,7 @@ function EmptyState() {
 
 // ─── 实时探索块 — 单次 graph_explore 调用的完整生命周期 ───
 
-function ExplorationBlock({ segment }: { segment: ToolSegment }) {
+function ExplorationBlock({ segment, onOpenResearch }: { segment: ToolSegment; onOpenResearch: (summary: import("../types").ExplorationSummary) => void }) {
   const isRunning = segment.status === "running";
   const hasAnalysisSteps = segment.steps.some(
     (s) => s.type === "analyzing_events" || s.type === "extracting_findings" || s.type === "building_threads" || s.type === "validating"
@@ -143,7 +154,7 @@ function ExplorationBlock({ segment }: { segment: ToolSegment }) {
       {/* 结果内联展示 */}
       {segment.result && (
         <div className="mt-2">
-          <ExplorationResultInline summary={segment.result} />
+          <ExplorationResultInline summary={segment.result} onOpenResearch={onOpenResearch} />
         </div>
       )}
     </div>

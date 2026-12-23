@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 
 interface Props {
   onSend: (text: string) => void;
@@ -6,11 +6,30 @@ interface Props {
   /** 处理中但实际是断线重连状态（非活跃任务） */
   reconnecting?: boolean;
   onStop?: () => void;
+  /** 外部回填的追问草稿，只填入输入框，不自动发送 */
+  draft?: string;
+  onDraftConsumed?: () => void;
 }
 
-export function ChatInput({ onSend, isProcessing, reconnecting, onStop }: Props) {
+export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, onDraftConsumed }: Props) {
   const [text, setText] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!draft) return;
+    setText(draft);
+    // 先聚焦与自适应高度，再通知父组件清空 draft：同步消费会触发本 effect 的 cleanup 清掉定时器
+    const timer = window.setTimeout(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.style.height = "auto";
+        el.style.height = Math.min(el.scrollHeight, 200) + "px";
+      }
+      onDraftConsumed?.();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [draft, onDraftConsumed]);
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
