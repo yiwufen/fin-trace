@@ -11,6 +11,7 @@
 #   - 发布按 digest 拉取；IMAGE_TAG 与 IMAGE_REFERENCE 在切换成功前不落盘
 #   - Compose 配置取目标 tag 的提交快照，数据与 config.json 仍使用当前部署目录
 #   - 任一步切换失败自动回滚到部署前的 digest 与配置快照（仅正常发布）
+#   - 镜像拉取带有限次重试：服务器经代理访问 GHCR 不稳定，重试耗尽才视为失败
 
 set -Eeuo pipefail
 
@@ -36,6 +37,30 @@ ENV_BACKUP_EXISTS=0
 
 log()  { printf '[deploy] %s\n' "$*"; }
 warn() { printf '[deploy] WARN: %s\n' "$*" >&2; }
+
+# 服务器经代理拉 GHCR 的失败形态有 TLS handshake timeout、拉到一半 EOF、以及对真实存在的
+# digest 报 not found（代理链路假阴性），重跑即恢复。有限次重试并线性退避，让单次 run 内自愈，
+# 避免人工重跑 workflow。只包裹拉取动作；切换后的失败仍直接走回滚，不重试。
+RETRY_ATTEMPTS="${RETRY_ATTEMPTS:-3}"
+RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-15}"
+
+with_retry() {
+  local desc="$1" attempt=1 delay
+  shift
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$attempt" -ge "$RETRY_ATTEMPTS" ]; then
+      warn "${desc} 连续 ${attempt} 次失败"
+      return 1
+    fi
+    delay=$((RETRY_BASE_DELAY * attempt))
+    warn "${desc} 第 ${attempt} 次失败，${delay}s 后重试"
+    attempt=$((attempt + 1))
+    sleep "$delay"
+  done
+}
 
 usage() {
   cat <<'USAGE'
@@ -97,7 +122,7 @@ restore_env_backup() {
 
 resolve_image_digest() {
   local tag="$1" digests
-  docker pull "${IMAGE_REPO}:${tag}"
+  with_retry "docker pull ${IMAGE_REPO}:${tag}" docker pull "${IMAGE_REPO}:${tag}"
   digests="$(docker image inspect "${IMAGE_REPO}:${tag}" --format '{{range .RepoDigests}}{{println .}}{{end}}')"
   printf '%s\n' "$digests" | awk -v prefix="${IMAGE_REPO}@" \
     'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }'
@@ -302,9 +327,9 @@ else
 fi
 
 log "拉取已扫描镜像 ${IMAGE_REF}"
-docker pull "$IMAGE_REF"
+with_retry "docker pull ${IMAGE_REF}" docker pull "$IMAGE_REF"
 compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" config --quiet
-compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" pull "$SERVICE"
+with_retry "compose pull ${TAG_AND_DIGEST}" compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" pull "$SERVICE"
 expected_image="$(docker image inspect "$IMAGE_REF" --format '{{.Id}}')"
 
 mkdir -p "$STATE_DIR"

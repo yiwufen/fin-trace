@@ -47,6 +47,20 @@ if [ "$1" = "pull" ]; then
   case "$2" in
     *:v1.2.2) printf '%s\n' "$MOCK_DIGEST_V2" > "$MOCK_STATE_DIR/resolved-v1.2.2" ;;
   esac
+  # 目标 digest 的拉取按场景失败：pull_retry_target 首次失败后成功；pull_fail_target 一直失败。
+  case "${MOCK_SCENARIO:-}" in
+    pull_retry_target|pull_fail_target)
+      if [[ "$2" == *"$MOCK_DIGEST_V3" ]]; then
+        count_file="${MOCK_STATE_DIR}/pull-v3-count"
+        count="$(cat "$count_file" 2>/dev/null || echo 0)"
+        count=$((count + 1))
+        printf '%s\n' "$count" > "$count_file"
+        if [ "${MOCK_SCENARIO}" = "pull_fail_target" ] || [ "$count" -lt 2 ]; then
+          exit 1
+        fi
+      fi
+      ;;
+  esac
   exit 0
 fi
 
