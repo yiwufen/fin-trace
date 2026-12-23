@@ -1,6 +1,6 @@
 # Event Thread — FINALIZE 阶段的 Thread 构建
 
-> 状态: 已实现（v3 五意图架构） | 已对齐: 6712a01 (2026-12-23)
+> 状态: 已实现（v3 五意图架构） | 已对齐: 697ce32 (2026-12-23)
 >
 > 源码: `src/agent/threads.ts`（验证）、`src/agent/loop.ts` handleFinalize。
 
