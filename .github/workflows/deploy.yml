@@ -3,7 +3,7 @@ name: Release
 # 发布流程：push tag vX.Y.Z 触发。
 #   1. 校验 tag 打在 main 提交上，且与 package.json 的 version 一致
 #   2. typecheck + 单元测试
-#   3. 构建一次 OCI 归档（含 provenance + SBOM）→ Trivy 扫描归档
+#   3. 构建一次 OCI 归档（含 provenance + SBOM）→ 解包扫描 OCI layout
 #      → 扫描通过后用 Skopeo 保留 digest 推送同一归档到 GHCR（:vX.Y.Z 与 :latest）
 #   4. SSH 服务器按 digest 部署目标 tag 的配置快照
 #
@@ -26,6 +26,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/yiwufen/fin-trace
   OCI_ARCHIVE: /tmp/fin-trace-release.oci.tar
+  OCI_LAYOUT: /tmp/fin-trace-release-oci
 
 jobs:
   release:
@@ -102,10 +103,17 @@ jobs:
           provenance: true
           sbom: true
 
+      - name: Extract the OCI archive for Trivy
+        run: |
+          set -euo pipefail
+          mkdir -p "$OCI_LAYOUT"
+          tar -xf "$OCI_ARCHIVE" -C "$OCI_LAYOUT"
+          test -s "$OCI_LAYOUT/index.json"
+
       - name: Scan app dependencies (Trivy, blocking)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
-          input: ${{ env.OCI_ARCHIVE }}
+          input: ${{ env.OCI_LAYOUT }}
           format: table
           exit-code: 1
           ignore-unfixed: true
@@ -115,7 +123,7 @@ jobs:
       - name: Scan OS packages (Trivy, report only)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
-          input: ${{ env.OCI_ARCHIVE }}
+          input: ${{ env.OCI_LAYOUT }}
           format: table
           exit-code: 0
           ignore-unfixed: true

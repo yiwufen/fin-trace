@@ -17,6 +17,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  OCI_ARCHIVE: /tmp/fin-trace-ci.oci.tar
+  OCI_LAYOUT: /tmp/fin-trace-ci-oci
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -46,22 +50,29 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 
-      - name: Build image (validation only, not pushed)
+      - name: Build CI OCI archive (validation only, not pushed)
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
-          load: true
           push: false
-          provenance: false
-          sbom: false
+          outputs: type=oci,dest=${{ env.OCI_ARCHIVE }}
           tags: fin-trace:ci
           cache-from: type=gha,scope=fin-trace
           cache-to: type=gha,mode=max,scope=fin-trace
+          provenance: true
+          sbom: true
+
+      - name: Extract the CI OCI archive for Trivy
+        run: |
+          set -euo pipefail
+          mkdir -p "$OCI_LAYOUT"
+          tar -xf "$OCI_ARCHIVE" -C "$OCI_LAYOUT"
+          test -s "$OCI_LAYOUT/index.json"
 
       - name: Scan image (Trivy, same gate as Release)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
-          image-ref: fin-trace:ci
+          input: ${{ env.OCI_LAYOUT }}
           format: table
           exit-code: 1
           ignore-unfixed: true
