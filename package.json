@@ -1,6 +1,6 @@
 {
   "name": "fin-trace",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Multi-hop relationship reasoning agent for financial knowledge graphs",
   "main": "dist/index.js",
   "bin": {
@@ -21,7 +21,7 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "npm run test:unit",
-    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts && tsx tests/unit/research-summary.test.ts && tsx tests/unit/research-workbench-model.test.ts && tsx tests/unit/research-path-geometry.test.ts && tsx tests/unit/message-bubble-workbench-entry.test.ts && tsx tests/unit/event-threads-validation.test.ts && tsx tests/deploy-script.test.ts"
+    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts && tsx tests/unit/research-summary.test.ts && tsx tests/unit/research-workbench-model.test.ts && tsx tests/unit/research-path-geometry.test.ts && tsx tests/unit/message-bubble-workbench-entry.test.ts && tsx tests/unit/event-threads-validation.test.ts && tsx tests/deploy-script.test.ts && tsx tests/unit/sw-registration.test.ts"
   },
   "keywords": [
     "fin-trace",

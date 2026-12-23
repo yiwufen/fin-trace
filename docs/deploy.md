@@ -137,7 +137,7 @@ CI 自动完成：
 3. buildx 单次构建带 provenance/SBOM 的 OCI 归档 → 解包为 OCI layout 后由 Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
 4. 扫描通过后用 Skopeo 保留 digest 推送同一归档到 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
 5. SSH 服务器先执行 `git pull --ff-only origin main` 同步部署工具，再调用 `bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...`；Release 与 Rollback 都在调用脚本前同步，避免旧脚本不识别新参数
-6. 部署脚本：预检 → `git pull --ff-only` 同步工具 → 生成目标 tag 配置快照 → 按 digest 拉取并校验 Compose → 原子写 `.env` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
+6. 部署脚本：预检 → `git pull --ff-only` 同步工具 → 生成目标 tag 配置快照 → 按 digest 拉取（失败自动重试，最多 3 次）并校验 Compose → 原子写 `.env` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
 7. 切换后失败：自动回滚到部署前的 digest 与 Compose 配置快照（仅当旧 tag 也是 `vX.Y.Z`）；配置校验失败发生在写 `.env` 之前，不会留下错误版本记录
 
 **Trivy 阻断处理**：日志会列出包名 / CVE / 修复版本。在分支执行 `npm audit fix`（或升级对应依赖）→ `npm audit --omit=dev` 清零 → PR 合并（CI 用同一规则扫描）→ `npm version` 升版 → 打**新** tag。已推送的 tag 不要复用或强推；2026-12-21 之前发布的镜像是在推送后才扫描，`v1.2.2` 是唯一一个带已知 CRITICAL 进入 GHCR 的版本（未部署），可删除。
@@ -219,12 +219,15 @@ ssh deployer@182.61.1.77 'tar czf - ~/fin-trace/data' > fin-trace-data-backup-$(
 - **账户注册需邀请码**：邀请码在管理后台（`/admin`）维护，存于 `data/settings.json` 的 `web.invite_codes`
 - **用户数据**：`data/users.json`；备份 `data/` 目录即覆盖会话、设置（admin_token/邀请码）、分享令牌与用户
 - **健康检查**：容器 HEALTHCHECK + CI 部署脚本均使用 `/api/health`（旧镜像回退 `/`）
+- **Service Worker 更新**：注册 URL 为 `/sw.js?v=<package.json version>`，每个版本都是全新的缓存 key，浏览器与 CDN 边缘都必然回源拿最新 `sw.js`。源站虽对 `sw.js` 返回 `no-cache`，但 Cloudflare 的 Browser Cache TTL 会按 `.js` 扩展名把响应头改写成 `max-age=14400`，不能依赖源站头。`CACHE_VERSION` 只在需要丢弃旧缓存内容时才升
 
 ## 踩坑记录
 
 ### ghcr.io 拉取失败
 
 pull 走 dockerd 代理（systemd drop-in）。失败时依次检查：`systemctl show docker --property=Environment`（代理是否生效）、`curl -x http://127.0.0.1:7890 -sI https://ghcr.io/v2/`（代理规则是否放行 GitHub CDN）。
+
+`scripts/deploy.sh` 对 `docker pull` 与切换前的 `compose pull` 做有限次重试（`RETRY_ATTEMPTS`，默认 3 次；退避 `RETRY_BASE_DELAY` × 次序，默认 15s / 30s）。已观察到的失败形态有 TLS handshake timeout、拉到一半 EOF、以及对真实存在的 digest 报 not found（代理链路假阴性，本机匿名 HEAD 同一 digest 返回 200）。重试耗尽才视为失败，此时仍发生在写 `.env` 之前，线上不受影响。Release / Rollback 的 ssh `command_timeout` 为 40 分钟，覆盖最坏情况（3 次拉取 + `up --wait` 180s + 健康检查），不要调回 10 分钟。
 
 ### 服务器 checkout 必须保持干净
 

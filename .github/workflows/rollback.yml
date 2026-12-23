@@ -22,7 +22,7 @@ concurrency:
 jobs:
   rollback:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     environment: production
     steps:
       - name: Validate input
@@ -57,8 +57,10 @@ jobs:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          timeout: 10m
-          command_timeout: 10m
+          # 服务器经代理拉 GHCR 单次可能接近 10 分钟；deploy.sh 内部最多尝试 3 次（退避 15s/30s），
+          # 加上 up --wait 180s 与健康检查，最坏约 35 分钟。超时须留足，否则脚本在切换前被掐断。
+          timeout: 40m
+          command_timeout: 40m
           envs: TAG,DIGEST
           script: |
             set -euo pipefail

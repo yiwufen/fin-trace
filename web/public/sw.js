@@ -9,7 +9,10 @@
 // 更新策略:
 //   - CACHE_VERSION 改变时，新 SW 接管并清理旧缓存
 //   - skipWaiting + clients.claim 让新版本立即生效
-//   - sw.js 本身由服务器以 no-cache 提供，确保浏览器总能拿到最新版
+//   - 注册 URL 为 /sw.js?v=<package.json version>（见 main.tsx）。每个版本都是全新的缓存 key，
+//     浏览器与 CDN 边缘都必然回源取最新的 sw.js。仅靠源站的 no-cache 头不够：CDN 的
+//     Browser Cache TTL 规则会按 .js 扩展名把它改写成 max-age=14400。
+//   - 版本参数只保证 sw.js 本身能分发到位；需要丢弃旧缓存内容时才升 CACHE_VERSION
 
 const CACHE_VERSION = "v1";
 const CACHE_NAME = `graph-explorer-${CACHE_VERSION}`;

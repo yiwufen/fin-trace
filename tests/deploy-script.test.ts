@@ -171,6 +171,13 @@ await test("Release 与 Rollback 共用生产并发组并传递 digest", () => {
   assert.ok(rollback.includes('--tag "${TAG}" --digest "${DIGEST}" --rollback'));
 });
 
+await test("发布与回滚的 ssh 超时覆盖脚本内最坏拉取耗时", () => {
+  for (const file of ["deploy.yml", "rollback.yml"]) {
+    const workflow = readFileSync(join(ROOT, ".github", "workflows", file), "utf8");
+    assert.ok(/\bcommand_timeout: 40m/.test(workflow), `${file} command_timeout 须覆盖 3 次拉取加 up --wait`);
+    assert.ok(/timeout-minutes: 45/.test(workflow), `${file} job 超时须大于 command_timeout`);
+  }
+});
 await test("发布与回滚在调用部署脚本前始终同步 main", () => {
   for (const file of ["deploy.yml", "rollback.yml"]) {
     const workflow = readFileSync(join(ROOT, ".github", "workflows", file), "utf8");
@@ -199,6 +206,27 @@ await test("正常发布按 digest 拉取并使用目标 tag 的配置", () => {
   assert.ok(contexts[0].includes(`IMAGE_TAG=v1.2.3@${D3}`));
 });
 
+await test("镜像拉取首次失败时在脚本内重试，成功后继续部署", () => {
+  const result = runDeploy({
+    name: "pull_retry_target",
+    digest: D3,
+    initialEnv: `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\n`,
+  });
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(linesContaining(result.log, `docker pull ${REPO}@${D3}`).length, 2);
+  assert.ok(result.stderr.includes("第 1 次失败"), result.stderr);
+  assert.equal(linesContaining(result.log, "command=up").length, 1);
+  assert.ok(result.env.includes(`IMAGE_REFERENCE=${REPO}@${D3}`));
+});
+
+await test("镜像拉取重试耗尽时部署失败且不改动 .env", () => {
+  const initialEnv = `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\n`;
+  const result = runDeploy({ name: "pull_fail_target", digest: D3, initialEnv });
+  assert.notEqual(result.status, 0);
+  assert.equal(linesContaining(result.log, `docker pull ${REPO}@${D3}`).length, 3);
+  assert.equal(result.env, initialEnv);
+  assert.equal(linesContaining(result.log, "command=up").length, 0);
+});
 await test("健康检查失败后用旧 digest 和旧配置自动回滚", () => {
   const result = runDeploy({
     name: "health_fail_target",
