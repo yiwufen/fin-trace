@@ -170,6 +170,18 @@ await test("Release 与 Rollback 共用生产并发组并传递 digest", () => {
   assert.ok(rollback.includes('--tag "${TAG}" --digest "${DIGEST}" --rollback'));
 });
 
+await test("发布与回滚在调用部署脚本前始终同步 main", () => {
+  for (const file of ["deploy.yml", "rollback.yml"]) {
+    const workflow = readFileSync(join(ROOT, ".github", "workflows", file), "utf8");
+    assert.ok(
+      /cd ~\/fin-trace\s+git pull --ff-only origin main\s+bash scripts\/deploy\.sh/.test(workflow),
+      `${file} 必须先同步 main，再调用部署脚本`,
+    );
+    assert.ok(!workflow.includes("bootstrap:"), `${file} 不应按脚本是否存在决定是否同步`);
+    assert.ok(!workflow.includes("if [ ! -f scripts/deploy.sh ]"), `${file} 不应保留条件 bootstrap`);
+  }
+});
+
 await test("正常发布按 digest 拉取并使用目标 tag 的配置", () => {
   const result = runDeploy({
     name: "success",
