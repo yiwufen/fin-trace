@@ -155,6 +155,18 @@ test("按 index 查找边与节点：下标不连续时不错位、不越界", (
   assert.equal(findPathNode(undefined, 0), undefined);
 });
 
+test("完整状态下说明不与标题重复", () => {
+  // 回归背景：complete 的说明曾直接复用结束原因标签，标题与说明都是“调查已收敛”
+  const summary = legacySummary();
+  summary.reliability_note = "";
+  summary.evidence_records = [];
+  summary.stats.completion_reason = "sufficient";
+  const status = getInvestigationStatus(summary);
+  assert.equal(status.tone, "complete");
+  assert.equal(status.title, "调查已收敛");
+  assert.notEqual(status.description, status.title);
+  assert.match(status.description, /正常结束/);
+});
 test("畸形摘要不抛错：非字符串可靠性备注、null 事件", () => {
   const summary = legacySummary();
   (summary as unknown as Record<string, unknown>).reliability_note = 123;

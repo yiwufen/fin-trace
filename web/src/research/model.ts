@@ -240,9 +240,9 @@ export function getInvestigationStatus(summary: ExplorationSummary): Investigati
       : tone === "cancelled"
         ? "调查已取消"
         : COMPLETION_LABELS[reason] ?? "调查已结束";
-  // 受限、不可用与取消时不再复述"调查已收敛"，避免标题与说明自相矛盾。
+  // 标题已经说明结束方式，说明不再复述同一句话；受限、不可用与取消时也不复述"调查已收敛"。
   const description = tone === "complete"
-    ? (COMPLETION_LABELS[reason] ?? "调查按预期结束")
+    ? "调查按设定条件正常结束，以下为本次检索到的发现与脉络。"
     : tone === "limited"
       ? "调查在受限条件下结束，结论只覆盖已获取的证据。"
       : tone === "unavailable"

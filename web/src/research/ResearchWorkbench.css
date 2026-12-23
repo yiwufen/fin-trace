@@ -220,7 +220,7 @@
   .research-sidebar-section > button { display: inline-flex; width: auto; margin-right: 4px; }
   .research-nav-label, .research-nav-findings, .research-nav-threads, .research-sidebar-foot { display: none; }
   .research-main { overflow: visible; }
-  .research-inspector { border-left: 0; border-top: 1px solid var(--research-line); }
+  .research-inspector { border-left: 0; border-top: 1px solid var(--research-line); scroll-margin-top: 60px; }
   .research-inspector-content { overflow: visible; }
   .research-status { margin: 14px 14px 0; }
   .research-report, .research-path-view { padding: 20px 16px 36px; }

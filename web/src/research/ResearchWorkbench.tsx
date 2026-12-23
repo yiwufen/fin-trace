@@ -40,9 +40,13 @@ export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
   const status = getInvestigationStatus(summary);
   const activePath = paths[activePathIndex];
 
-  // 单栏布局（≤980px）下证据面板在整份报告之后，选中后必须主动滚到面板
+  // 单栏布局（≤980px）下证据面板在整份报告之后，选中后必须主动滚到面板。
+  // 挂载时的默认选中不算用户操作，否则手机上一打开就停在页面底部。
+  const previousSelectionRef = useRef(selection);
   useEffect(() => {
-    if (!selection) return;
+    const changed = previousSelectionRef.current !== selection;
+    previousSelectionRef.current = selection;
+    if (!changed || !selection) return;
     if (typeof window === "undefined" || window.innerWidth > 980) return;
     const timer = window.setTimeout(() => {
       inspectorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
