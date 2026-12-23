@@ -1,8 +1,8 @@
 name: Rollback
 
-# 人工回滚：把指定 tag（已存在于 GHCR）重新部署到服务器。
-# 不经过构建/扫描；仍执行 git pull、compose pull、健康检查与镜像 ID 校验。
-# 失败时不再自动回滚（避免在旧版本之间来回抖动）。
+# 人工回滚：解析指定 tag 在 GHCR 中的 digest，再按 digest 重部署旧版本。
+# 不重新构建或扫描；使用目标 tag 的 Compose 配置快照，避免新旧配置混用。
+# 与 Release 共用并发组，防止发布与回滚同时操作服务器。
 
 on:
   workflow_dispatch:
@@ -14,6 +14,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
 
 jobs:
   rollback:
@@ -29,17 +33,33 @@ jobs:
           [[ "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
             || { echo "::error::invalid image tag: $IMAGE_TAG"; exit 1; }
 
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Resolve rollback image digest
+        id: image
+        env:
+          IMAGE: ghcr.io/yiwufen/fin-trace
+          ROLLBACK_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${ROLLBACK_TAG}" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] \
+            || { echo "::error::invalid registry digest: $digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Rollback on server
         uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f # v1.2.2
         env:
           TAG: ${{ inputs.image_tag }}
+          DIGEST: ${{ steps.image.outputs.digest }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           timeout: 10m
           command_timeout: 10m
-          envs: TAG
+          envs: TAG,DIGEST
           script: |
             set -euo pipefail
             cd ~/fin-trace
@@ -47,4 +67,4 @@ jobs:
               echo "bootstrap: syncing main to fetch scripts/deploy.sh"
               git pull --ff-only origin main
             fi
-            bash scripts/deploy.sh --tag "${TAG}" --rollback
+            bash scripts/deploy.sh --tag "${TAG}" --digest "${DIGEST}" --rollback

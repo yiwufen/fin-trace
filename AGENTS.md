@@ -84,21 +84,22 @@ Verification tooling:
 
 ```
 GitHub Actions                       百度服务器 182.61.1.77（edge 入口层）
-push tag vX.Y.Z ─→ tag/版本校验       git pull（仅同步配置/脚本）
-                    typecheck+tests   bash scripts/deploy.sh --tag vX.Y.Z
-                    buildx+Trivy扫描   compose pull + up -d --wait
-                    push GHCR ──SSH──→ /api/health + 镜像 ID 校验
-                    通过才 push+SBOM   失败自动回滚上一版
+push tag vX.Y.Z ─→ tag/版本校验       git pull（仅同步部署工具）
+                    typecheck+tests   目标 tag 的 Compose 配置快照
+                    单次 OCI 构建      bash scripts/deploy.sh --tag --digest
+                    Trivy 扫描归档     digest pull + up -d --wait
+                    Skopeo 保留 digest ─SSH─→ /api/health + 镜像 ID 校验
+                    推送同一归档      失败回滚旧 digest + 旧配置
 push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy）
 
-镜像: ghcr.io/yiwufen/fin-trace:vX.Y.Z（+ latest，package public，provenance/SBOM，Trivy 通过后才推送）
+镜像: ghcr.io/yiwufen/fin-trace@sha256:...（:vX.Y.Z 与 :latest 指向同一 digest，package public，provenance/SBOM）
 环境: deployer@182.61.1.77, ~/fin-trace/（配置载体，不构建）, 3.8 GB 内存
 ```
 
 ### 部署关键约束
 
-- **build once, deploy many** — 镜像只在 GitHub Actions 构建，服务器不构建；服务器 `git pull` 仅同步 compose/脚本
-- **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；服务器部署时 `git pull origin main` 同步 compose/脚本
+- **build once, deploy many** — Release 只构建一个 OCI 归档，Trivy 扫描该归档后由 Skopeo 以 `--preserve-digests` 推送同一产物；扫描与推送之间不重新构建，服务器只按 digest 拉取
+- **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；服务器 `git pull origin main` 仅同步部署工具，实际 Compose 配置从目标 tag 的提交快照生成
 - **tag 必须与 `package.json` version 一致** — `deploy.yml` 校验 `vX.Y.Z == v<version>`；发布前在 PR 中 `npm version X.Y.Z --no-git-tag-version`，避免版本号漂移
 - **服务器无法直连外网** — dockerd 走代理 `127.0.0.1:7890` 拉取 ghcr.io（systemd drop-in，已配置）；重启 docker 会中断所有容器
 - **服务器 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；配置修改一律提交进仓库、随 release 下发，不在服务器上手改
@@ -106,9 +107,9 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy
 - **入口层已独立为 edge 项目** — Caddy 在 `~/edge/`（容器 `edge-caddy`），全站共享网络为 `edge-net`（external）；fin-trace compose 只加入 `edge-net`，Caddy 路由 `fin-trace:3001` 不变
 - **宿主机端口只绑 127.0.0.1** — 公网流量一律经 edge-caddy / Cloudflare Tunnel，禁止直接暴露 3001
 - **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制；运行时镜像移除 npm/corepack（Trivy 会扫描其捆绑依赖，曾因此阻断发布）
-- **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布先本地构建 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后才推 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
-- **部署脚本统一入口** — `scripts/deploy.sh`：预检 → git pull → compose pull → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前 tag
-- **回滚 = 重部署旧 tag** — `bash scripts/deploy.sh --tag <旧版> --rollback`，或 GitHub Actions `Rollback` workflow
+- **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布单次构建 OCI 归档 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后原样推送 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
+- **部署脚本统一入口** — `scripts/deploy.sh`：预检 → 目标 tag 配置快照 → digest pull → compose 校验/拉取 → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前的 digest 与配置快照
+- **回滚 = 重部署旧 tag 的 digest 与配置** — 优先使用 GitHub Actions `Rollback` workflow（自动解析 digest）；手动执行 `bash scripts/deploy.sh --tag <旧版> --digest <sha256:...> --rollback`。Release 与 Rollback 共用 `production-deploy` 并发组
 - **旧 Registry 数据目录不可 `--delete` 同步** — `registry-data/`、`registry-auth/` 需排除（本地 registry 已于 2026-08 下线，目录待清理）
 - **Caddy 修改后必须 `docker restart edge-caddy`** — `caddy reload` 有 bind mount 缓存（Caddy 属外部 `edge` 项目部署，在 `~/edge/`，不在本仓库）
 - **CI 用独立 SSH 密钥对** — `ssh-keygen -t ed25519 -C "fin-trace-ci"` 生成，公钥写入 `authorized_keys`，私钥存 GitHub Secrets

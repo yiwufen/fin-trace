@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+log() { printf '%s\n' "$*" >> "$MOCK_LOG"; }
+log "docker $*"
+
+if [ "$1" = "compose" ]; then
+  [ "${2:-}" = "version" ] && exit 0
+  compose_file=""
+  project_dir=""
+  subcommand=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f) compose_file="$2"; shift 2 ;;
+      --project-directory) project_dir="$2"; shift 2 ;;
+      config|pull|up|ps|logs) subcommand="$1"; shift; break ;;
+      *) shift ;;
+    esac
+  done
+  log "compose-context file=${compose_file} project=${project_dir} command=${subcommand} IMAGE_TAG=${IMAGE_TAG:-}"
+  case "$subcommand" in
+    config)
+      if [ "${MOCK_SCENARIO:-}" = "config_fail_target" ] && [[ "${IMAGE_TAG:-}" == v1.2.3@* ]]; then
+        exit 1
+      fi
+      ;;
+    pull) ;;
+    up)
+      if [ "${MOCK_SCENARIO:-}" = "up_fail_target" ] && [[ "${IMAGE_TAG:-}" == v1.2.3@* ]]; then
+        exit 1
+      fi
+      if [ "${MOCK_SCENARIO:-}" = "up_fail_all" ]; then
+        exit 1
+      fi
+      ref="${IMAGE_REFERENCE:-${IMAGE_TAG}}"
+      digest="${ref##*@}"
+      printf '%s\n' "$ref" > "$MOCK_STATE_DIR/running_ref"
+      printf 'image-%s\n' "$digest" > "$MOCK_STATE_DIR/running_image"
+      ;;
+    ps|logs) ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+
+if [ "$1" = "pull" ]; then
+  case "$2" in
+    *:v1.2.2) printf '%s\n' "$MOCK_DIGEST_V2" > "$MOCK_STATE_DIR/resolved-v1.2.2" ;;
+  esac
+  exit 0
+fi
+
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  ref="$3"
+  if [[ "$ref" == *:v1.2.2 ]]; then
+    printf 'ghcr.io/yiwufen/fin-trace@%s\n' "$(cat "$MOCK_STATE_DIR/resolved-v1.2.2")"
+    exit 0
+  fi
+  digest="${ref##*@}"
+  printf 'image-%s\n' "$digest"
+  exit 0
+fi
+
+if [ "$1" = "inspect" ] && [ "$2" = "fin-trace" ]; then
+  cat "$MOCK_STATE_DIR/running_image"
+  exit 0
+fi
+
+if [ "$1" = "image" ] && [ "$2" = "prune" ]; then
+  exit 0
+fi
+
+exit 1

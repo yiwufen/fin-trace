@@ -12,20 +12,20 @@ GitHub Actions (美国)                         百度服务器 (北京)
 │ 发布: push tag vX.Y.Z          │    SSH     │    ▼                         │
 │  tag-on-main 校验              │──触发──→   │  fin-trace (:3001)           │
 │  typecheck + 单元测试          │            │    ├─ /api/health            │
-│  buildx 构建镜像(本地)         │            │    └─ data/ (volume)         │
+│  单次构建 OCI 归档             │            │    └─ data/ (volume)         │
 │  Trivy CRITICAL 扫描(阻断)     │            │                              │
-│  通过后 push + SBOM            │            │  edge-cloudflared            │
+│  Skopeo 保留 digest 推送       │            │  edge-cloudflared            │
 │  bash scripts/deploy.sh        │            │    └─ Cloudflare Tunnel      │
-│    预检→pull→up --wait→健康检查 │            │                              │
-│    失败自动回滚                 │            │ 镜像: GHCR public             │
+│    目标 tag 配置快照            │            │                              │
+│    digest pull→健康检查         │            │ 镜像: GHCR public             │
 └───────────────────────────────┘            └──────────────────────────────┘
 ```
 
-**核心原则**：build once, deploy many —— 镜像只在 CI 构建一次，服务器只拉取运行。**打 tag 即发布**。
+**核心原则**：build once, deploy many —— 镜像只在 CI 构建一次，扫描与推送使用同一个 OCI 归档，服务器按 digest 拉取运行。**打 tag 即发布**。
 
-- 镜像：`ghcr.io/yiwufen/fin-trace`（GHCR package 为 public，服务器匿名拉取；带 provenance + SBOM；Trivy 扫描通过后才推送）
+- 镜像：`ghcr.io/yiwufen/fin-trace@sha256:...`（`:vX.Y.Z` 与 `:latest` 指向同一 digest；GHCR package 为 public，服务器匿名拉取；带 provenance + SBOM；Trivy 扫描归档通过后才推送）
 - 服务器 dockerd 走代理（`127.0.0.1:7890`）拉取 ghcr.io
-- **tag 必须打在 main 分支的提交上**（`deploy.yml` 校验 tag commit 是 main 祖先；服务器部署时 `git pull origin main` 同步 compose/脚本）
+- **tag 必须打在 main 分支的提交上**（`deploy.yml` 校验 tag commit 是 main 祖先；服务器 `git pull origin main` 只同步部署工具，Compose 配置取目标 tag 的提交快照）
 - 版本号 `vX.Y.Z`：X 破坏性变更、Y 功能、Z 修复
 - 入口层：Caddy 与 Cloudflare Tunnel 属于独立的 `edge` 项目（`~/edge/`，容器 `edge-caddy` / `edge-cloudflared`），通过 external 网络 `edge-net` 反代 `fin-trace:3001`。fin-trace 只使用 `edge-net`。
 
@@ -34,17 +34,24 @@ GitHub Actions (美国)                         百度服务器 (北京)
 | Workflow | 触发 | 作用 |
 |----------|------|------|
 | `ci.yml` | push main / PR | 质量门禁：`npm ci` → typecheck → 单元测试 → buildx 镜像构建 → Trivy 扫描（应用依赖 CRITICAL 阻断，与发布同一规则；不推送） |
-| `deploy.yml` | push tag `vX.Y.Z` | 发布：tag-on-main + 版本一致性校验 → 测试 → 本地构建 → Trivy 扫描（应用依赖阻断 / OS 报告）→ 通过后推送 GHCR（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ SSH 部署 → 健康检查/自动回滚 |
-| `rollback.yml` | 手动 `workflow_dispatch` | 把指定旧 tag 重新部署到服务器（不构建、不扫描） |
+| `deploy.yml` | push tag `vX.Y.Z` | 发布：tag-on-main + 版本一致性校验 → 测试 → 单次构建 OCI 归档 → Trivy 扫描（应用依赖阻断 / OS 报告）→ Skopeo 保留 digest 推送同一归档（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ SSH 按 digest 部署 → 健康检查/自动回滚 |
+| `rollback.yml` | 手动 `workflow_dispatch` | 解析旧 tag 的 digest，连同该 tag 的配置快照重新部署（不构建、不扫描）；与 Release 共用 `production-deploy` 并发组 |
 
 发布质量门禁：
 
-- **单元测试**：`npm run test:unit`（`tests/unit/` + `tests/archive-restore.test.ts`，不依赖外部 KG/LLM）
-- **镜像扫描**：Trivy 对应用依赖的 `CRITICAL`（且已有修复）阻断——PR 阶段与 tag 发布使用同一规则；Release 中先本地构建扫描、通过后才推送，带已知 CRITICAL 的镜像不会进入 GHCR。OS 包 `CRITICAL` 仅报告（通过升级基础镜像修复，不阻塞业务发布）
-- **供应链**：所有 GitHub Actions 固定到 commit SHA；镜像带 OCI labels、provenance 与 SBOM；两次构建使用同一 `SOURCE_DATE_EPOCH`，推送的镜像与扫描的镜像逐字节一致
+- **单元测试**：`npm run test:unit`（`tests/unit/` + `tests/archive-restore.test.ts` + `tests/deploy-script.test.ts`；不依赖外部 KG/LLM，部署脚本测试使用假 docker/curl）
+- **镜像扫描**：Trivy 对应用依赖的 `CRITICAL`（且已有修复）阻断——PR 阶段与 tag 发布使用同一规则；Release 直接扫描 OCI 归档，通过后才推送，带已知 CRITICAL 的镜像不会进入 GHCR。OS 包 `CRITICAL` 仅报告（通过升级基础镜像修复，不阻塞业务发布）
+- **供应链**：所有 GitHub Actions 固定到 commit SHA；镜像带 OCI labels、provenance 与 SBOM。Release 只构建一次，Skopeo 使用 `--all --preserve-digests` 推送扫描后的同一归档，并校验 GHCR 中两个 tag 的 digest 都与归档一致
 - **版本一致性**：tag `vX.Y.Z` 必须等于 `package.json` 的 `version`（`deploy.yml` 校验）；发布前在 PR 中执行 `npm version X.Y.Z --no-git-tag-version`，避免镜像版本号与代码漂移
 - **依赖更新**：Dependabot（`.github/dependabot.yml`）每周检查 npm / GitHub Actions、每月检查基础镜像，PR 同样经过上述门禁
 - **可复现**：`npm ci` 失败即构建失败，不再回退到 `npm install`
+
+### 配置快照与版本记录
+
+- Release 将同一 OCI 归档依次扫描、推送。`SOURCE_DATE_EPOCH` 用于稳定构建时间戳，扫描与发布的一致性由 digest 校验保证。
+- 服务器通过 `git archive` 把目标 tag 的已提交内容导出到 `.deploy/releases/<commit>/`，Compose 使用 `--project-directory ~/fin-trace`，因此 `data/` 与 `config.json` 仍来自部署目录，不混入 tag 外文件。
+- `.env` 保存 `IMAGE_TAG` 与 `IMAGE_REFERENCE`。新 Compose 按 `IMAGE_REFERENCE` 拉取；回滚旧 tag 时仍使用旧 Compose，并通过 `IMAGE_TAG=vX.Y.Z@sha256:...` 固定 digest。
+- Release 与 Rollback 的 GitHub Actions 并发组均为 `production-deploy`。服务器手工操作仍应避免与工作流同时执行。
 
 ## 初次部署
 
@@ -127,11 +134,11 @@ CI 自动完成：
 
 1. 校验 tag commit 在 main 上，且 `vX.Y.Z` 与 `package.json` 的 `version` 一致（否则立即失败）
 2. typecheck + 单元测试
-3. buildx 本地构建镜像 → Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
-4. 扫描通过后推送 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
-5. SSH 服务器执行 `bash scripts/deploy.sh --tag vX.Y.Z`
-6. 部署脚本：预检 → `git pull --ff-only` → 写 `.env` → `compose pull` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
-7. 任一步失败：自动回滚到部署前的 tag（仅当旧 tag 也是 `vX.Y.Z`）
+3. buildx 单次构建带 provenance/SBOM 的 OCI 归档 → Trivy 扫描该归档（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
+4. 扫描通过后用 Skopeo 保留 digest 推送同一归档到 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
+5. SSH 服务器执行 `bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...`
+6. 部署脚本：预检 → `git pull --ff-only` 同步工具 → 生成目标 tag 配置快照 → 按 digest 拉取并校验 Compose → 原子写 `.env` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
+7. 切换后失败：自动回滚到部署前的 digest 与 Compose 配置快照（仅当旧 tag 也是 `vX.Y.Z`）；配置校验失败发生在写 `.env` 之前，不会留下错误版本记录
 
 **Trivy 阻断处理**：日志会列出包名 / CVE / 修复版本。在分支执行 `npm audit fix`（或升级对应依赖）→ `npm audit --omit=dev` 清零 → PR 合并（CI 用同一规则扫描）→ `npm version` 升版 → 打**新** tag。已推送的 tag 不要复用或强推；2026-12-21 之前发布的镜像是在推送后才扫描，`v1.2.2` 是唯一一个带已知 CRITICAL 进入 GHCR 的版本（未部署），可删除。
 
@@ -146,12 +153,12 @@ CI 自动完成：
 手动回滚（等价）：
 
 ```bash
-ssh deployer@182.61.1.77 'cd ~/fin-trace && bash scripts/deploy.sh --tag vX.Y.Z --rollback'
+ssh deployer@182.61.1.77 'cd ~/fin-trace && bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:... --rollback'
 ```
 
-- `--rollback` 表示人工回滚：仍执行 `git pull`、`compose pull`、健康检查与镜像 ID 校验，但失败时不再自动回滚，避免在旧版本之间来回抖动。
+- `--rollback` 表示人工回滚：使用目标 tag 的配置快照，仍执行 digest 拉取、健康检查与镜像 ID 校验；失败时不再自动重启上一版，但会恢复部署前的 `.env`，避免版本记录指向未确认版本。
 - 健康检查兼容旧镜像：优先 `/api/health`，旧版本没有该端点时回退到 `/`。
-- GHCR 保留全部历史 tag。回滚后下一个正常 release 会覆盖 `.env`，无需手动恢复。
+- GHCR 保留全部历史 tag。`.env` 同时记录 `IMAGE_TAG` 与 `IMAGE_REFERENCE`；回滚后下一个正常 release 会原子更新两者，无需手动恢复。
 
 ## 运维
 
@@ -227,11 +234,11 @@ pull 走 dockerd 代理（systemd drop-in）。失败时依次检查：`systemct
 2. `git status` 确认改动归属
 3. `git checkout -- <file>` 丢弃服务器手改，再重新执行部署
 
-服务器上的配置修改一律提交进仓库、随 release 下发，不在服务器上手改。
+服务器上的配置修改一律提交进仓库、随 release 下发，不在服务器上手改。服务器 `main` 保留最新部署工具；实际运行配置来自 `.deploy/releases/<commit>/` 的目标 tag 快照，二者用途不同。
 
 ### 部署失败 / 健康检查失败
 
-`scripts/deploy.sh` 会打印容器日志并自动回滚到部署前的 tag（仅当旧 tag 为 `vX.Y.Z`）。若自动回滚也失败：
+`scripts/deploy.sh` 会打印容器日志并自动回滚到部署前的 digest 与配置快照（仅当旧 tag 为 `vX.Y.Z`）。若自动回滚也失败，脚本会恢复部署前的 `.env`；此时仍须立即检查实际运行容器：
 
 ```bash
 ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose logs --tail 100 fin-trace'

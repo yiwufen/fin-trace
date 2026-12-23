@@ -1,11 +1,12 @@
 # fin-trace — production service definition
 #
 # 部署流程（push tag vX.Y.Z 触发 GitHub Actions Release）:
-#   CI: typecheck + unit tests + docker build → push GHCR (:vX.Y.Z, :latest)
-#   → SSH 服务器: bash scripts/deploy.sh --tag vX.Y.Z
-#     （预检 → git pull → compose pull → up -d --wait → /api/health → 失败自动回滚）
+#   CI: typecheck + unit tests + 单次 OCI 构建 → Trivy → 按 digest 推送 GHCR
+#   → SSH 服务器: bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...
+#     （目标 tag 配置快照 → digest pull → up -d --wait → /api/health → 失败自动回滚）
 #
-# IMAGE_TAG 由 scripts/deploy.sh 写入 .env（gitignored）；缺省 latest 仅用于首次启动。
+# scripts/deploy.sh 将 IMAGE_TAG 与 IMAGE_REFERENCE 写入 .env（gitignored）；发布按 digest 固定镜像。
+# 未提供 IMAGE_REFERENCE 时兼容旧的 IMAGE_TAG；latest 仅用于首次启动。
 # GHCR package 为 public，服务器匿名拉取（dockerd 走代理）。
 #
 # 入口层：Caddy 属外部 edge 项目（~/edge/，容器 edge-caddy），通过 external
@@ -13,7 +14,7 @@
 
 services:
   fin-trace:
-    image: ghcr.io/yiwufen/fin-trace:${IMAGE_TAG:-latest}
+    image: ${IMAGE_REFERENCE:-ghcr.io/yiyufen/fin-trace:${IMAGE_TAG:-latest}}
     container_name: fin-trace
     restart: unless-stopped
     user: "1000:1000"
