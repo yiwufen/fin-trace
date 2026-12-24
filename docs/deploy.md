@@ -192,12 +192,19 @@ ssh deployer@182.61.1.77 'docker network inspect edge-net'
 - **资源限制**：`mem_limit: 1536m`、`mem_reservation: 256m`、`cpus: 1.5`
 - **优雅退出**：应用处理 `SIGTERM`/`SIGINT`，排空空闲连接；SSE 最多保留 15s，compose `stop_grace_period: 30s`
 - **健康检查**：独立 `/api/health`（无需 admin token），返回 `status/version/uptime`；容器 HEALTHCHECK 优先用它，旧镜像回退 `/`
+- **情报模块不在健康检查内**：`/api/health` 通过不代表 V3.0 情报模块可用。发版后看一眼日志：`docker logs fin-trace 2>&1 | grep 情报模块`，应出现"情报模块已启动"；出现"情报模块启动失败，已降级"时聊天不受影响，但页面加载后不显示情报入口，优先检查 `data/` 卷是否对 uid 1000 可写；出现"情报模块已按配置关闭"说明 `intelligence.enabled=false`
 - **运行时**：`node:22-slim`（Node 22 LTS）；`npm ci --omit=dev`，不回退 `npm install`；装完依赖后**移除 npm / corepack 及其捆绑 node_modules**（运行时只需 `node`，镜像更小，且 Trivy 不再扫到基础镜像自带 npm 的漏洞）
 
 ## 数据备份
 
 ```bash
 ssh deployer@182.61.1.77 'tar czf - ~/fin-trace/data' > fin-trace-data-backup-$(date +%F).tar.gz
+```
+
+`data/` 自 V3.0 起含 SQLite 数据库 `intelligence.db`（WAL 模式，运行时旁边会有 `-wal` / `-shm` 文件），保存关注的公司、事件缓存、情报、已读与收藏。上面的命令会把整个目录一起打包，但服务运行中打包不保证数据库快照一致。发版或回退前需要可恢复的一致备份时，先停服务再打包，打完立即启动：
+
+```bash
+ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose stop fin-trace && tar czf - data > /tmp/fin-trace-data.tgz; docker compose start fin-trace; cat /tmp/fin-trace-data.tgz; rm -f /tmp/fin-trace-data.tgz' > fin-trace-data-backup-$(date +%F).tar.gz
 ```
 
 ## 环境参考
@@ -217,7 +224,7 @@ ssh deployer@182.61.1.77 'tar czf - ~/fin-trace/data' > fin-trace-data-backup-$(
 
 - **无独立前端服务**：镜像构建已包含 web 前端（Dockerfile 多阶段构建中执行 `npm run build -w web`），由同一容器托管
 - **账户注册需邀请码**：邀请码在管理后台（`/admin`）维护，存于 `data/settings.json` 的 `web.invite_codes`
-- **用户数据**：`data/users.json`；备份 `data/` 目录即覆盖会话、设置（admin_token/邀请码）、分享令牌与用户
+- **用户数据**：`data/users.json`；备份 `data/` 目录即覆盖会话、设置（admin_token/邀请码）、分享令牌、用户与情报数据库 `data/intelligence.db`
 - **健康检查**：容器 HEALTHCHECK + CI 部署脚本均使用 `/api/health`（旧镜像回退 `/`）
 - **Service Worker 更新**：注册 URL 为 `/sw.js?v=<package.json version>`，每个版本都是全新的缓存 key，浏览器与 CDN 边缘都必然回源拿最新 `sw.js`。源站虽对 `sw.js` 返回 `no-cache`，但 Cloudflare 的 Browser Cache TTL 会按 `.js` 扩展名把响应头改写成 `max-age=14400`，不能依赖源站头。`CACHE_VERSION` 只在需要丢弃旧缓存内容时才升
 

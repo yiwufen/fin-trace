@@ -78,10 +78,11 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 | 线上复核修复 | KG 多日区间召回下降、参与方 ID 错挂、单日瞬时失败三项问题已修；冻结样本 358 → 596 条、进情报流 245 → 374，20/20 家公司有事件。见 [validation-report.md](./validation-report.md) 第 2 节 |
 | 迁移与真实同步 | v4 库（31 条事件）用新构建启动后 `user_version=5`，`sort_at` 全部回填、0 条解析失败；「立即同步」修复后真实 KG 12 秒完成 `partial → ready`，`limits=[]`，新事件进入情报流且此前已读保持；v5 库（6 关注 / 12 情报 / 35 事件）用新构建启动后 `user_version=6`、`display_name` 列已加、数据保留，重开幂等。真实 KG 上特斯拉首次同步按天窗口用完 40 次预算后为 `partial`（50 条事件，覆盖到 12-09），退避 5 分钟后由调度器自动补查到 `ready`（74 条事件，覆盖到 12-24），期间档案页显示"部分覆盖"与补查说明 |
 | 接口冒烟 | 注册 → 关注 → 同步 → 情报流 → 证据 → 已读 → 收藏 → 公司档案 → 第二账号隔离 → 取消再关注，在新构建上全部符合预期：未登录 401、跨账号证据 404、注册 201、其余 200，无服务端错误日志 |
+| 容器演练 | 官方 `node:22-slim`（22.24.0）加当前构建产物与冒烟库副本，按生产 compose 同样的只读 rootfs、uid 1000、`--cap-drop ALL`、`--security-opt no-new-privileges:true`、内存 / CPU / PID 限制启动：情报模块启动、健康检查 200、未登录 401、登录后关注列表 / 情报流 / 未读数正常，「立即同步」在容器内对真实 KG 完成并写入卷内数据库，重启后 20 秒恢复健康且数据保留。不是 CI 产出的镜像层，未经过 Caddy 与 `edge-net`，详见 [validation-report.md](./validation-report.md) 第 7 节 |
 | 前端 lint | `npm run lint`（`web/`）56 项存量：17 `set-state-in-effect`、24 `no-unused-vars`、12 `exhaustive-deps`、2 `react-refresh`、1 `no-useless-assignment`；无 `rules-of-hooks` 违规，本轮未处理 |
-| CI（PR #44，Node 22） | `35ca1cc`：CI（typecheck、单元测试、OCI 镜像构建、Trivy 扫描）与 plugin-verify 均通过。`57b463b` 的 CI 在 push 后确认 |
+| CI（PR #44，Node 22） | `35ca1cc`：CI（typecheck、单元测试、OCI 镜像构建、Trivy 扫描）与 plugin-verify 均通过。`57b463b` 与 `be8b6fe`：CI 通过；两次提交不涉及插件路径，plugin-verify 未触发 |
 
-未验证：Node 20 降级与生产容器、负载与 P95、预算模拟、人工标注、试用指标、分享页与管理后台的逐页回归、断线状态。逐项见 [validation-report.md](./validation-report.md)。
+未验证：Node 20 降级、CI 镜像整体启动（发版后在服务器确认日志出现"情报模块已启动"）、容器负载与 P95、预算模拟、人工标注、试用指标、分享页与管理后台的逐页回归、断线状态。逐项见 [validation-report.md](./validation-report.md)。
 
 ## 每阶段如何交接
 
