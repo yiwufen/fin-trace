@@ -41,7 +41,7 @@ Graph Explorer 以一个进程（:3001）同时提供四种接口：
 
 | 接口 | 说明 |
 |------|------|
-| **Web 应用** | 聊天式调查界面：邀请码注册、多会话管理、管理后台（`/admin`，用户/邀请码/分享令牌/设置）、分享链接（`/s/:token`，可限次）、公开 Landing page、移动端 PWA |
+| **Web 应用** | 聊天式调查界面与个性化情报：邀请码注册、多会话管理、关注公司后定期同步事件并生成可回查证据的情报流（V3.0，见 [docs/intelligence/](docs/intelligence/README.md)）、管理后台（`/admin`，用户/邀请码/分享令牌/设置）、分享链接（`/s/:token`，可限次）、公开 Landing page、移动端 PWA |
 | **A2A Agent** | `graph_explore` skill，Agent Card 见 `/.well-known/agent-card.json`，供 Host Agent（如 OpenClaw）异步调用 |
 | **MCP 服务** | `/mcp` 暴露 `graph_explore_start/status/cancel`（异步提交 + 轮询） |
 | **HTTP API** | `/api/*`，驱动 Web 前端（认证、会话、管理、分享、设置） |
