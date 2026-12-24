@@ -190,14 +190,14 @@ export function resolveParticipant(
   return null;
 }
 
-/** 判断事件参与方是否就是目标公司（KG ID 优先，其次唯一别名匹配） */
+/** 判断事件参与方是否就是目标公司（KG ID 相等，或名称与档案名/别名精确一致） */
 export function participantMatchesEntity(
   db: IntelligenceDatabase, participant: NormalizedParticipant, target: EntityRecord,
   aliases: string[],
 ): boolean {
-  if (participant.entity_id && target.kg_entity_id) {
-    return participant.entity_id === target.kg_entity_id;
-  }
+  if (participant.entity_id && target.kg_entity_id && participant.entity_id === target.kg_entity_id) return true;
+  // ID 不同不能直接判否：上游同一家公司可能存在多个实体节点（线上实测隆基绿能有 ent_c202… 与 ent_6ebb… 两个 ID），
+  // 事件参与方引用的是另一个节点时，名称仍然一字不差，应按名称认定为本公司
   const normalizedMention = participant.mention.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
   if (!normalizedMention) return false;
   const names = [target.canonical_name, ...aliases]

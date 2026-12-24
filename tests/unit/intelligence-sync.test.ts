@@ -170,6 +170,21 @@ await test("首次同步：只对参与方匹配的事件生成直接情报", as
   assert.equal(countEventsForEntity(db, entity.id), 1, "无关事件不应挂在目标公司下");
 });
 
+await test("同一公司在 KG 有多个实体节点：ID 不同但名称一致仍生成本公司情报", async () => {
+  // 线上实测：隆基绿能的档案 ID 与事件参与方引用的 ID 不同，名称相同；ID 严格相等会漏掉分红、回购、高管变动等核心事件
+  const gateway = new FakeGateway();
+  gateway.queue.push(success([
+    ku("ku_dup_node", "同步测试公司公告中期分红", [{ mention: "同步测试公司", entity_id: "kg_sync_other_node" }], { eventType: "dividend" }),
+    ku("ku_dup_other", "名称不同的另一家公司分红", [{ mention: "同步测试公司（集团）", entity_id: "kg_sync_other_node" }], { eventType: "dividend" }),
+  ]));
+  const outcome = await syncDirectEntity({ db, gateway, config, now: () => now + 300 }, entity);
+  assert.equal(outcome.newItems, 1, "ID 不同但名称精确一致应生成情报；名称不一致仍不生成");
+  const created = db.get<{ event_id: string }>("SELECT event_id FROM intelligence_items WHERE event_id = 'ku_dup_node'");
+  assert.ok(created, "同名的另一节点事件应进入情报流");
+  const other = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM intelligence_items WHERE event_id = 'ku_dup_other'");
+  assert.equal(other?.n, 0, "名称仅相似不算匹配");
+});
+
 await test("情报流过滤：行情类事件仍写入档案但不生成直接情报", async () => {
   const gateway = new FakeGateway();
   gateway.queue.push(success([
