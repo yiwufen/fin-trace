@@ -11,7 +11,7 @@ import { addWatch } from "../../src/intelligence/services/watchlist.js";
 import { syncDirectEntity } from "../../src/intelligence/services/event-sync.js";
 import { normalizeKgPayload } from "../../src/intelligence/kg/normalize.js";
 import { claimJob, ensureJob, failJobWithBackoff, pendingJobCount } from "../../src/intelligence/db/repositories.js";
-import { IntelligenceScheduler } from "../../src/intelligence/jobs/scheduler.js";
+import { IntelligenceScheduler, scheduleAfterSyncResult } from "../../src/intelligence/jobs/scheduler.js";
 import type { KgGatewayLike, KgCallOutcome } from "../../src/intelligence/kg/gateway.js";
 import type { McpToolName, ToolResult } from "../../src/agent/state.js";
 import type { ToolInput } from "../../src/agent/tools.js";
@@ -294,7 +294,8 @@ await test("单个区间查询失败不中断整批：其余日期照常入库�
   assert.equal(outcome.calls, 31, "失败后继续查询其余日期");
   assert.equal(outcome.status, "partial");
   assert.equal(countEventsForEntity(flakyDb, flakyEntity.id), 30, "30 个成功窗口各一条事件入库");
-  assert.ok(outcome.limitations.some((l) => l.includes("查询失败")), "限制原因记录失败的日期");
+  assert.ok(outcome.limitations.some((l) => l.includes("查询失败") && !l.includes("KG")), "限制原因用可读文案记录失败的日期");
+  assert.ok(outcome.error?.includes("第 5 次调用失败"), "原始错误放在结果里供排查");
   const state = getSyncState(flakyDb, flakyEntity.id);
   assert.equal(state?.coverage_to, null, "有失败窗口时不推进覆盖边界");
   assert.equal(state?.last_success_at, null, "有失败窗口时不记成功");
@@ -309,7 +310,7 @@ await test("连续 3 个区间查询失败视为图谱不可用：停止本批�
   assert.equal(outcome.calls, 6, "前 3 次成功，第 4～6 次失败后停止");
   assert.equal(outcome.status, "partial");
   assert.equal(countEventsForEntity(downDb, downEntity.id), 3, "失败前的窗口已入库");
-  assert.ok(outcome.limitations.some((l) => l.includes("连续 3 个区间")), "写明剩余区间未查询");
+  assert.ok(outcome.limitations.some((l) => l.includes("连续 3 次") && l.includes("25 段日期")), "写明剩余日期未查询");
   downDb.close();
 });
 
@@ -358,6 +359,31 @@ await test("任务领取、租约与退避", async () => {
   assert.ok(renewed >= renewBefore + DEFAULT_INTELLIGENCE_CONFIG.scheduler.lease_ms, "续租应推进租约");
   jobDb.close();
 });
+await test("调度：有区间查询失败的 partial 按失败退避重试，成功后按正常周期", async () => {
+  const planDb = await openIntelligenceDatabase(":memory:");
+  const planEntity = ensureEntity(planDb, { kg_entity_id: "kg_plan", canonical_name: "排程公司" }, now);
+  ensureJob(planDb, planEntity.id, "direct", now - 1000, now);
+  const first = claimJob(planDb, now, 60_000, "worker_plan");
+  assert.ok(first);
+  scheduleAfterSyncResult(planDb, first!, { status: "done", error: "KG 请求超过 25000ms 未返回" }, config, now);
+  let row = planDb.get<{ status: string; attempts: number; run_after: number; last_error: string | null }>(
+    "SELECT status, attempts, run_after, last_error FROM sync_jobs WHERE id = ?", first!.id,
+  );
+  assert.equal(row?.status, "pending", "有区间失败时不按 6 小时周期，而是退避重试");
+  assert.equal(row?.attempts, 1);
+  assert.equal(row?.run_after, now + config.scheduler.backoff_base_ms);
+  assert.ok(row?.last_error?.includes("25000ms"), "原始错误写入任务记录供排查");
+  const retryAt = now + config.scheduler.backoff_base_ms + 1;
+  const second = claimJob(planDb, retryAt, 60_000, "worker_plan");
+  assert.ok(second, "退避到期后可再次领取");
+  scheduleAfterSyncResult(planDb, second!, { status: "done" }, config, retryAt);
+  row = planDb.get("SELECT status FROM sync_jobs WHERE id = ?", second!.id);
+  assert.equal(row?.status, "done");
+  const next = planDb.get<{ run_after: number }>("SELECT run_after FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", planEntity.id);
+  assert.equal(next?.run_after, retryAt + config.sync.direct_interval_hours * 3_600_000, "成功后按正常周期排队");
+  planDb.close();
+});
+
 await test("调度对账：只剩禁用账号关注的公司不再排队任务，重新启用后补回", async () => {
   const schedDb = await openIntelligenceDatabase(":memory:");
   const enabledEntity = ensureEntity(schedDb, { kg_entity_id: "kg_active", canonical_name: "启用账号关注的公司" }, now);

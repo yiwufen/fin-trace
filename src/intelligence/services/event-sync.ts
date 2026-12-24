@@ -290,11 +290,13 @@ export async function syncDirectEntity(
     } catch (err) {
       failed = true;
       errorMessage = err instanceof Error ? err.message : String(err);
-      limitations.add(`区间 ${win.start} 至 ${win.end} 查询失败：${errorMessage.slice(0, 120)}`);
+      // 限制原因会直接显示给用户，只写日期与处理方式；原始错误放在结果的 error 里，由调度写入任务记录
+      const dayLabel = win.start === win.end ? win.start : `${win.start} 至 ${win.end}`;
+      limitations.add(`${dayLabel} 的事件查询失败，稍后补查`);
       consecutiveFailures += 1;
-      // 失败的日期记入限制原因，继续查其余日期；连续失败则视为 KG 不可用，停止本批
+      // 继续查其余日期；连续失败则视为 KG 不可用，停止本批
       if (consecutiveFailures >= MAX_CONSECUTIVE_WINDOW_FAILURES) {
-        limitations.add(`连续 ${consecutiveFailures} 个区间查询失败，剩余 ${windows.length - index - 1} 个区间未查询`);
+        limitations.add(`图谱连续 ${consecutiveFailures} 次查询失败，本批已暂停，${windows.length - index - 1} 段日期稍后补查`);
         break;
       }
     }
@@ -335,7 +337,7 @@ export async function syncDirectEntity(
     limits: [...limitations],
     next_run_at: nextRunAt,
     message: failed
-      ? "更新失败，保留上次数据"
+      ? units.length > 0 ? "部分日期查询失败，其余已更新，稍后补查" : "更新失败，保留上次数据"
       : state.truncated
         ? "部分区间可能未覆盖"
         : units.length === 0

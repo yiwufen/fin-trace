@@ -8,7 +8,7 @@ import {
 } from "../db/repositories.js";
 import { KgBudget } from "../kg/gateway.js";
 import type { IntelligenceConfig } from "../config.js";
-import { runSyncJob } from "./sync-job.js";
+import { runSyncJob, type JobExecutionResult } from "./sync-job.js";
 import { listUsers } from "../../user-store.js";
 import { createLogger } from "../../logger.js";
 
@@ -16,6 +16,28 @@ const log = createLogger("intelligence-scheduler");
 
 /** 对账间隔：运行中禁用或启用账号后，最多这么久内停止或恢复为其调度 */
 const RECONCILE_INTERVAL_MS = 10 * 60_000;
+const MAX_BACKOFF_MS = 6 * 3_600_000;
+
+/**
+ * 按同步结果安排下一次运行。任务失败，或结果为 partial 但有区间查询失败（error 非空）时退避重试，
+ * 尽快补上缺口；其余结果（含单纯触顶的 partial）按正常周期。退避次数用完后任务标记 failed，由对账重新排队
+ */
+export function scheduleAfterSyncResult(
+  db: IntelligenceDatabase, job: { id: string; entity_id: string; type: string; attempts: number },
+  result: JobExecutionResult, config: IntelligenceConfig, now: number,
+): void {
+  if (result.status === "failed" || result.error) {
+    const backoff = Math.min(config.scheduler.backoff_base_ms * 2 ** job.attempts, MAX_BACKOFF_MS);
+    failJobWithBackoff(db, job, result.error ?? "同步失败", backoff, config.scheduler.max_attempts, now);
+    return;
+  }
+  const intervalHours = job.type === "relation"
+    ? config.sync.indirect_interval_hours
+    : config.sync.direct_interval_hours;
+  const nextRun = now + intervalHours * 3_600_000;
+  completeJob(db, job.id, "done", nextRun, null);
+  ensureJob(db, job.entity_id, job.type, nextRun, now);
+}
 
 export interface SchedulerDeps {
   /** 当前未禁用的账号 ID 集合；默认读取 users.json，测试可注入 */
@@ -142,27 +164,10 @@ export class IntelligenceScheduler {
     const task = (async () => {
       try {
         const result = await runSyncJob(this.db, job, this.config, this.budget, startedAt);
-        const now = Date.now();
-        if (result.status === "failed") {
-          const backoff = Math.min(
-            this.config.scheduler.backoff_base_ms * 2 ** job.attempts,
-            6 * 3_600_000,
-          );
-          failJobWithBackoff(this.db, job, result.error ?? "同步失败", backoff, this.config.scheduler.max_attempts, now);
-          return;
-        }
-        const intervalHours = job.type === "relation"
-          ? this.config.sync.indirect_interval_hours
-          : this.config.sync.direct_interval_hours;
-        const nextRun = now + intervalHours * 3_600_000;
-        completeJob(this.db, job.id, "done", nextRun, null);
-        ensureJob(this.db, job.entity_id, job.type, nextRun, now);
+        scheduleAfterSyncResult(this.db, job, result, this.config, Date.now());
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const backoff = Math.min(
-          this.config.scheduler.backoff_base_ms * 2 ** job.attempts,
-          6 * 3_600_000,
-        );
+        const backoff = Math.min(this.config.scheduler.backoff_base_ms * 2 ** job.attempts, MAX_BACKOFF_MS);
         failJobWithBackoff(this.db, job, message, backoff, this.config.scheduler.max_attempts, Date.now());
         log.warn({ jobId: job.id, err: message }, "同步任务异常");
       }
