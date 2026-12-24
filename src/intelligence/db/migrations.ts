@@ -193,6 +193,15 @@ ALTER TABLE watchlists ADD COLUMN baseline_ms INTEGER;
     // 已有数据在 JS 里回填，与 upsertEvent / insertWatch 用同一套时间解析，不依赖 SQLite 对日期字符串的理解
     backfill: backfillSortAndBaseline,
   },
+  {
+    version: 6,
+    name: "watch-display-name",
+    // display_name：用户关注时搜索命中的名称（档案名或别名）。合并节点的档案名可能很长或不是用户熟悉的叫法
+    // （特斯拉 → "特斯拉汽车销售服务（雄安）有限公司"），关注列表、档案页与情报流优先显示它；为空时回退档案名
+    sql: `
+ALTER TABLE watchlists ADD COLUMN display_name TEXT;
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import { accountLogout } from "../../api";
 import type { IntelligenceStatus, WatchlistEntry, WatchlistResponse } from "../types";
+import { watchLabel } from "../format";
 import { Badge, Button, ErrorState, Loading, SectionTitle, Toggle } from "../components/ui";
 import { useMe, useWorkspace } from "../../workspace/context";
 
@@ -91,7 +92,7 @@ export function SettingsPage(): ReactNode {
           <ul className="divide-y divide-gray-100">
             {watchlist.items.map((entry) => (
               <li key={entry.entity_id} className="flex flex-wrap items-center gap-4 py-2.5">
-                <span className="text-sm text-gray-800 flex-1 min-w-0 truncate">{entry.canonical_name}</span>
+                <span className="text-sm text-gray-800 flex-1 min-w-0 truncate">{watchLabel(entry)}</span>
                 <label className="flex items-center gap-2 text-xs text-gray-600">
                   <Toggle checked={entry.settings.notify_direct} onChange={(v) => void patchSettings(entry, { notify_direct: v })} label="直接提醒" />
                   直接

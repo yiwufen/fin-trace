@@ -3,10 +3,10 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  cancelUnwatchedPendingJobs, countWatches, ensureJob, getEntity, getSyncState,
+  cancelUnwatchedPendingJobs, countWatches, ensureJob, getEntity, getEntityAliases, getSyncState,
   insertWatch, listWatches, updateWatchSettings, deleteWatch, countWatchers,
 } from "../db/repositories.js";
-import { isOrganizationType } from "../kg/entity-resolver.js";
+import { isOrganizationType, nameKey } from "../kg/entity-resolver.js";
 import type { WatchSettings, WatchlistEntry } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 
@@ -26,6 +26,7 @@ function toEntry(row: ReturnType<typeof listWatches>[number]): WatchlistEntry {
   return {
     entity_id: row.entity_id,
     canonical_name: row.canonical_name,
+    display_name: row.display_name,
     entity_type: row.entity_type,
     resolution_status: row.resolution_status,
     created_at: row.created_at,
@@ -33,6 +34,25 @@ function toEntry(row: ReturnType<typeof listWatches>[number]): WatchlistEntry {
     settings: row.settings,
     sync_status: row.sync_status,
   };
+}
+
+/** 显示名上限：与搜索框的常见输入长度相当，过长的名称不像是用户熟悉的叫法 */
+const DISPLAY_NAME_MAX_LENGTH = 40;
+/** 档案名不超过这个长度且已包含用户输入时，档案名本身就是简短叫法（"宁德时代"之于"宁德"），不再换成别名 */
+const CONCISE_CANONICAL_MAX_LENGTH = 10;
+
+/**
+ * 用户关注时搜索命中的名称。只在该名称与档案名或某个别名完全一致（忽略大小写与空白）时采用别名；
+ * 只是一家公司名称的一部分（"特斯拉汽车"）时不采用，免得把搜索词当成公司名。
+ * 返回 null 表示沿用档案名
+ */
+export function pickDisplayName(canonicalName: string, aliases: string[], query?: string): string | null {
+  const key = nameKey(query ?? "");
+  if (!key || nameKey(canonicalName) === key) return null;
+  const alias = aliases.find((a) => nameKey(a) === key);
+  if (!alias || alias.length > DISPLAY_NAME_MAX_LENGTH) return null;
+  if (canonicalName.length < CONCISE_CANONICAL_MAX_LENGTH && nameKey(canonicalName).includes(key)) return null;
+  return alias;
 }
 
 export function listWatchlist(db: IntelligenceDatabase, userId: string, limit: number) {
@@ -47,6 +67,7 @@ export function listWatchlist(db: IntelligenceDatabase, userId: string, limit: n
 
 export function addWatch(
   db: IntelligenceDatabase, userId: string, entityId: string, config: IntelligenceConfig, now = Date.now(),
+  query?: string,
 ): WatchResult {
   const entity = getEntity(db, entityId);
   if (!entity) return { ok: false, code: "not_found", message: "公司不存在，请重新搜索" };
@@ -79,7 +100,8 @@ export function addWatch(
     const cached = !!state?.last_success_at;
     // 已有缓存时以关注时间建立个人基线；初始化中的档案在首次同步完成后统一补基线
     const baselineAt = cached ? new Date(now).toISOString() : null;
-    insertWatch(db, userId, entityId, { ...DEFAULT_SETTINGS }, now, baselineAt);
+    // 关注时记下用户搜索命中的名称：合并节点的档案名可能很长或不是用户熟悉的叫法，关注列表与情报流优先显示它
+    insertWatch(db, userId, entityId, { ...DEFAULT_SETTINGS }, now, baselineAt, pickDisplayName(entity.canonical_name, getEntityAliases(db, entityId), query));
     ensureJob(db, entityId, "direct", now, now);
     if (!state) {
       // sync_states 由同步任务创建；此处仅确保任务已登记

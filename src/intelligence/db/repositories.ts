@@ -15,7 +15,7 @@ interface EntityRow {
 interface AliasRow { entity_id: string; alias: string; normalized_alias: string }
 interface WatchRow {
   user_id: string; entity_id: string; created_at: string; baseline_at: string | null; baseline_ms: number | null;
-  settings: string;
+  settings: string; display_name: string | null;
 }
 interface WatchJoinRow extends WatchRow {
   canonical_name: string; entity_type: string | null; resolution_status: string;
@@ -307,11 +307,11 @@ export function getWatch(db: IntelligenceDatabase, userId: string, entityId: str
 
 export function insertWatch(
   db: IntelligenceDatabase, userId: string, entityId: string, settings: WatchSettings,
-  now = Date.now(), baselineAt: string | null = null,
+  now = Date.now(), baselineAt: string | null = null, displayName: string | null = null,
 ): void {
   db.run(
-    "INSERT OR IGNORE INTO watchlists (user_id, entity_id, created_at, baseline_at, baseline_ms, settings) VALUES (?, ?, ?, ?, ?, ?)",
-    userId, entityId, nowIso(now), baselineAt, baselineAt ? Date.parse(baselineAt) : null, JSON.stringify(settings),
+    "INSERT OR IGNORE INTO watchlists (user_id, entity_id, created_at, baseline_at, baseline_ms, settings, display_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    userId, entityId, nowIso(now), baselineAt, baselineAt ? Date.parse(baselineAt) : null, JSON.stringify(settings), displayName,
   );
 }
 
@@ -376,12 +376,12 @@ function toSyncStatus(row: WatchJoinRow | null | undefined, syncing = false): Sy
 export interface WatchlistRow {
   entity_id: string; canonical_name: string; entity_type: string | null;
   resolution_status: EntityRecord["resolution_status"];
-  created_at: string; baseline_at: string | null; settings: WatchSettings; sync_status: SyncStatus | null;
+  created_at: string; baseline_at: string | null; settings: WatchSettings; display_name: string | null; sync_status: SyncStatus | null;
 }
 
 export function listWatches(db: IntelligenceDatabase, userId: string): WatchlistRow[] {
   const rows = db.all<WatchJoinRow>(
-    `SELECT w.user_id, w.entity_id, w.created_at, w.baseline_at, w.settings,
+    `SELECT w.user_id, w.entity_id, w.created_at, w.baseline_at, w.settings, w.display_name,
             e.canonical_name, e.entity_type, e.resolution_status,
             s.status AS sync_status, s.last_attempt_at, s.last_success_at,
             s.coverage_from, s.coverage_to, s.limits, s.next_run_at, s.message
@@ -396,6 +396,7 @@ export function listWatches(db: IntelligenceDatabase, userId: string): Watchlist
   return rows.map((row) => ({
     entity_id: row.entity_id,
     canonical_name: row.canonical_name,
+    display_name: row.display_name,
     entity_type: row.entity_type,
     resolution_status: row.resolution_status as EntityRecord["resolution_status"],
     created_at: row.created_at,
@@ -736,7 +737,9 @@ export interface FeedQuery {
 }
 
 export interface FeedItemRow extends ItemRow {
+  /** 用户看到的公司名：关注时命中的显示名，没有则用档案名 */
   target_entity_name: string;
+  target_canonical_name: string;
   read_at: number | null; saved_at: number | null;
   ku_id: string; event_type: string; event_summary: string; event_description: string;
   event_time: string | null; published_at: string | null; first_seen_at: number;
@@ -762,7 +765,8 @@ export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[]
   params.push(q.limit);
 
   return db.all<FeedItemRow>(
-    `SELECT i.*, e.canonical_name AS target_entity_name, st.read_at, st.saved_at,
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -787,7 +791,8 @@ export function querySaved(db: IntelligenceDatabase, userId: string, limit: numb
   }
   params.push(limit);
   return db.all<FeedItemRow>(
-    `SELECT i.*, e.canonical_name AS target_entity_name, st.read_at, st.saved_at,
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -805,7 +810,8 @@ export function querySaved(db: IntelligenceDatabase, userId: string, limit: numb
 
 export function getItemVisibleToUser(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow | null {
   return db.get<FeedItemRow>(
-    `SELECT i.*, e.canonical_name AS target_entity_name, st.read_at, st.saved_at,
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -822,7 +828,8 @@ export function getItemVisibleToUser(db: IntelligenceDatabase, userId: string, i
 /** 某条情报所在事件的其余记录：同一事件 ID，或上游聚类 ID 相同；只返回该用户关注范围内的记录，按事件时间倒序 */
 export function listSiblingRows(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow[] {
   return db.all<FeedItemRow>(
-    `SELECT i.*, e.canonical_name AS target_entity_name, st.read_at, st.saved_at,
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at

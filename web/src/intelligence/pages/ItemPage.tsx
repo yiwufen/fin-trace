@@ -85,7 +85,7 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
   const research = useCallback(async () => {
     if (!evidence) return;
     const item: FeedItem = { ...evidence.item, event: evidence.event };
-    await startResearch(buildResearchDraft(item), `调查：${evidence.target.canonical_name}`);
+    await startResearch(buildResearchDraft(item), `调查：${evidence.target_name}`);
   }, [evidence, startResearch]);
 
   if (loading && !evidence) return <Loading label="正在核对证据…" />;
@@ -204,7 +204,7 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
         )}
         {item.kind === "indirect" && (
           <p className="mt-3 text-xs text-violet-700 bg-violet-50 rounded-lg px-3 py-2">
-            事件本身未提及「{target.canonical_name}」。这是沿已核验关系得到的线索，值得核查，但尚未证实实际影响。
+            事件本身未提及「{evidence.target_name}」。这是沿已核验关系得到的线索，值得核查，但尚未证实实际影响。
           </p>
         )}
       </section>

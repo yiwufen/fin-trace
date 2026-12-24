@@ -37,6 +37,8 @@ export interface EntityDetail {
   entity: EntityRecord;
   aliases: string[];
   watching: boolean;
+  /** 已关注且关注时记下了用户搜索命中的名称；否则为 null，界面显示档案名 */
+  display_name: string | null;
   sync_status: SyncStatus | null;
   event_count: number;
 }
@@ -66,6 +68,8 @@ export interface SyncStatus {
 export interface WatchlistEntry {
   entity_id: string;
   canonical_name: string;
+  /** 用户关注时搜索命中的名称；为空时显示档案名 */
+  display_name: string | null;
   entity_type: string | null;
   resolution_status: EntityResolutionStatus;
   created_at: string;
@@ -203,6 +207,8 @@ export interface EvidenceResponse {
   item: Omit<FeedItem, "event">;
   event: EventRecord;
   target: EntityRecord;
+  /** 关注公司的显示名：用户搜索命中的名称优先，否则为档案名 */
+  target_name: string;
   relation: RelationRecord | null;
   limitations: string[];
 }

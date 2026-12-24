@@ -5,12 +5,12 @@ import { strict as assert } from "node:assert";
 import { openIntelligenceDatabase, type IntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import type { EntityRecord } from "../../src/intelligence/types.js";
 import {
-  ensureEntity, getEntity, listWatches, upsertEvent, upsertEventParticipant,
+  ensureEntity, getEntity, getEntityAliases, listWatches, upsertEvent, upsertEventParticipant,
   upsertIntelligenceItem, lowerWatchBaselinesToSyncStart, upsertSyncState, getSyncState,
   listEventsForEntity,
 } from "../../src/intelligence/db/repositories.js";
-import { addWatch, listWatchlist, removeWatch } from "../../src/intelligence/services/watchlist.js";
-import { getFeed, getUnreadCount, markAllRead, markRead, setSaved, getSaved, getEvidence } from "../../src/intelligence/services/feed.js";
+import { addWatch, listWatchlist, pickDisplayName, removeWatch } from "../../src/intelligence/services/watchlist.js";
+import { getFeed, getUnreadCount, markAllRead, markRead, setSaved, getSaved, getEvidence, reasonForUser } from "../../src/intelligence/services/feed.js";
 import { DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
 import { clearEntitySearchCache, searchEntities } from "../../src/intelligence/kg/entity-resolver.js";
 import type { KgGatewayLike, KgCallOutcome } from "../../src/intelligence/kg/gateway.js";
@@ -53,7 +53,7 @@ const iso = new Date(now).toISOString();
 
 await test("迁移版本与表结构", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 5);
+  assert.equal(row?.user_version, 6);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
   for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
@@ -64,6 +64,10 @@ await test("迁移版本与表结构", () => {
   }
   const cols = db.all<{ name: string }>("PRAGMA table_info(relations)").map((c) => c.name);
   assert.ok(cols.includes("last_sync_at"), "relations 应含 last_sync_at");
+  const watchCols = db.all<{ name: string }>("PRAGMA table_info(watchlists)").map((c) => c.name);
+  for (const col of ["baseline_ms", "display_name"]) {
+    assert.ok(watchCols.includes(col), `watchlists 应含列 ${col}`);
+  }
 });
 
 await test("同名但 KG ID 不同的实体不合并", () => {
@@ -169,6 +173,75 @@ await test("已建档案的公司：后来关注的人不把历史情报当未�
   const config = { ...DEFAULT_INTELLIGENCE_CONFIG, limits: { ...DEFAULT_INTELLIGENCE_CONFIG.limits, watchlist_per_user: 10 } };
   assert.equal(addWatch(db, "user_cached", cached.id, config, now + 60_000).ok, true);
   assert.equal(getUnreadCount(db, "user_cached"), 0, "覆盖不完整但已有档案：历史情报不计未读");
+});
+
+await test("关注时按搜索词记录显示名：命中别名且档案名冗长时用别名，其余保留档案名；关注列表、情报流、收藏与证据页一致", async () => {
+  const nameDb = await openIntelligenceDatabase(":memory:");
+  const tesla = ensureEntity(nameDb, {
+    kg_entity_id: "kg_tesla", canonical_name: "特斯拉汽车销售服务（雄安）有限公司", entity_type: "Company",
+    aliases: ["特斯拉", "Tesla", "美国特斯拉公司"],
+  }, now);
+  const moutai = ensureEntity(nameDb, {
+    kg_entity_id: "kg_moutai", canonical_name: "贵州茅台", entity_type: "Company", aliases: ["茅台", "贵州茅台酒股份有限公司"],
+  }, now);
+  const sanfeng = ensureEntity(nameDb, {
+    kg_entity_id: "kg_sanfeng", canonical_name: "三丰智能", entity_type: "Company", aliases: ["三丰", "智能"],
+  }, now);
+
+  // 推导规则
+  const teslaAliases = getEntityAliases(nameDb, tesla.id);
+  assert.equal(pickDisplayName(tesla.canonical_name, teslaAliases, " 特斯拉 "), "特斯拉", "命中别名且档案名冗长：用别名");
+  assert.equal(pickDisplayName(tesla.canonical_name, teslaAliases, "tesLA"), "Tesla", "忽略大小写与空白，采用档案里的写法");
+  assert.equal(pickDisplayName(tesla.canonical_name, teslaAliases, "特斯拉汽车销售服务（雄安）有限公司"), null, "与档案名一致：不另存");
+  assert.equal(pickDisplayName(tesla.canonical_name, teslaAliases, "特斯拉汽车"), null, "只是名称的一部分：不采用");
+  assert.equal(pickDisplayName(tesla.canonical_name, teslaAliases, "<script>alert(1)</script>"), null, "不是这家公司的名称：不采用");
+  assert.equal(pickDisplayName(tesla.canonical_name, teslaAliases, undefined), null, "没有搜索词：沿用档案名");
+  assert.equal(pickDisplayName(moutai.canonical_name, getEntityAliases(nameDb, moutai.id), "茅台"), null, "档案名已是包含它的简短名称：保留档案名");
+  assert.equal(pickDisplayName(moutai.canonical_name, getEntityAliases(nameDb, moutai.id), "贵州茅台酒股份有限公司"), "贵州茅台酒股份有限公司", "用户输入的是全称：用全称");
+  assert.equal(pickDisplayName(sanfeng.canonical_name, getEntityAliases(nameDb, sanfeng.id), "智能"), null, "泛词别名不替换简短档案名");
+
+  // 两个用户关注同一家合并节点：各自的显示名互不影响；不带搜索词（从档案页关注）时沿用档案名
+  const first = addWatch(nameDb, "user_tesla_a", tesla.id, DEFAULT_INTELLIGENCE_CONFIG, now, "特斯拉");
+  assert.ok(first.ok && first.entry);
+  assert.equal(first.entry?.display_name, "特斯拉");
+  const viaProfile = addWatch(nameDb, "user_tesla_b", tesla.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  assert.ok(viaProfile.ok && viaProfile.entry);
+  assert.equal(viaProfile.entry?.display_name, null, "从档案页关注（没有搜索词）时沿用档案名");
+  const again = addWatch(nameDb, "user_tesla_a", tesla.id, DEFAULT_INTELLIGENCE_CONFIG, now, "Tesla");
+  assert.equal(again.created, false);
+  assert.equal(again.entry?.display_name, "特斯拉", "重复关注保留第一次记下的显示名");
+  assert.equal(listWatchlist(nameDb, "user_tesla_a", 10).items[0]?.display_name, "特斯拉");
+  assert.equal(listWatchlist(nameDb, "user_tesla_b", 10).items[0]?.display_name, null);
+
+  // 情报流、收藏与证据页的公司名跟着显示名走
+  upsertEvent(nameDb, {
+    ku_id: "ku_tesla_1", event_type: "rating_change", summary: "摩根大通上调特斯拉评级", description: "摩根大通上调特斯拉评级",
+    event_time: "2026-12-20", published_at: "2026-12-21", cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now + 1000);
+  upsertIntelligenceItem(nameDb, {
+    target_entity_id: tesla.id, event_id: "ku_tesla_1", kind: "direct", title: "摩根大通上调特斯拉评级", summary: "摩根大通上调特斯拉评级",
+    relevance_reason: "事件参与方包含「特斯拉汽车销售服务（雄安）有限公司」", impact_status: "unknown",
+  }, now + 2000);
+  const feedQuery = { kind: null, unreadOnly: false, cursor: null, limit: 20 } as const;
+  const feedA = getFeed(nameDb, "user_tesla_a", DEFAULT_INTELLIGENCE_CONFIG, feedQuery);
+  const feedB = getFeed(nameDb, "user_tesla_b", DEFAULT_INTELLIGENCE_CONFIG, feedQuery);
+  assert.ok("response" in feedA && "response" in feedB);
+  assert.equal(feedA.response.items[0]?.target_entity_name, "特斯拉", "情报流卡片用显示名");
+  assert.equal(feedB.response.items[0]?.target_entity_name, "特斯拉汽车销售服务（雄安）有限公司", "另一用户没有显示名，仍是档案名");
+  assert.equal(feedA.response.items[0]?.relevance_reason, "事件参与方包含「特斯拉」", "关联依据里的关注公司名跟随显示名");
+  assert.equal(feedB.response.items[0]?.relevance_reason, "事件参与方包含「特斯拉汽车销售服务（雄安）有限公司」", "没有显示名时关联依据保持原文");
+  assert.equal(reasonForUser("「甲公司」的事件可能影响这条关系，尚未证实对「乙公司」的影响。", "乙公司", "乙"), "「甲公司」的事件可能影响这条关系，尚未证实对「乙」的影响。", "只替换关注公司自己的名称");
+  assert.equal(reasonForUser("乙公司出现在别处", "乙公司", "乙"), "乙公司出现在别处", "没有书名号的同名文字不动");
+  const evidence = getEvidence(nameDb, "user_tesla_a", feedA.response.items[0]!.id, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in evidence);
+  assert.equal(evidence.evidence.target_name, "特斯拉", "证据页的显示名");
+  assert.equal(evidence.evidence.target.canonical_name, "特斯拉汽车销售服务（雄安）有限公司", "证据页仍给出档案名供核对");
+  assert.equal(evidence.evidence.item.relevance_reason, "事件参与方包含「特斯拉」", "证据页的关联依据与卡片一致");
+  assert.equal(setSaved(nameDb, "user_tesla_a", feedA.response.items[0]!.id, true, now + 3000), true);
+  const saved = getSaved(nameDb, "user_tesla_a", null, 20);
+  assert.ok(!("error" in saved));
+  assert.equal(saved.items[0]?.target_entity_name, "特斯拉", "收藏列表用显示名");
+  nameDb.close();
 });
 
 await test("同一事件涉及两家关注公司：合并成一张卡片，读过即整组已读，收藏不受影响", async () => {

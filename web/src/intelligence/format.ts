@@ -102,6 +102,12 @@ export function syncStatusLine(status: SyncStatus | null, options: { lastSuccess
   return parts.join(" · ");
 }
 
+/** 状态句里已经写明的限制不再作为徽标重复显示（如预算用完时 message 与 limits 是同一句） */
+export function limitsWithoutStatusLine(status: SyncStatus | null, options: { lastSuccess?: boolean } = {}): string[] {
+  const line = syncStatusLine(status, options);
+  return (status?.limits ?? []).filter((limit) => !line.includes(limit));
+}
+
 export function coverageRange(status: SyncStatus | null): string {
   if (!status?.coverage_from || !status.coverage_to) return "";
   const from = status.coverage_from.slice(0, 10);
@@ -245,6 +251,11 @@ export function titleIsSummaryPrefix(title: string | null | undefined, summary: 
 /** 卡片、详情页与草稿里代表这条情报的文字：标题是被截断的摘要时用完整摘要，避免半句话与重复 */
 export function feedHeadline(item: { title: string; summary: string }): string {
   return titleIsSummaryPrefix(item.title, item.summary) ? item.summary : item.title;
+}
+
+/** 关注列表、设置页与档案页的公司名：用户关注时搜索命中的名称优先，没有时用档案名 */
+export function watchLabel(entry: { display_name?: string | null; canonical_name: string }): string {
+  return entry.display_name?.trim() || entry.canonical_name;
 }
 
 /** 卡片与详情页"关注公司"一行：同一事件涉及多家关注公司时全部列出 */

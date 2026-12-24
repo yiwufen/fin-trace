@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { EntityCandidate, EntitySearchResponse, WatchlistEntry, WatchlistResponse } from "../types";
 import {
-  entityTypeLabel, formatRelative, resolutionPresentation, syncBadgePresentation, syncStatusLine,
+  entityTypeLabel, formatRelative, resolutionPresentation, syncBadgePresentation, syncStatusLine, watchLabel,
 } from "../format";
 import { useDebouncedValue, useInterval } from "../hooks";
 import { useMe, useWorkspace } from "../../workspace/context";
@@ -68,8 +68,10 @@ export function WatchlistPage(): ReactNode {
     setBusyId(candidate.id);
     setNotice(null);
     try {
-      const result = await intelligenceApi.watch(candidate.id);
-      setNotice({ tone: "ok", text: result.created ? `已关注「${candidate.name}」，正在建立档案` : `你已经在关注「${candidate.name}」` });
+      // search.query 是产生这批候选的搜索词：命中别名时服务端把它记为这家公司的显示名
+      const result = await intelligenceApi.watch(candidate.id, search?.query);
+      const label = result.entry ? watchLabel(result.entry) : candidate.name;
+      setNotice({ tone: "ok", text: result.created ? `已关注「${label}」，正在建立档案` : `你已经在关注「${label}」` });
       setQuery("");
       setSearch(null);
       await loadWatchlist();
@@ -79,10 +81,10 @@ export function WatchlistPage(): ReactNode {
     } finally {
       setBusyId(null);
     }
-  }, [loadWatchlist, navigate]);
+  }, [loadWatchlist, navigate, search]);
 
   const unwatch = useCallback(async (entry: WatchlistEntry) => {
-    if (!window.confirm(`取消关注「${entry.canonical_name}」？已收藏的情报会保留，后续不再提醒。`)) return;
+    if (!window.confirm(`取消关注「${watchLabel(entry)}」？已收藏的情报会保留，后续不再提醒。`)) return;
     setBusyId(entry.entity_id);
     try {
       await intelligenceApi.unwatch(entry.entity_id);
@@ -98,7 +100,7 @@ export function WatchlistPage(): ReactNode {
     setBusyId(entry.entity_id);
     try {
       await intelligenceApi.requestSync(entry.entity_id);
-      setNotice({ tone: "ok", kind: "syncing", text: `正在同步「${entry.canonical_name}」，完成后自动更新状态` });
+      setNotice({ tone: "ok", kind: "syncing", text: `正在同步「${watchLabel(entry)}」，完成后自动更新状态` });
       // 服务端在返回前已领取任务，立即刷新即可看到「同步中」；之后由轮询跟进到完成
       await loadWatchlist();
     } catch (err) {
@@ -220,7 +222,7 @@ export function WatchlistPage(): ReactNode {
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <button type="button" onClick={() => navigate(`/app/company/${encodeURIComponent(entry.entity_id)}`)} className="text-left">
-                        <p className="text-sm font-semibold text-gray-900 hover:text-blue-700 truncate">{entry.canonical_name}</p>
+                        <p className="text-sm font-semibold text-gray-900 hover:text-blue-700 truncate">{watchLabel(entry)}</p>
                       </button>
                       <p className="text-xs text-gray-400 mt-0.5">{entityTypeLabel(entry.entity_type)} · 关注于 {formatRelative(entry.created_at)}</p>
                     </div>

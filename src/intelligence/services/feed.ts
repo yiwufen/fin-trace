@@ -45,6 +45,11 @@ function decodeSavedCursor(cursor: string | null): { saved_at: number; id: strin
   }
 }
 
+/** 关联依据入库时写的是档案名；用户关注时命中的名称不同则在展示时替换，其余实体的名称不动 */
+export function reasonForUser(reason: string, canonicalName: string, shownName: string): string {
+  return shownName === canonicalName ? reason : reason.split(`「${canonicalName}」`).join(`「${shownName}」`);
+}
+
 /** 优先使用完整事件记录（含原文证据句与时间精度）；缺失时回落到联表字段 */
 function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: EventRecord | null): FeedItem {
   const event: FeedItem["event"] = eventRecord ?? {
@@ -73,7 +78,7 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     kind: row.kind as IntelligenceKind,
     title: row.title,
     summary: row.summary,
-    relevance_reason: row.relevance_reason,
+    relevance_reason: reasonForUser(row.relevance_reason, row.target_canonical_name, row.target_entity_name),
     impact_status: row.impact_status as FeedItem["impact_status"],
     created_at: row.created_at,
     read_at: row.read_at,
@@ -257,6 +262,7 @@ export function getEvidence(
     evidence: {
       item,
       event: item.event,
+      target_name: row.target_entity_name,
       target: target ?? {
         id: row.target_entity_id,
         kg_entity_id: null,

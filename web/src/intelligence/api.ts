@@ -1,7 +1,7 @@
 // 情报模块 API — 同源携带 fin-trace-user cookie；错误带 HTTP 状态码供页面区分 404/409/503
 import type {
   EntitySearchResponse, EntityDetail, EntityEventsResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse,
-  IntelligenceStatus, RelationsResponse, SavedResponse, SyncStatus, WatchlistResponse, WatchSettings,
+  IntelligenceStatus, RelationsResponse, SavedResponse, SyncStatus, WatchlistEntry, WatchlistResponse, WatchSettings,
 } from "./types";
 
 export class IntelligenceApiError extends Error {
@@ -62,10 +62,11 @@ export const intelligenceApi = {
 
   watchlist: () => request<WatchlistResponse>("/watchlist"),
 
-  watch: (entityId: string) =>
-    request<{ ok: boolean; entry: unknown; created: boolean }>("/watchlist", {
+  /** query：产生这个候选的搜索词，服务端据此记下用户熟悉的公司叫法；从档案页关注时可不传 */
+  watch: (entityId: string, query?: string) =>
+    request<{ ok: boolean; entry?: WatchlistEntry; created: boolean }>("/watchlist", {
       method: "POST",
-      body: JSON.stringify({ entity_id: entityId }),
+      body: JSON.stringify({ entity_id: entityId, ...(query ? { query } : {}) }),
     }),
 
   patchWatch: (entityId: string, patch: Partial<WatchSettings>) =>

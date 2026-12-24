@@ -27,6 +27,8 @@ export interface EntityCandidate {
 export interface WatchlistEntry {
   entity_id: string;
   canonical_name: string;
+  /** 用户关注时搜索命中的名称（档案名或别名）；为空时显示档案名 */
+  display_name: string | null;
   entity_type: string | null;
   resolution_status: EntityResolutionStatus;
   created_at: string;
@@ -175,6 +177,8 @@ export interface EvidenceResponse {
   item: IntelligenceItemRecord;
   event: EventRecord;
   target: EntityRecord;
+  /** 关注公司的显示名：用户搜索命中的名称优先，没有时为档案名 */
+  target_name: string;
   relation: RelationRecord | null;
   limitations: string[];
 }

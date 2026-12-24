@@ -70,7 +70,7 @@ function localCandidates(db: IntelligenceDatabase, query: string, limit: number)
   return searchEntitiesLocal(db, query, limit).map((entity) => toCandidate(entity, getEntityAliases(db, entity.id)));
 }
 
-function nameKey(value: string): string {
+export function nameKey(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
 }
 

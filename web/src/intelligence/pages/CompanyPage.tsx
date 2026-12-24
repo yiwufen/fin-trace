@@ -5,8 +5,8 @@ import { intelligenceApi, errorMessage } from "../api";
 import type { EntityDetail, EventRecord, RelationRecord } from "../types";
 import {
   buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, formatDate,
-  formatRelative, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
-      eventTimeLabel, eventTypeLabel, participantLabel, syncBadgePresentation, verificationPresentation,
+  formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
+      eventTimeLabel, eventTypeLabel, participantLabel, syncBadgePresentation,
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
@@ -76,7 +76,7 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
     setNotice(null);
     try {
       if (detail.watching) {
-        if (!window.confirm(`取消关注「${detail.entity.canonical_name}」？`)) return;
+        if (!window.confirm(`取消关注「${detail.display_name?.trim() || detail.entity.canonical_name}」？`)) return;
         await intelligenceApi.unwatch(entityId);
         setNotice("已取消关注");
       } else {
@@ -117,10 +117,18 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
   if (!detail) return null;
 
   const entity = detail.entity;
+  // 关注时搜索命中的名称优先（合并节点的档案名可能很长或不是用户熟悉的叫法），档案名仍显示在名称下方
+  const companyLabel = detail.display_name?.trim() || entity.canonical_name;
   const status = detail.sync_status;
   const presentation = syncBadgePresentation(status);
   const resolution = resolutionPresentation(entity.resolution_status);
   const verifiedRelations = relations.filter((r) => r.verification_status === "explicit");
+  const unverifiedRelations = relations.filter((r) => r.verification_status !== "explicit");
+  // 关系卡片里，本公司用用户看到的名称，其他公司用档案名
+  const relationName = (relation: RelationRecord, side: "from" | "to") =>
+    (side === "from" ? relation.from_id : relation.to_id) === entity.id ? companyLabel : side === "from" ? relation.from_name : relation.to_name;
+  const statusLine = syncStatusLine(status, { lastSuccess: false });
+  const limits = limitsWithoutStatusLine(status, { lastSuccess: false });
 
   return (
     <div className="max-w-3xl mx-auto px-4 md:px-6 py-4 md:py-6 space-y-5">
@@ -129,10 +137,13 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-semibold text-gray-900">{entity.canonical_name}</h2>
+              <h2 className="text-lg font-semibold text-gray-900">{companyLabel}</h2>
               <Badge tone={resolution.tone}>{resolution.label}</Badge>
               <span className="text-xs text-gray-400">{entityTypeLabel(entity.entity_type)}</span>
             </div>
+            {companyLabel !== entity.canonical_name && (
+              <p className="text-xs text-gray-500 mt-0.5 w-full break-all">档案名：{entity.canonical_name}</p>
+            )}
             {detail.aliases.length > 0 && (
               <p className="text-xs text-gray-400 mt-1">别名：{detail.aliases.join("、")}</p>
             )}
@@ -160,36 +171,35 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
           <div><dt className="text-xs text-gray-400">覆盖区间</dt><dd className="text-gray-800">{coverageRange(status) || "—"}</dd></div>
           <div><dt className="text-xs text-gray-400">已缓存事件</dt><dd className="text-gray-800">{detail.event_count} 条</dd></div>
         </dl>
-        {syncStatusLine(status, { lastSuccess: false }) && <p className="text-xs text-gray-500 mt-3 leading-relaxed">{syncStatusLine(status, { lastSuccess: false })}</p>}
-        {status?.limits.length ? (
-          <div className="flex flex-wrap gap-1.5 mt-2">{status.limits.map((l) => <Badge key={l} tone="amber">{l}</Badge>)}</div>
-        ) : null}
+        {statusLine && <p className="text-xs text-gray-500 mt-3 leading-relaxed">{statusLine}</p>}
+        {limits.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mt-2">{limits.map((l) => <Badge key={l} tone="amber">{l}</Badge>)}</div>
+        )}
         {presentation.hint && <p className="text-xs text-gray-400 mt-2">{presentation.hint}</p>}
         <div className="mt-4 pt-3 border-t border-gray-100">
-          <Button variant="secondary" size="sm" loading={researchBusy} onClick={() => void startResearch(buildCompanyDraft(entity.canonical_name, verifiedRelations.length ? `已知已核验关系：${verifiedRelations.slice(0, 5).map((r) => `${r.from_name} → ${relationTypeLabel(r.type)} → ${r.to_name}`).join("；")}` : undefined), `调查：${entity.canonical_name}`)}>
+          <Button variant="secondary" size="sm" loading={researchBusy} onClick={() => void startResearch(buildCompanyDraft(companyLabel, verifiedRelations.length ? `已知已核验关系：${verifiedRelations.slice(0, 5).map((r) => `${relationName(r, "from")} → ${relationTypeLabel(r.type)} → ${relationName(r, "to")}`).join("；")}` : undefined), `调查：${companyLabel}`)}>
             用此公司发起调查
           </Button>
         </div>
       </section>
 
-      {/* 关联 */}
+      {/* 关联：已核验的关系用箭头表示方向；未核验的只说明出现在同一事件，不给方向，也不用于间接提醒 */}
       <section>
-        <SectionTitle extra={<span className="text-xs text-gray-400">仅展示有明确依据的关系</span>}>已核验关联 <span className="text-gray-400 font-normal">({verifiedRelations.length})</span></SectionTitle>
-        {relations.length === 0 ? (
+        <SectionTitle extra={verifiedRelations.length > 0 ? <span className="text-xs text-gray-400">仅展示有明确依据的关系</span> : undefined}>已核验关联 <span className="text-gray-400 font-normal">({verifiedRelations.length})</span></SectionTitle>
+        {verifiedRelations.length === 0 ? (
           <Card className="p-4 text-xs text-gray-400 leading-relaxed">暂无可核验的关联关系。同场参会、共同出现不会生成关系；需要明确角色或合作语义才会记录。</Card>
         ) : (
           <div className="space-y-2">
-            {relations.map((relation) => {
-              const verification = verificationPresentation(relation.verification_status);
+            {verifiedRelations.map((relation) => {
               const expired = relation.valid_to !== null && relation.valid_to < new Date().toISOString().slice(0, 10);
               return (
                 <Card key={relation.id} className="p-3.5">
                   <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="text-gray-800 font-medium">{relation.from_name}</span>
+                    <span className="text-gray-800 font-medium">{relationName(relation, "from")}</span>
                     <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" /></svg>
-                    <span className="text-gray-800 font-medium">{relation.to_name}</span>
+                    <span className="text-gray-800 font-medium">{relationName(relation, "to")}</span>
                     <Badge tone="blue">{relationTypeLabel(relation.type)}</Badge>
-                    <Badge tone={verification.tone}>{verification.label}</Badge>
+                    <Badge tone="green">已核验</Badge>
                     {expired && <Badge tone="gray">已于 {formatDate(relation.valid_to)} 到期</Badge>}
                   </div>
                   <p className="text-[11px] text-gray-400 mt-1.5">
@@ -200,6 +210,28 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
                 </Card>
               );
             })}
+          </div>
+        )}
+        {unverifiedRelations.length > 0 && (
+          <div className="mt-3">
+            <p className="text-xs text-gray-400 mb-2">另有 {unverifiedRelations.length} 条关系与这家公司出现在同一事件里，角色或方向未经核验，不用于间接提醒</p>
+            <div className="space-y-2">
+              {unverifiedRelations.map((relation) => (
+                <Card key={relation.id} className="p-3.5">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="text-gray-700 font-medium">{relationName(relation, "from")}</span>
+                    <span className="text-gray-300">·</span>
+                    <span className="text-gray-700 font-medium">{relationName(relation, "to")}</span>
+                    <Badge tone="blue">{relationTypeLabel(relation.type)}</Badge>
+                    <Badge tone="gray">未核验</Badge>
+                  </div>
+                  <p className="text-[11px] text-gray-400 mt-1.5">
+                    {relation.valid_from ? `自 ${formatDate(relation.valid_from)}` : "时间未知"}
+                    {relation.evidence_ku_ids.length ? ` · 依据 ${relation.evidence_ku_ids.length} 条 KU` : " · 缺少 KU 依据"}
+                  </p>
+                </Card>
+              ))}
+            </div>
           </div>
         )}
       </section>
@@ -236,7 +268,7 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
                           {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
                         </p>
                         <div className="pt-1">
-                          <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(entity.canonical_name, event), `调查：${entity.canonical_name}`)}>
+                          <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event), `调查：${companyLabel}`)}>
                             就此事件生成调查草稿
                           </Button>
                         </div>

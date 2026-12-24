@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createLogger } from "../logger.js";
 import { getIntelligence } from "./index.js";
 import {
-  countEventsForEntity, getEntity, getEntityAliases, listEventsForEntity, listRelationsForEntity,
+  countEventsForEntity, getEntity, getEntityAliases, getWatch, listEventsForEntity, listRelationsForEntity,
 } from "./db/repositories.js";
 import { addWatch, listWatchlist, patchWatchSettings, removeWatch } from "./services/watchlist.js";
 import {
@@ -126,7 +126,8 @@ export async function handleIntelligenceRequest(
       send(res, 400, { error: "缺少 entity_id", code: "invalid_entity" });
       return true;
     }
-    const result = addWatch(db, userId, entityId, module.config);
+    // query 是产生这批候选的搜索词（entities/search 响应里的 query），用来记下用户熟悉的叫法；不是必填
+    const result = addWatch(db, userId, entityId, module.config, Date.now(), typeof body.query === "string" ? body.query : undefined);
     if (!result.ok) {
       send(res, result.code === "limit_reached" ? 409 : result.code === "not_found" ? 404 : 400, {
         error: result.message ?? "无法关注", code: result.code,
@@ -222,14 +223,15 @@ export async function handleIntelligenceRequest(
       send(res, 404, { error: "公司不存在" });
       return true;
     }
-    const watching = listWatchlist(db, userId, module.config.limits.watchlist_per_user).items
-      .some((item) => item.entity_id === entityId);
+    const watch = getWatch(db, userId, entityId);
+    const watching = !!watch;
 
     if (!sub && method === "GET") {
       send(res, 200, {
         entity,
         aliases: getEntityAliases(db, entityId),
         watching,
+        display_name: watch?.display_name ?? null,
         sync_status: entitySyncStatus(db, entityId),
         event_count: countEventsForEntity(db, entityId),
       });

@@ -5,7 +5,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import {
   buildCompanyDraft, buildEventDraft, buildResearchDraft, coverageLine, eventTimeLabel, feedCompaniesLabel, feedHeadline,
-  formatDateTime, formatEventRelative, relatedSummary, sameText, syncBadgePresentation, titleIsSummaryPrefix,
+  formatDateTime, formatEventRelative, limitsWithoutStatusLine, relatedSummary, sameText, syncBadgePresentation, titleIsSummaryPrefix, watchLabel,
 } from "../../web/src/intelligence/format.ts";
 import type { EventParticipant, EventRecord, FeedCoverage, FeedItem, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
 
@@ -227,6 +227,26 @@ await test("上游没有原文链接时草稿只写来源名，不拼出链接",
 });
 
 // ─── T14 的结构保证：草稿与展示函数只能生成文本，无法自行发送或扣次 ───
+
+await test("关注公司的显示名：有搜索命中的名称时用它，空白或缺失时回退档案名", () => {
+  assert.equal(watchLabel({ display_name: "特斯拉", canonical_name: "特斯拉汽车销售服务（雄安）有限公司" }), "特斯拉");
+  assert.equal(watchLabel({ display_name: "   ", canonical_name: "贵州茅台" }), "贵州茅台");
+  assert.equal(watchLabel({ display_name: null, canonical_name: "贵州茅台" }), "贵州茅台");
+  assert.equal(watchLabel({ canonical_name: "宁德时代" }), "宁德时代");
+});
+
+await test("档案页的限制徽标不重复状态句里已写明的限制；状态句没写的限制照常显示", () => {
+  const budget = "还有部分日期的事件没查完，稍后自动继续补查";
+  const partial = syncStatus({
+    status: "partial", coverage_to: "2026-12-09", message: budget,
+    limits: [budget, "单日 2026-12-09 结果达到上限，可能存在未覆盖记录"],
+  });
+  assert.deepEqual(limitsWithoutStatusLine(partial, { lastSuccess: false }), ["单日 2026-12-09 结果达到上限，可能存在未覆盖记录"], "与状态句相同的那条只出现一次");
+  const stale = syncStatus({ status: "stale", message: "数据可能过期", limits: ["停机时间较长，只补回了近 30 天的事件"] });
+  assert.deepEqual(limitsWithoutStatusLine(stale), ["停机时间较长，只补回了近 30 天的事件"], "状态句未写明的限制保留");
+  assert.deepEqual(limitsWithoutStatusLine(null), []);
+  assert.deepEqual(limitsWithoutStatusLine(syncStatus()), []);
+});
 
 await test("format 模块没有运行时依赖，不调用网络", () => {
   const source = readFileSync(new URL("../../web/src/intelligence/format.ts", import.meta.url), "utf8");

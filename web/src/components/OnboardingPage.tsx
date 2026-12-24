@@ -191,7 +191,7 @@ function FollowStep({ onDone, onSkip }: { onDone: () => void; onSkip: () => void
     setBusyId(candidate.id);
     setError(null);
     try {
-      await intelligenceApi.watch(candidate.id);
+      await intelligenceApi.watch(candidate.id, search?.query);
       setWatched((prev) => prev.some((w) => w.id === candidate.id) ? prev : [...prev, candidate]);
       setQuery("");
       setSearch(null);
@@ -200,7 +200,7 @@ function FollowStep({ onDone, onSkip }: { onDone: () => void; onSkip: () => void
     } finally {
       setBusyId(null);
     }
-  }, []);
+  }, [search]);
 
   return (
     <div className="text-left">
