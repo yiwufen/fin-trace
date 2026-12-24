@@ -173,6 +173,61 @@ await test("情报未读、已读、收藏与证据授权", () => {
   assert.equal(savedAfter.items.length, 0);
 });
 
+await test("情报流翻页期间新增情报：不重复、不遗漏（同一毫秒批量写入，仅靠 id 区分）", () => {
+  const pageEntity = ensureEntity(db, { kg_entity_id: "kg_page", canonical_name: "分页测试公司" }, now);
+  addWatch(db, "user_page", pageEntity.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  const insertItem = (kuId: string, createdAt: number): string => {
+    upsertEvent(db, {
+      ku_id: kuId, event_type: "investment", summary: `分页事件 ${kuId}`,
+      description: `分页事件 ${kuId}`, event_time: "2026-12-01", published_at: "2026-12-02",
+      cluster_id: null, source_name: null, source_url: null, payload: null,
+    }, now);
+    upsertEventParticipant(db, kuId, { mention: "分页测试公司", entity_id: pageEntity.id, role: "subject", resolved: true });
+    return upsertIntelligenceItem(db, {
+      target_entity_id: pageEntity.id, event_id: kuId, kind: "direct",
+      title: `分页事件 ${kuId}`, summary: `分页事件 ${kuId}`,
+      relevance_reason: "事件参与方包含「分页测试公司」", impact_status: "unknown",
+    }, createdAt).id;
+  };
+  // 一次同步批量写入 5 条，created_at 完全相同：排序与游标只能靠 id 作为第二键
+  const batchAt = now + 10_000;
+  const originalIds = [0, 1, 2, 3, 4].map((i) => insertItem(`ku_page_${i}`, batchAt));
+  const query = (cursor: string | null) => {
+    const result = getFeed(db, "user_page", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor, limit: 2 });
+    assert.ok("response" in result);
+    return result.response;
+  };
+
+  const page1 = query(null);
+  assert.equal(page1.items.length, 2);
+  assert.ok(page1.items.every((item) => item.created_at === batchAt));
+  assert.ok(page1.next_cursor, "还有剩余条目时应返回游标");
+
+  // 用户停在第一页时，调度器又同步到一条更新的情报
+  const lateId = insertItem("ku_page_late", batchAt + 60_000);
+
+  const page2 = query(page1.next_cursor);
+  assert.ok(page2.next_cursor);
+  const page3 = query(page2.next_cursor);
+  assert.equal(page3.next_cursor, null, "最后一页不应再有游标");
+
+  const seen = [...page1.items, ...page2.items, ...page3.items].map((item) => item.id);
+  assert.equal(seen.length, 5, "翻页期间新增的情报不应混入后续页");
+  assert.equal(new Set(seen).size, seen.length, "跨页不应出现重复");
+  assert.deepEqual([...seen].sort(), [...originalIds].sort(), "三页合起来应恰好是最初的 5 条");
+  assert.ok(!seen.includes(lateId));
+
+  // 新情报在刷新后的第一页顶部出现
+  const refreshed = query(null);
+  assert.equal(refreshed.items[0].id, lateId);
+  assert.equal(refreshed.items[0].created_at, batchAt + 60_000);
+  assert.equal(refreshed.items.length, 2);
+
+  // 非法游标明确报错，不静默回到第一页
+  const invalid = getFeed(db, "user_page", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: "not-a-cursor", limit: 2 });
+  assert.ok("error" in invalid);
+});
+
 await test("实体事件与关系读取（按事件时间倒序，不受 ku_id 顺序影响）", () => {
   // ku_aaa 的字典序在 ku_test_1 之前，但事件时间更早：列表必须按事件时间排序
   upsertEvent(db, {
