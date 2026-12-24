@@ -15,6 +15,9 @@ interface Props {
   onStop: () => void;
   /** 处理中但实际是断线重连状态（非活跃任务） */
   reconnecting?: boolean;
+  /** 外部（情报页）回填的调查草稿，只预填不发送 */
+  draft?: string;
+  onDraftConsumed?: () => void;
 }
 
 export function ChatView({
@@ -24,11 +27,23 @@ export function ChatView({
   onSend,
   onStop,
   reconnecting,
+  draft,
+  onDraftConsumed,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [researchSummary, setResearchSummary] = useState<import("../types").ExplorationSummary | null>(null);
   const [researchDraft, setResearchDraft] = useState("");
-  const consumeResearchDraft = useCallback(() => setResearchDraft(""), []);
+  const effectiveDraft = researchDraft || draft || "";
+  const consumeResearchDraft = useCallback(() => {
+    if (researchDraft) setResearchDraft("");
+    onDraftConsumed?.();
+  }, [researchDraft, onDraftConsumed]);
+  // 新的外部草稿（情报页"深入调查"）到达时，覆盖未发送的追问草稿并关闭工作台，避免旧草稿在之后浮出
+  useEffect(() => {
+    if (!draft) return;
+    setResearchDraft("");
+    setResearchSummary(null);
+  }, [draft]);
 
   // 自动滚到底部
   useEffect(() => {
@@ -87,7 +102,7 @@ export function ChatView({
         )}
       </div>
 
-      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={researchDraft} onDraftConsumed={consumeResearchDraft} />
+      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} onDraftConsumed={consumeResearchDraft} />
       {researchSummary && (
         <ResearchWorkbench
           summary={researchSummary}

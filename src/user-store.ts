@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  createSession, getSession, deleteSession, appendChatMessages,
+  createSession, getSession, deleteSession, appendChatMessages, updateSession,
 } from "./session-store.js";
 import type { Session } from "./session-store.js";
 import { createLogger } from "./logger.js";
@@ -219,6 +219,17 @@ export async function getUserSession(userId: string, sessionId: string): Promise
   const u = getUser(userId);
   if (!u || !u.session_ids.includes(sessionId)) return null;
   return getSession(sessionId);
+}
+
+/**
+ * 重命名用户指定会话（校验归属）。标题去首尾空白，1–80 字符，非法则拒绝
+ */
+export async function renameUserSession(userId: string, sessionId: string, title: string): Promise<boolean> {
+  const trimmed = typeof title === "string" ? title.trim() : "";
+  if (!trimmed || trimmed.length > 80) return false;
+  if (!getUser(userId)?.session_ids.includes(sessionId)) return false;
+  const session = await updateSession(sessionId, { title: trimmed });
+  return !!session;
 }
 
 /**

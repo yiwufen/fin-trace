@@ -1,0 +1,260 @@
+// 情报模块核心确定性测试 — 不连接线上 KG/LLM
+// 运行: npx tsx tests/unit/intelligence-core.test.ts
+
+import { strict as assert } from "node:assert";
+import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
+import {
+  ensureEntity, getEntity, listWatches, upsertEvent, upsertEventParticipant,
+  upsertIntelligenceItem, setBaselineForPendingWatches, upsertSyncState, getSyncState,
+  listEventsForEntity,
+} from "../../src/intelligence/db/repositories.js";
+import { addWatch, listWatchlist, removeWatch } from "../../src/intelligence/services/watchlist.js";
+import { getFeed, getUnreadCount, markRead, setSaved, getSaved, getEvidence } from "../../src/intelligence/services/feed.js";
+import { DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
+import { clearEntitySearchCache, searchEntities } from "../../src/intelligence/kg/entity-resolver.js";
+import type { KgGatewayLike, KgCallOutcome } from "../../src/intelligence/kg/gateway.js";
+import type { McpToolName, ToolResult } from "../../src/agent/state.js";
+import type { ToolInput } from "../../src/agent/tools.js";
+
+/** 只回答 lookup 的假网关；按线上实测形状返回 entities[]，目标公司可被关联实体挤到后面 */
+class LookupGateway implements KgGatewayLike {
+  calls = 0;
+  constructor(private readonly entities: unknown[], private readonly fail = false) {}
+  async call(tool: McpToolName, args: ToolInput, _timeout: number): Promise<KgCallOutcome> {
+    this.calls += 1;
+    const result: ToolResult = this.fail
+      ? { tool_name: tool, args: args as unknown as Record<string, unknown>, success: false, data: null, error: "timeout", total_count: 0 }
+      : { tool_name: tool, args: args as unknown as Record<string, unknown>, success: true, data: { entities: this.entities }, total_count: this.entities.length };
+    return { result, attempts: result.success ? 1 : 3, durationMs: 1, timedOut: false };
+  }
+  async close(): Promise<void> {}
+}
+
+function company(entityId: string, name: string, aliases: string[] = []): Record<string, unknown> {
+  return { entity_id: entityId, canonical_name: name, entity_type: "Company", aliases };
+}
+
+const failures: string[] = [];
+let passed = 0;
+
+async function test(name: string, fn: () => void | Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed += 1;
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+  }
+}
+
+const db = await openIntelligenceDatabase(":memory:");
+const now = Date.UTC(2026, 11, 24, 8, 0, 0);
+const iso = new Date(now).toISOString();
+
+await test("迁移版本与表结构", () => {
+  const row = db.get<{ user_version: number }>("PRAGMA user_version");
+  assert.equal(row?.user_version, 4);
+  const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
+  for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence"]) {
+    assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
+  }
+  const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
+  for (const table of ["entities", "entity_aliases", "watchlists", "sync_jobs", "sync_states", "events", "event_entities", "intelligence_items", "relations", "relation_evidence", "intelligence_paths", "user_item_states"]) {
+    assert.ok(tables.includes(table), `缺少表 ${table}`);
+  }
+  const cols = db.all<{ name: string }>("PRAGMA table_info(relations)").map((c) => c.name);
+  assert.ok(cols.includes("last_sync_at"), "relations 应含 last_sync_at");
+});
+
+await test("同名但 KG ID 不同的实体不合并", () => {
+  const a = ensureEntity(db, { kg_entity_id: "kg_1", canonical_name: "同名公司", entity_type: "company" }, now);
+  const b = ensureEntity(db, { kg_entity_id: "kg_2", canonical_name: "同名公司", entity_type: "company" }, now);
+  assert.notEqual(a.id, b.id);
+  const again = ensureEntity(db, { kg_entity_id: "kg_1", canonical_name: "同名公司", aliases: ["别名A"] }, now);
+  assert.equal(again.id, a.id);
+  assert.equal(getEntity(db, a.id)?.kg_entity_id, "kg_1");
+});
+
+await test("未核验实体不能订阅", () => {
+  const unresolved = ensureEntity(db, { kg_entity_id: null, canonical_name: "未知公司", resolution_status: "unresolved" }, now);
+  const result = addWatch(db, "user_a", unresolved.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "not_subscribable");
+});
+
+const entity = ensureEntity(db, { kg_entity_id: "kg_cat", canonical_name: "测试猫业", aliases: ["猫业"] }, now);
+
+await test("关注上限、重复关注与任务登记", () => {
+  const config = { ...DEFAULT_INTELLIGENCE_CONFIG, limits: { ...DEFAULT_INTELLIGENCE_CONFIG.limits, watchlist_per_user: 1 } };
+  const first = addWatch(db, "user_a", entity.id, config, now);
+  assert.equal(first.ok, true);
+  assert.equal(first.created, true);
+  const duplicate = addWatch(db, "user_a", entity.id, config, now + 1000);
+  assert.equal(duplicate.ok, true);
+  assert.equal(duplicate.created, false);
+  assert.equal(listWatches(db, "user_a").length, 1);
+  const jobs = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM sync_jobs WHERE entity_id = ? AND status IN ('pending','running')", entity.id);
+  assert.equal(jobs[0].n, 1, "重复关注只应保留一个活动任务");
+
+  const other = ensureEntity(db, { kg_entity_id: "kg_other", canonical_name: "另一家公司" }, now);
+  const second = addWatch(db, "user_a", other.id, config, now + 2000);
+  assert.equal(second.ok, false);
+  assert.equal(second.code, "limit_reached");
+});
+
+await test("跨账号关注与偏好隔离", () => {
+  const listA = listWatchlist(db, "user_a", 10);
+  const listB = listWatchlist(db, "user_b", 10);
+  assert.equal(listA.count, 1);
+  assert.equal(listB.count, 0);
+  assert.equal(listB.items.length, 0);
+  const removed = removeWatch(db, "user_b", entity.id);
+  assert.equal(removed, false, "B 不能取消 A 的关注");
+  assert.equal(listWatches(db, "user_a").length, 1);
+});
+
+await test("已有缓存时关注建立个人基线", () => {
+  upsertSyncState(db, { entity_id: entity.id, status: "ready", last_success_at: now }, now);
+  const before = Date.now();
+  addWatch(db, "user_c", entity.id, DEFAULT_INTELLIGENCE_CONFIG, before);
+  const watch = listWatches(db, "user_c").find((w) => w.entity_id === entity.id);
+  assert.ok(watch?.baseline_at, "缓存已就绪时应写入基线");
+});
+
+await test("初始化完成后补齐待定基线", () => {
+  const pendingEntity = ensureEntity(db, { kg_entity_id: "kg_pending", canonical_name: "待初始化公司" }, now);
+  const config = { ...DEFAULT_INTELLIGENCE_CONFIG, limits: { ...DEFAULT_INTELLIGENCE_CONFIG.limits, watchlist_per_user: 10 } };
+  addWatch(db, "user_d", pendingEntity.id, config, now);
+  const before = listWatches(db, "user_d").find((w) => w.entity_id === pendingEntity.id);
+  assert.equal(before?.baseline_at, null);
+  const changed = setBaselineForPendingWatches(db, pendingEntity.id, new Date(now + 1000).toISOString(), new Date(now + 5000).toISOString());
+  assert.equal(changed, 1);
+  const after = listWatches(db, "user_d").find((w) => w.entity_id === pendingEntity.id);
+  assert.ok(after?.baseline_at);
+});
+
+await test("情报未读、已读、收藏与证据授权", () => {
+  upsertEvent(db, {
+    ku_id: "ku_test_1", event_type: "sanction", summary: "测试公司受到处罚",
+    description: "监管机构对测试公司作出处罚", event_time: "2026-12-20", published_at: "2026-12-21",
+    cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_test_1", { mention: "测试猫业", entity_id: entity.id, role: "subject", resolved: true });
+  const item = upsertIntelligenceItem(db, {
+    target_entity_id: entity.id, event_id: "ku_test_1", kind: "direct",
+    title: "测试公司受到处罚", summary: "监管机构对测试公司作出处罚",
+    relevance_reason: "事件参与方包含「测试猫业」", impact_status: "unknown",
+  }, now + 1000);
+
+  const feed = getFeed(db, "user_a", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in feed);
+  assert.equal(feed.response.items.length, 1);
+  assert.equal(feed.response.items[0].event.ku_id, "ku_test_1");
+  assert.equal(getUnreadCount(db, "user_a"), 1, "基线早于情报创建时间应计为未读");
+
+  const otherUserFeed = getFeed(db, "user_e", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in otherUserFeed);
+  assert.equal(otherUserFeed.response.items.length, 0, "未关注用户看不到个性化情报");
+
+  const evidence = getEvidence(db, "user_a", item.id, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in evidence);
+  assert.ok(evidence.evidence.limitations.some((l) => l.includes("原文链接")), "缺少来源链接应明确提示");
+  assert.equal(getEvidence(db, "user_e", item.id, DEFAULT_INTELLIGENCE_CONFIG).status, 404);
+
+  assert.equal(markRead(db, "user_a", item.id, now + 2000), true);
+  assert.equal(getUnreadCount(db, "user_a"), 0);
+
+  assert.equal(setSaved(db, "user_a", item.id, true, now + 3000), true);
+  const saved = getSaved(db, "user_a", null, 20);
+  assert.ok(!("error" in saved));
+  assert.equal(saved.items.length, 1);
+  assert.equal(setSaved(db, "user_a", item.id, false, now + 4000), true);
+  const savedAfter = getSaved(db, "user_a", null, 20);
+  assert.ok(!("error" in savedAfter));
+  assert.equal(savedAfter.items.length, 0);
+});
+
+await test("实体事件与关系读取（按事件时间倒序，不受 ku_id 顺序影响）", () => {
+  // ku_aaa 的字典序在 ku_test_1 之前，但事件时间更早：列表必须按事件时间排序
+  upsertEvent(db, {
+    ku_id: "ku_aaa_older", event_type: "investment", summary: "更早的投资事件",
+    description: "更早的投资事件", event_time: "2026-12-01", published_at: "2026-12-02",
+    cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_aaa_older", { mention: "测试猫业", entity_id: entity.id, role: "subject", resolved: true });
+  const events = listEventsForEntity(db, entity.id, 10);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events.map((e) => e.ku_id), ["ku_test_1", "ku_aaa_older"], "应为事件时间倒序");
+  assert.equal(events[0].participants[0].mention, "测试猫业");
+});
+
+await test("删除最后一位关注者后取消待执行任务", () => {
+  const solo = ensureEntity(db, { kg_entity_id: "kg_solo", canonical_name: "独关注公司" }, now);
+  const config = { ...DEFAULT_INTELLIGENCE_CONFIG, limits: { ...DEFAULT_INTELLIGENCE_CONFIG.limits, watchlist_per_user: 10 } };
+  addWatch(db, "user_solo", solo.id, config, now);
+  removeWatch(db, "user_solo", solo.id);
+  const jobs = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", solo.id);
+  assert.equal(jobs[0].n, 0);
+});
+
+// ─── 实体搜索：精确匹配优先，歧义只看精确同名数 ───
+const searchCtx = (gateway: KgGatewayLike | null) => ({
+  db, gateway, kgTimeoutMs: 1000, maxCandidates: 8, minQueryLength: 2, cacheTtlMs: 60_000,
+});
+
+await test("搜索：目标公司被关联实体挤到后面时仍排首位且不提示歧义", async () => {
+  clearEntitySearchCache();
+  const gateway = new LookupGateway([
+    company("ent_sub", "宁德时代新能源科技股份有限公司", []), // 子公司，名称相近但非别名
+    company("ent_person", "曾毓群", []),
+    company("ent_catl", "宁德时代", ["CATL"]),
+    company("ent_idx", "创业板指", []),
+  ]);
+  const result = await searchEntities(searchCtx(gateway), "宁德时代", now);
+  assert.equal(result.source, "kg");
+  assert.equal(result.candidates[0]?.name, "宁德时代", "精确匹配应排首位");
+  assert.equal(result.ambiguous, false, "返回多个关联实体不是歧义");
+  assert.equal(result.message, "");
+  assert.ok(result.candidates.length >= 3, "非精确候选仍应保留");
+});
+
+await test("搜索：两个精确同名主体才标记歧义", async () => {
+  clearEntitySearchCache();
+  const gateway = new LookupGateway([
+    company("ent_pk_a", "平安", []),
+    company("ent_pk_b", "平安", ["中国平安"]),
+  ]);
+  const result = await searchEntities(searchCtx(gateway), "平安", now);
+  assert.equal(result.ambiguous, true);
+  assert.ok(result.message.includes("同名"));
+  assert.equal(result.candidates[0]?.name, "平安");
+});
+
+await test("搜索：别名精确匹配也算精确，且不再访问图谱", async () => {
+  clearEntitySearchCache();
+  const first = await searchEntities(searchCtx(new LookupGateway([company("ent_alias", "甲公司", ["AA"])])), "AA", now);
+  assert.equal(first.source, "kg");
+  assert.equal(first.ambiguous, false);
+  assert.equal(first.candidates[0]?.name, "甲公司");
+  // 本地已有可订阅的精确匹配 → 清缓存后第二次即使网关失败也应命中本地
+  clearEntitySearchCache();
+  const failing = new LookupGateway([], true);
+  const second = await searchEntities(searchCtx(failing), "AA", now + 1000);
+  assert.equal(second.source, "local");
+  assert.equal(second.degraded, false);
+  assert.equal(failing.calls, 0, "本地命中时不应调用图谱");
+  assert.equal(second.candidates[0]?.name, "甲公司");
+});
+
+await test("搜索：没有精确匹配时给出相近提示", async () => {
+  clearEntitySearchCache();
+  const result = await searchEntities(searchCtx(new LookupGateway([company("ent_catl", "宁德时代", ["CATL"])])), "宁德", now);
+  assert.equal(result.ambiguous, false);
+  assert.ok(result.message.includes("相近"), "无精确匹配应提示用户确认");
+});
+
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length > 0) {
+  console.error(failures.join("\n\n"));
+  process.exit(1);
+}
+db.close();

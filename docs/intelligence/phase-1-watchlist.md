@@ -8,11 +8,11 @@
 
 ## 实施顺序
 
-- [ ] 在 `src/intelligence/db/` 验证 SQLite 驱动，覆盖 [package.json](../../package.json) 声明的 Node 20.19+、CI 的 Node 22 和 [生产镜像](../../Dockerfile) 的 Node 22 slim。验证生产依赖安装、非 root 用户、只读根文件系统、data 卷写入、重启读回和迁移失败恢复。
-- [ ] 实现 `database.ts`、`migrations.ts`、`repositories.ts`。数据库位于 `data/intelligence.db`，启用外键，迁移按版本执行，写入使用短事务。测试使用独立临时库。新模块启动失败时保留原聊天服务并显示模块不可用。
-- [ ] 在 `kg/gateway.ts` 封装图谱调用，在 `kg/entity-resolver.ts` 实现实体识别。先查本地名称和别名，未命中时按配置发起受限 lookup。输入防抖，避免每个按键都调用 KG。
-- [ ] 在 `services/watchlist.ts` 实现增删查改、额度检查与初始化任务登记。写关注和登记任务同一事务完成，Phase 2 接管任务执行。缓存档案可直接使用。
-- [ ] 在 [账号处理器](../../src/account-handler.ts) 的 `requireUser` 之后接入 `intelligence/handler.ts`。前端扩展 [账号请求封装](../../web/src/api.ts)，提供基础搜索和关注管理界面。
+- [ ] 在 `src/intelligence/db/` 验证 SQLite 驱动，覆盖 [package.json](../../package.json) 声明的 Node 20.19+、CI 的 Node 22 和 [生产镜像](../../Dockerfile) 的 Node 22 slim。验证生产依赖安装、非 root 用户、只读根文件系统、data 卷写入、重启读回和迁移失败恢复。（已完成：本机 Node 24.15 下建库、迁移 v1→v4、重启读回。未完成：Node 20 降级实测、生产容器非 root 与只读 rootfs 下写 data 卷的实测、迁移失败恢复演练。Node 22 由 PR 的 CI 覆盖）
+- [x] 实现 `database.ts`、`migrations.ts`、`repositories.ts`。数据库位于 `data/intelligence.db`，启用外键，迁移按版本执行，写入使用短事务。测试使用独立临时库。新模块启动失败时保留原聊天服务并显示模块不可用。（配置关闭的降级路径已用真实进程验证；数据库打不开的分支未单独演练）
+- [x] 在 `kg/gateway.ts` 封装图谱调用，在 `kg/entity-resolver.ts` 实现实体识别。先查本地名称和别名，未命中时按配置发起受限 lookup。输入防抖，避免每个按键都调用 KG。（前端 350ms 防抖；搜索超时 20s、结果缓存 5 分钟；KG 未配置或失败时返回 degraded 提示，已实测）
+- [x] 在 `services/watchlist.ts` 实现增删查改、额度检查与初始化任务登记。写关注和登记任务同一事务完成，Phase 2 接管任务执行。缓存档案可直接使用。
+- [x] 在 [账号处理器](../../src/account-handler.ts) 的 `requireUser` 之后接入 `intelligence/handler.ts`。前端扩展 [账号请求封装](../../web/src/api.ts)，提供基础搜索和关注管理界面。
 
 ## 数据契约
 
@@ -43,8 +43,14 @@
 
 ## 验收与交接
 
-- [ ] T01、T02、T15。并发重复关注只产生一行和一个初始化任务。两个用户共享实体，无法读取或修改对方偏好。
-- [ ] 验证同名候选、缺少 KG ID、已达上限、重复取消、禁用账号、空库初始化、已有库升级、重启恢复和开关关闭。
-- [ ] 老账号、原有会话、分享入口和管理后台保持可用。提交驱动兼容性记录和迁移回退方式。
+- [x] T01、T02、T15。并发重复关注只产生一行和一个初始化任务。两个用户共享实体，无法读取或修改对方偏好。（单测覆盖；T02 另在浏览器用两个账号走通）
+- [x] 验证同名候选、缺少 KG ID、已达上限、重复取消、禁用账号、空库初始化、已有库升级、重启恢复和开关关闭。（同名候选、缺少 KG ID、上限、禁用账号：单测；禁用账号的接口 401 与调度跳过：真实进程；空库初始化、重启恢复、开关关闭：真实进程；重复取消走幂等 DELETE，未单独写断言；已有库升级在开发中多次重启验证）
+- [ ] 老账号、原有会话、分享入口和管理后台保持可用。提交驱动兼容性记录和迁移回退方式。（老账号与原有会话接口在模块关闭时实测 200；分享页与管理后台未在本轮逐页目检，路由改动未触及 `/s/:token` 与 `/admin`；迁移只前进，回退方式为升级前备份 `data/intelligence.db`，旧版本不读取该文件）
 
-**交接记录（待填）**　驱动与实测环境 / 迁移版本 / 关注接口和样例 / 待执行任务示例 / 尚不支持的公司。
+**交接记录（2026-12-24，分支 `feature/intelligence-v3`）**
+
+- **驱动与实测环境**　`node:sqlite`（Node ≥ 22.13）。本机 Node 24.15.0 实测通过；Node 22 由 CI 覆盖；生产镜像 `node:22-slim` 未在本机实测。Node 20 下模块自动降级为不可用（`available=false`），聊天不受影响，该分支未在 Node 20 运行时实测。
+- **迁移版本**　`PRAGMA user_version = 4`（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列）。迁移只前进；回退方式是升级前备份 `data/intelligence.db`，旧版本不读取该文件。
+- **关注接口和样例**　`GET /entities/search?q=宁德时代` 返回 11 个候选，精确同名排首位且 `subscribable=true`；`POST /watchlist {entity_id}` 首次 201、重复返回已有记录；上限默认 10 家/人；`PATCH /watchlist/:id` 只接受 `notify_direct`、`notify_indirect`；`DELETE` 幂等，最后一位关注者取消后清掉待执行任务。
+- **待执行任务示例**　关注后同事务写入 `sync_jobs(direct, pending, run_after=关注时间)`；间接开启时对账补一条 `relation` 任务。同一实体、同一类型在 pending/running 状态下只允许一条。对账每 10 分钟一次，只剩禁用账号关注的公司会被清掉待执行任务。
+- **尚不支持的公司**　`resolution_status` 非 `verified` 的实体不能订阅；精确同名候选 ≥2 时要求用户先选择，不自动合并；没有 KG ID 的名称命中只作提示。

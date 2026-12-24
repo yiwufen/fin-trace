@@ -595,9 +595,9 @@ export async function accountLogout(): Promise<void> {
 }
 
 /** 查询当前登录用户（未登录返回 null，不抛异常） */
-export async function getMe(): Promise<{ user: AccountUser; sessions: UserSessionSummary[] } | null> {
+export async function getMe(): Promise<{ user: AccountUser; sessions: UserSessionSummary[]; intelligence_enabled?: boolean; intelligence_indirect?: boolean } | null> {
   try {
-    return await accountRequest<{ user: AccountUser; sessions: UserSessionSummary[] }>("/me");
+    return await accountRequest<{ user: AccountUser; sessions: UserSessionSummary[]; intelligence_enabled?: boolean; intelligence_indirect?: boolean }>("/me");
   } catch {
     return null;
   }
@@ -619,6 +619,11 @@ export async function createUserSession(title?: string): Promise<{ id: string; t
 /** 获取会话消息 + 处理状态 */
 export async function getUserSessionMessages(sessionId: string): Promise<{ messages: ChatMessage[]; processing: boolean }> {
   return accountRequest(`/sessions/${sessionId}/messages`);
+}
+
+/** 重命名用户会话（服务端校验归属） */
+export async function renameUserSession(sessionId: string, title: string): Promise<{ ok: boolean }> {
+  return accountRequest(`/sessions/${sessionId}`, { method: "PATCH", body: JSON.stringify({ title }) });
 }
 
 /** 删除用户会话 */

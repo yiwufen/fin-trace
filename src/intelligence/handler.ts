@@ -1,0 +1,261 @@
+// 情报模块 HTTP 路由 — 挂载在 /api/account/*，只在 requireUser 之后调用
+// 所有用户 ID 来自服务端认证结果，禁止从请求体读取
+
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createLogger } from "../logger.js";
+import { getIntelligence } from "./index.js";
+import {
+  countEventsForEntity, getEntity, getEntityAliases, listEventsForEntity, listRelationsForEntity,
+} from "./db/repositories.js";
+import { addWatch, listWatchlist, patchWatchSettings, removeWatch } from "./services/watchlist.js";
+import {
+  entitySyncStatus, getEvidence, getFeed, getItemDetail, getSaved, getUnreadCount, markRead, setSaved,
+} from "./services/feed.js";
+import { searchEntities } from "./kg/entity-resolver.js";
+import type { IntelligenceKind } from "./types.js";
+
+const log = createLogger("intelligence-api");
+const MAX_BODY_BYTES = 1_000_000;
+
+function send(res: ServerResponse, status: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > MAX_BODY_BYTES) throw new Error("请求体过大");
+    chunks.push(buffer);
+  }
+  if (chunks.length === 0) return {};
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseQuery(req: IncomingMessage): URLSearchParams {
+  return new URL(req.url ?? "/", "http://localhost").searchParams;
+}
+
+function parseKind(value: string | null): IntelligenceKind | null {
+  return value === "direct" || value === "indirect" ? value : null;
+}
+
+export async function handleIntelligenceRequest(
+  req: IncomingMessage, res: ServerResponse, userId: string,
+): Promise<boolean> {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const path = url.pathname;
+  const method = req.method ?? "GET";
+
+  // 模块状态对已登录用户始终可见，便于前端决定是否展示新入口
+  if (path === "/api/account/intelligence/status" && method === "GET") {
+    const module = getIntelligence();
+    if (!module) {
+      send(res, 200, { enabled: false, available: false, indirect_enabled: false, message: "情报模块未启用" });
+      return true;
+    }
+    send(res, 200, {
+      enabled: module.enabled,
+      available: module.available,
+      indirect_enabled: module.available && module.config.indirect_enabled,
+      limits: module.config.limits,
+      sync: {
+        direct_interval_hours: module.config.sync.direct_interval_hours,
+        indirect_interval_hours: module.config.sync.indirect_interval_hours,
+      },
+      message: module.message,
+    });
+    return true;
+  }
+
+  const module = getIntelligence();
+  if (!module || !module.available || !module.db) {
+    send(res, 503, { error: "情报模块当前不可用，原有聊天与深度调查不受影响", code: "module_unavailable" });
+    return true;
+  }
+
+  const db = module.db;
+
+  // ─── 实体搜索（固定路径先于动态 ID） ───
+  if (path === "/api/account/entities/search" && method === "GET") {
+    const query = parseQuery(req).get("q") ?? "";
+    if (query.trim().length < module.config.search.min_query_length) {
+      send(res, 400, { error: "请输入至少两个字", code: "query_too_short" });
+      return true;
+    }
+    const result = await searchEntities({
+      db,
+      gateway: module.gateway,
+      kgTimeoutMs: module.config.search.kg_timeout_ms,
+      maxCandidates: module.config.search.max_candidates,
+      minQueryLength: module.config.search.min_query_length,
+      cacheTtlMs: module.config.search.cache_ttl_ms,
+    }, query, Date.now());
+    send(res, 200, result);
+    return true;
+  }
+
+  // ─── 关注 ───
+  if (path === "/api/account/watchlist" && method === "GET") {
+    send(res, 200, listWatchlist(db, userId, module.config.limits.watchlist_per_user));
+    return true;
+  }
+  if (path === "/api/account/watchlist" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+      return true;
+    }
+    const entityId = typeof body.entity_id === "string" ? body.entity_id : "";
+    if (!entityId) {
+      send(res, 400, { error: "缺少 entity_id", code: "invalid_entity" });
+      return true;
+    }
+    const result = addWatch(db, userId, entityId, module.config);
+    if (!result.ok) {
+      send(res, result.code === "limit_reached" ? 409 : result.code === "not_found" ? 404 : 400, {
+        error: result.message ?? "无法关注", code: result.code,
+      });
+      return true;
+    }
+    send(res, result.created ? 201 : 200, { ok: true, entry: result.entry, created: !!result.created });
+    return true;
+  }
+
+  const watchMatch = path.match(/^\/api\/account\/watchlist\/([^/]+)$/);
+  if (watchMatch) {
+    const entityId = decodeURIComponent(watchMatch[1]);
+    if (method === "PATCH") {
+      const body = await readJson(req);
+      const result = patchWatchSettings(db, userId, entityId, body);
+      send(res, result.ok ? 200 : 404, result.ok ? { ok: true } : { error: result.message });
+      return true;
+    }
+    if (method === "DELETE") {
+      removeWatch(db, userId, entityId);
+      send(res, 200, { ok: true });
+      return true;
+    }
+  }
+
+  // ─── 情报流（固定路径先于动态 ID） ───
+  if (path === "/api/account/feed" && method === "GET") {
+    const params = parseQuery(req);
+    const result = getFeed(db, userId, module.config, {
+      kind: parseKind(params.get("kind")),
+      unreadOnly: params.get("unread") === "1" || params.get("unread") === "true",
+      cursor: params.get("cursor"),
+      limit: Number(params.get("limit") ?? 20),
+    });
+    if ("error" in result) send(res, 400, { error: result.error });
+    else send(res, 200, result.response);
+    return true;
+  }
+  if (path === "/api/account/feed/unread-count" && method === "GET") {
+    send(res, 200, { count: getUnreadCount(db, userId) });
+    return true;
+  }
+  if (path === "/api/account/saved" && method === "GET") {
+    const params = parseQuery(req);
+    const result = getSaved(db, userId, params.get("cursor"), Number(params.get("limit") ?? 20));
+    if ("error" in result) send(res, 400, { error: result.error });
+    else send(res, 200, result);
+    return true;
+  }
+
+  const itemMatch = path.match(/^\/api\/account\/feed\/([^/]+)(\/evidence|\/read|\/save)?$/);
+  if (itemMatch) {
+    const itemId = decodeURIComponent(itemMatch[1]);
+    const sub = itemMatch[2];
+    if (!sub && method === "GET") {
+      const result = getItemDetail(db, userId, itemId);
+      if ("error" in result) send(res, result.status, { error: result.error });
+      else send(res, 200, result);
+      return true;
+    }
+    if (sub === "/evidence" && method === "GET") {
+      const result = getEvidence(db, userId, itemId, module.config);
+      if ("error" in result) send(res, result.status, { error: result.error });
+      else send(res, 200, result.evidence);
+      return true;
+    }
+    if (sub === "/read" && method === "POST") {
+      const ok = markRead(db, userId, itemId);
+      send(res, ok ? 200 : 404, ok ? { ok: true } : { error: "情报不存在或无权查看" });
+      return true;
+    }
+    if (sub === "/save" && (method === "PUT" || method === "DELETE")) {
+      const ok = setSaved(db, userId, itemId, method === "PUT");
+      send(res, ok ? 200 : 404, ok ? { ok: true, saved: method === "PUT" } : { error: "情报不存在或无权查看" });
+      return true;
+    }
+  }
+
+  // ─── 实体详情（动态路由放最后） ───
+  const entityMatch = path.match(/^\/api\/account\/entities\/([^/]+)(\/status|\/events|\/relations|\/sync)?$/);
+  if (entityMatch) {
+    const entityId = decodeURIComponent(entityMatch[1]);
+    const sub = entityMatch[2];
+    const entity = getEntity(db, entityId);
+    if (!entity) {
+      send(res, 404, { error: "公司不存在" });
+      return true;
+    }
+    const watching = listWatchlist(db, userId, module.config.limits.watchlist_per_user).items
+      .some((item) => item.entity_id === entityId);
+
+    if (!sub && method === "GET") {
+      send(res, 200, {
+        entity,
+        aliases: getEntityAliases(db, entityId),
+        watching,
+        sync_status: entitySyncStatus(db, entityId),
+        event_count: countEventsForEntity(db, entityId),
+      });
+      return true;
+    }
+    if (sub === "/status" && method === "GET") {
+      send(res, 200, { status: entitySyncStatus(db, entityId) });
+      return true;
+    }
+    if (sub === "/events" && method === "GET") {
+      const limit = Math.min(Math.max(Number(parseQuery(req).get("limit") ?? 20), 1), 50);
+      send(res, 200, {
+        items: listEventsForEntity(db, entityId, limit),
+        coverage: entitySyncStatus(db, entityId),
+      });
+      return true;
+    }
+    if (sub === "/relations" && method === "GET") {
+      send(res, 200, { items: listRelationsForEntity(db, entityId) });
+      return true;
+    }
+    if (sub === "/sync" && method === "POST") {
+      if (!watching) {
+        send(res, 403, { error: "请先关注该公司" });
+        return true;
+      }
+      module.scheduler?.requestSync(entityId);
+      send(res, 202, { ok: true });
+      return true;
+    }
+  }
+
+  log.debug({ path, method }, "未匹配的情报路由");
+  return false;
+}

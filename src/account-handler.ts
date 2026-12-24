@@ -12,7 +12,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   findUserByEmail, getUser, createUser, listUsers,
   incrementUserUsage, disableUser, setUserQuota, deleteUser,
-  createUserSession, listUserSessions, getUserSession, deleteUserSession,
+  createUserSession, listUserSessions, getUserSession, deleteUserSession, renameUserSession,
   type User,
 } from "./user-store.js";
 import { hashPassword, verifyPassword, validatePasswordStrength } from "./auth/password.js";
@@ -23,6 +23,8 @@ import {
 import { getCookie, setCookie, clearCookie, isProductionSecure } from "./auth/cookies.js";
 import { readSettings } from "./settings-store.js";
 import { createLogger } from "./logger.js";
+import { handleIntelligenceRequest } from "./intelligence/handler.js";
+import { getIntelligence } from "./intelligence/index.js";
 
 // 从 api.ts 复用的工具
 import { sendJSON, readBody, CORS_HEADERS, handleChat, handleSSE, isExplorationRunning } from "./api.js";
@@ -132,7 +134,13 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
   // GET /api/account/me
   if (path === "/api/account/me" && req.method === "GET") {
     const sessions = await listUserSessions(user.id);
-    sendJSON(res, 200, { user: publicUser(user), sessions });
+    const intelligence = getIntelligence();
+    sendJSON(res, 200, {
+      user: publicUser(user),
+      sessions,
+      intelligence_enabled: !!intelligence?.available,
+      intelligence_indirect: !!intelligence?.available && intelligence.config.indirect_enabled,
+    });
     return;
   }
 
@@ -177,6 +185,7 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
     return;
   }
 
+  if (await handleIntelligenceRequest(req, res, user.id)) return;
   sendJSON(res, 404, { error: "Not found" });
 }
 
@@ -348,6 +357,20 @@ async function handleSessionAction(
     const ok = await deleteUserSession(user.id, sessionId);
     if (!ok) {
       sendJSON(res, 404, { error: "会话不存在或不可删除" });
+      return;
+    }
+    sendJSON(res, 200, { ok: true });
+    return;
+  }
+
+  // PATCH /api/account/sessions/:id — 重命名（情报页"深入调查"复用空会话时使用；归属已在上层校验）
+  if (!sub && req.method === "PATCH") {
+    const body = await readBody(req);
+    let title: unknown;
+    try { title = JSON.parse(body || "{}").title; } catch { title = undefined; }
+    const ok = await renameUserSession(user.id, sessionId, typeof title === "string" ? title : "");
+    if (!ok) {
+      sendJSON(res, 400, { error: "标题无效（需 1–80 字符）或会话不可修改" });
       return;
     }
     sendJSON(res, 200, { ok: true });

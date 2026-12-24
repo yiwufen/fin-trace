@@ -1,0 +1,326 @@
+// 展示用格式化与标签 — 不生成任何后端未提供的事实
+import type {
+  EvidenceResponse, EventRecord, FeedItem, ImpactStatus, IntelligenceKind, RelationRecord, RelationVerification,
+  SyncStatus, SyncStatusKind,
+} from "./types";
+
+export type Tone = "green" | "blue" | "gray" | "amber" | "red" | "violet";
+
+const TONE_CLASSES: Record<Tone, string> = {
+  green: "bg-emerald-50 text-emerald-700 ring-emerald-200",
+  blue: "bg-blue-50 text-blue-700 ring-blue-200",
+  gray: "bg-gray-100 text-gray-600 ring-gray-200",
+  amber: "bg-amber-50 text-amber-700 ring-amber-200",
+  red: "bg-red-50 text-red-700 ring-red-200",
+  violet: "bg-violet-50 text-violet-700 ring-violet-200",
+};
+
+export function badgeClass(tone: Tone): string {
+  return `inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset whitespace-nowrap ${TONE_CLASSES[tone]}`;
+}
+
+// ─── 时间 ───
+
+export function formatRelative(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "时间未知";
+  const time = typeof value === "number" ? value : new Date(value).getTime();
+  if (!Number.isFinite(time)) return "时间未知";
+  const diff = Date.now() - time;
+  if (diff < 0) return formatDateTime(time);
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  return formatDateTime(time);
+}
+
+export function formatDateTime(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const date = typeof value === "number" ? new Date(value) : new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function formatDate(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const date = typeof value === "number" ? new Date(value) : new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// ─── 同步状态 ───
+
+export interface StatusPresentation {
+  label: string;
+  tone: Tone;
+  hint: string;
+}
+
+export function syncStatusPresentation(status: SyncStatusKind | null | undefined): StatusPresentation {
+  switch (status) {
+    case "initializing":
+      return { label: "建立档案中", tone: "blue", hint: "首次同步会回查近期事件，通常需要几分钟" };
+    case "ready":
+      return { label: "已更新", tone: "green", hint: "" };
+    case "empty":
+      return { label: "暂无新记录", tone: "gray", hint: "当前查询范围内没有匹配事件，不代表没有风险" };
+    case "partial":
+      return { label: "部分覆盖", tone: "amber", hint: "部分记录可能未覆盖" };
+    case "stale":
+      return { label: "可能过期", tone: "amber", hint: "数据可能已过期" };
+    case "failed":
+      return { label: "更新失败", tone: "red", hint: "更新失败，展示的是上次成功的数据" };
+    case "unsupported":
+      return { label: "数据不足", tone: "gray", hint: "当前来源缺少可用于该公司的数据" };
+    default:
+      return { label: "尚未同步", tone: "gray", hint: "" };
+  }
+}
+
+/** 状态徽标之外的补充说明（上次成功时间、覆盖范围、错误信息）；标签由 Badge 呈现，这里不再重复。lastSuccess=false 用于页面已单独展示"最近成功"的场景 */
+export function syncStatusLine(status: SyncStatus | null, options: { lastSuccess?: boolean } = {}): string {
+  if (!status) return "";
+  const parts: string[] = [];
+  if (status.last_success_at && options.lastSuccess !== false) parts.push(`上次成功 ${formatRelative(status.last_success_at)}`);
+  if (status.status === "partial" || status.status === "stale") {
+    const range = coverageRange(status);
+    if (range) parts.push(`范围 ${range}`);
+  }
+  if (status.message && (status.status === "failed" || status.status === "partial" || status.status === "stale")) {
+    parts.push(status.message);
+  }
+  return parts.join(" · ");
+}
+
+export function coverageRange(status: SyncStatus | null): string {
+  if (!status?.coverage_from || !status.coverage_to) return "";
+  const from = status.coverage_from.slice(0, 10);
+  const to = status.coverage_to.slice(0, 10);
+  if (from === to) return from;
+  return `${from} 至 ${to}`;
+}
+
+// ─── 情报标签 ───
+
+export function kindPresentation(kind: IntelligenceKind): StatusPresentation {
+  return kind === "direct"
+    ? { label: "直接相关", tone: "blue", hint: "事件参与方包含你关注的公司" }
+    : { label: "间接线索", tone: "violet", hint: "事件未提及你关注的公司，但沿已核验关系可能相关" };
+}
+
+export function impactPresentation(status: ImpactStatus): StatusPresentation {
+  switch (status) {
+    case "confirmed":
+      return { label: "已确认影响", tone: "red", hint: "" };
+    case "potential":
+      return { label: "潜在影响", tone: "amber", hint: "尚未证实实际影响" };
+    default:
+      return { label: "影响待判断", tone: "gray", hint: "" };
+  }
+}
+
+export function verificationPresentation(status: RelationVerification | string): StatusPresentation {
+  switch (status) {
+    case "explicit":
+      return { label: "已核验", tone: "green", hint: "" };
+    case "inferred":
+      return { label: "推断", tone: "amber", hint: "" };
+    case "expired":
+      return { label: "已过期", tone: "gray", hint: "" };
+    default:
+      return { label: "未核验", tone: "gray", hint: "" };
+  }
+}
+
+export function resolutionPresentation(status: string | null): StatusPresentation {
+  switch (status) {
+    case "verified":
+      return { label: "身份已核验", tone: "green", hint: "" };
+    case "ambiguous":
+      return { label: "存在同名候选", tone: "amber", hint: "请确认具体主体后再关注" };
+    default:
+      return { label: "身份未确认", tone: "gray", hint: "暂不可关注" };
+  }
+}
+
+export function entityTypeLabel(type: string | null): string {
+  if (!type) return "公司";
+  const known: Record<string, string> = {
+    company: "公司", enterprise: "企业", organization: "机构", institution: "机构",
+    person: "人物", fund: "基金", government: "政府机构", product: "产品", industry: "行业",
+  };
+  return known[type.toLowerCase()] ?? type;
+}
+
+const RELATION_LABELS: Record<string, string> = {
+  supplier: "供应商", customer: "客户", supply: "供应", supplies: "供应",
+  investment: "投资", invests_in: "投资", investor: "投资方", investee: "被投资方",
+  competition: "竞争", competitor: "竞争", competes_with: "竞争",
+  cooperation: "合作", partner: "合作", partnership: "合作", strategic_cooperation: "战略合作",
+  parent: "控股", subsidiary: "隶属", subsidiary_of: "隶属", parent_of: "控股",
+  holds_equity: "持股", shareholder: "股东", ownership: "持股",
+  distributor: "分销", distribution: "分销", licensing: "授权", license: "授权",
+  acquisition: "收购", acquires: "收购", acquired_by: "被收购",
+};
+
+export function relationTypeLabel(type: string): string {
+  const key = type.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return RELATION_LABELS[key] ?? RELATION_LABELS[type.trim().toLowerCase()] ?? type;
+}
+
+export function relationDirectionLabel(relation: RelationRecord, entityId: string): string {
+  if (relation.from_id === entityId) return `它是 ${relationTypeLabel(relation.type)}方`;
+  return `对方是 ${relationTypeLabel(relation.type)}方`;
+}
+
+/** 事件时间：天级及更粗精度只显示日期，避免把 00:00Z 换算出的 08:00 当成精确时刻 */
+export function eventTimeLabel(event: { event_time: string | null; time_grain?: string | null }): string {
+  if (!event.event_time) return "缺失";
+  if (event.event_time.length <= 10) return event.event_time;
+  if (["day", "month", "year"].includes(event.time_grain ?? "")) return event.event_time.slice(0, 10);
+  return formatDateTime(event.event_time);
+}
+
+/** 情报卡片时间：一周内显示相对时间；天级精度的事件超出一周只显示日期，不显示换算出的时刻 */
+export function formatEventRelative(event: { event_time: string | null; time_grain?: string | null }, fallback: number): string {
+  if (!event.event_time) return formatRelative(fallback);
+  const time = new Date(event.event_time).getTime();
+  const coarse = event.event_time.length <= 10 || ["day", "month", "year"].includes(event.time_grain ?? "");
+  const diff = Date.now() - time;
+  if (coarse && (!Number.isFinite(time) || diff < 0 || diff >= 7 * 86_400_000)) return eventTimeLabel(event);
+  return formatRelative(event.event_time);
+}
+
+// ─── 事件类型（KG 32 类闭集的中文标签；未知值原样显示）───
+
+const EVENT_TYPE_LABELS: Record<string, string> = {
+  restructuring: "重组并购", ipo: "上市增发", shareholding_change: "股权变动", equity_pledge: "股权质押",
+  dividend: "分红派息", company_establishment: "企业设立", investment: "投资融资",
+  financial_performance: "经营业绩", product_launch: "产品发布", business_strategy: "经营战略", executive_change: "高管变动",
+  debt_default: "债务违约", legal_proceeding: "法律诉讼", risk_warning: "风险警示",
+  stock_price_change: "股价变动", price_change: "商品价格", sector_performance: "板块表现", market_analysis: "市场分析",
+  industry_analysis: "行业分析", rating_change: "评级调整",
+  regulatory_action: "监管措施", sanction: "制裁处罚", policy_announcement: "政策发布",
+  economic_data: "经济数据", trade_data: "贸易数据",
+  diplomatic_event: "外交事件", military_action: "军事行动", political_statement: "政治声明",
+  strategic_cooperation: "战略合作", disclosure: "信息披露", meeting: "会议会见", non_financial: "非金融",
+  unknown: "未分类",
+};
+
+export function eventTypeLabel(type: string | null | undefined): string {
+  if (!type) return "未分类";
+  return EVENT_TYPE_LABELS[type.trim().toLowerCase()] ?? type;
+}
+
+// ─── 调查草稿（T14：只预填，不自动发送）───
+
+/** 比较两段文本是否为同一内容（忽略空白与句末标点）；上游常把标题原样放进摘要字段 */
+export function sameText(a: string | null | undefined, b: string | null | undefined): boolean {
+  const norm = (s: string | null | undefined) => (s ?? "").replace(/\s+/g, "").replace(/[。．.!！?？;；,，、]+$/g, "");
+  const na = norm(a);
+  return na.length > 0 && na === norm(b);
+}
+
+/** 参与方角色：上游用 unknown/空值表示"未标注"，不向用户展示 */
+export function participantRoleLabel(role: string | null | undefined): string {
+  const key = (role ?? "").trim();
+  if (!key || /^(unknown|none|null|n\/a|未标注|未知)$/i.test(key)) return "";
+  return key;
+}
+
+export function participantLabel(p: { mention: string; role?: string | null }): string {
+  const role = participantRoleLabel(p.role);
+  return role ? `${p.mention}（${role}）` : p.mention;
+}
+
+function participantLine(item: FeedItem): string {
+  const participants = item.event.participants ?? [];
+  if (participants.length === 0) return "参与方：上游未提供";
+  return `参与方：${participants
+    .slice(0, 12)
+    .map(participantLabel)
+    .join("、")}${participants.length > 12 ? " 等" : ""}`;
+}
+
+function relationLine(item: FeedItem): string {
+  const path = item.paths?.[0];
+  if (!path) return "";
+  const verification = verificationPresentation(path.verification_status).label;
+  const ku = path.evidence_ku_ids?.length ? `依据 KU：${path.evidence_ku_ids.join("、")}` : "依据 KU：缺失";
+  return `关联路径：${path.from_entity_name} —[${relationTypeLabel(path.relation_type)}]→ ${path.to_entity_name}（${verification}；${ku}）`;
+}
+
+export function buildResearchDraft(item: FeedItem): string {
+  const lines: string[] = [];
+  lines.push(`请基于以下线索，调查「${item.target_entity_name}」受到的实际影响，并给出反向证据与信息缺口。`);
+  lines.push("");
+  lines.push(`【关注公司】${item.target_entity_name}`);
+  lines.push(`【线索类型】${kindPresentation(item.kind).label}（${kindPresentation(item.kind).hint}）`);
+  lines.push(`【新事件】${item.title}`);
+  const body = item.event.summary || item.summary || "";
+  if (!body) lines.push("（事件缺少描述）");
+  else if (!sameText(body, item.title)) lines.push(body);
+  const meta: string[] = [];
+    meta.push(`事件时间：${eventTimeLabel(item.event)}${item.event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
+  meta.push(`KU：${item.event.ku_id}`);
+  meta.push(`来源：${item.event.source_name ?? "上游未提供"}`);
+  if (item.event.source_url) meta.push(`原文：${item.event.source_url}`);
+  lines.push(meta.join("；"));
+  lines.push(participantLine(item));
+  const relation = relationLine(item);
+  if (relation) lines.push(relation);
+  lines.push(`【关联原因】${item.relevance_reason}`);
+  lines.push(`【影响状态】${impactPresentation(item.impact_status).label}`);
+  lines.push("");
+  lines.push("【请重点核验】");
+  lines.push("1. 该事件对关注公司的实际影响是什么？目前只是线索，尚未证实影响。");
+  lines.push("2. 有哪些反向证据或相反信号？");
+  lines.push("3. 还有哪些信息缺口需要补充？");
+  lines.push("");
+  lines.push("注：以上 KU 仅为调查线索，请以新的图谱探索和归档验证为准。");
+  return lines.join("\n");
+}
+
+export function buildCompanyDraft(entityName: string, extra?: string): string {
+  const lines: string[] = [];
+  lines.push(`请调查「${entityName}」的上下游关系与近期风险，并给出证据与信息缺口。`);
+  if (extra) lines.push(extra);
+  lines.push("");
+  lines.push("【请重点核验】");
+  lines.push("1. 主要供应商、客户与竞争者分别是谁？哪些关系有明确依据？");
+  lines.push("2. 近期有哪些可能影响该公司的事件？");
+  lines.push("3. 有哪些反向证据或信息缺口？");
+  return lines.join("\n");
+}
+
+export function limitationsOf(evidence: EvidenceResponse): string[] {
+  return evidence.limitations ?? [];
+}
+
+/** 公司档案页：针对单条事件生成调查草稿（线索，不是结论） */
+export function buildEventDraft(entityName: string, event: EventRecord): string {
+  const lines: string[] = [];
+  lines.push(`请基于以下线索，调查该事件对「${entityName}」的实际影响，并给出反向证据与信息缺口。`);
+  lines.push("");
+  lines.push(`【事件】${event.summary || "（缺少摘要）"}`);
+  if (event.description && !sameText(event.description, event.summary)) lines.push(event.description);
+    const meta: string[] = [`事件类型：${eventTypeLabel(event.event_type)}`];
+    meta.push(`事件时间：${eventTimeLabel(event)}${event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
+  meta.push(`KU：${event.ku_id}`);
+  meta.push(`来源：${event.source_name ?? "上游未提供"}`);
+  if (event.source_url) meta.push(`原文：${event.source_url}`);
+  lines.push(meta.join("；"));
+  if (event.participants.length > 0) {
+  lines.push(`参与方：${event.participants.slice(0, 12).map(participantLabel).join("、")}`);
+  }
+  lines.push("");
+  lines.push("【请重点核验】");
+  lines.push("1. 该事件对公司的实际影响是什么？目前只是线索，尚未证实影响。");
+  lines.push("2. 有哪些反向证据或相反信号？");
+  lines.push("3. 还有哪些信息缺口需要补充？");
+  lines.push("");
+  lines.push("注：以上 KU 仅为调查线索，请以新的图谱探索和归档验证为准。");
+  return lines.join("\n");
+}

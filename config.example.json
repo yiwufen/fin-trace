@@ -17,5 +17,44 @@
   },
   "a2a": {
     "inbound_token": ""
+  },
+  "intelligence": {
+    "enabled": true,
+    "indirect_enabled": true,
+    "database_path": "data/intelligence.db",
+    "scheduler": {
+      "concurrency": 2,
+      "tick_interval_ms": 30000,
+      "lease_ms": 300000,
+      "max_attempts": 5,
+      "budget_per_hour": 120,
+      "backoff_base_ms": 300000
+    },
+    "sync": {
+      "direct_interval_hours": 6,
+      "indirect_interval_hours": 12,
+      "lookback_days": 3,
+      "initial_lookback_days": 30,
+      "weekly_lookback_days": 14,
+      "top_k": 100,
+      "request_timeout_ms": 25000,
+      "max_calls_per_job": 16,
+      "feed_event_types": [
+        "restructuring", "ipo", "shareholding_change", "equity_pledge", "dividend", "company_establishment",
+        "investment", "financial_performance", "product_launch", "business_strategy", "executive_change",
+        "debt_default", "legal_proceeding", "risk_warning", "rating_change", "regulatory_action", "sanction",
+        "policy_announcement", "strategic_cooperation", "disclosure", "unknown"
+      ]
+    },
+    "limits": {
+      "watchlist_per_user": 10,
+      "relations_per_entity": 5
+    },
+    "search": {
+      "min_query_length": 2,
+      "kg_timeout_ms": 20000,
+      "max_candidates": 8,
+      "cache_ttl_ms": 300000
+    }
   }
 }

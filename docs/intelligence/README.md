@@ -1,6 +1,6 @@
 # FinTrace V3.0 个性化情报与持续追踪
 
-> 实施计划 · 基线 `cffb607`（v2.0.2）· 2026-12-24 · 尚未实施  
+> 实施计划 · 基线 `cffb607`（v2.0.2）· 2026-12-24 · 已在分支 `feature/intelligence-v3` 实现，各阶段完成情况见文末交接记录  
 > V3.0 指 Web 产品版本。现有 Agent 的 v3 五意图架构保持不变。
 
 用户关注 A 公司后，系统定期收集新事件。用户能看懂发生了什么、为什么与 A 有关、依据在哪里，并能把问题带入现有深度研究。先验证直接事件，再验证关联公司发生变化时，用户能否获得有用的间接线索。
@@ -32,12 +32,47 @@
 |---|---|
 | 服务端 | 新建 `src/intelligence/`，分为 `kg/`、`db/`、`services/`、`jobs/` 和 `handler.ts`。在 [账号路由](../../src/account-handler.ts) 已登录分支接入，用户 ID 只取自服务端认证结果 |
 | 图谱 | 复用 [KgMcpClient](../../src/agent/mcp-client.ts) 和 [五工具契约](../../design-docs/tools.md)。保持单次单语义跳，不改 Agent Loop，不将定时任务伪装成聊天 |
-| 持久化 | 拟用 `data/intelligence.db` 保存新模块数据，沿用现有 data 卷。现有用户、会话、设置继续使用原存储。驱动兼容性在 Phase 1 验证 |
+| 持久化 | `data/intelligence.db` 保存新模块数据，沿用现有 data 卷。现有用户、会话、设置继续使用原存储。驱动为 Node 内置 `node:sqlite`，需 Node ≥ 22.13（生产镜像 `node:22-slim` 满足）；Node 22 会输出一条 ExperimentalWarning，Node 20 下模块自动降级为不可用、聊天不受影响 |
 | 前端 | 在 `web/src/workspace/` 组织导航，`web/src/intelligence/` 放页面、组件及数据模型。复用 [V2 工作台](../research-workbench-v2.md) 和账号请求封装 |
-| 配置 | `config.json` 增加可选 `intelligence` 节并同步示例。总开关、后台同步、间接提醒分开控制。旧配置默认关闭新模块，保留原聊天入口。KG 地址与密钥沿用现有配置读取逻辑 |
+| 配置 | `config.json` 增加可选 `intelligence` 节并同步示例。总开关 `enabled`、间接提醒 `indirect_enabled` 缺省均为 true；启动失败只降级本模块，原聊天入口始终保留。KG 地址与密钥沿用现有配置读取逻辑 |
 | 权益 | 服务端统一读取关注数量、关联数、同步频率、间接提醒与摘要权限。共享抓取按所需最快频率合并，按用户权限和可见时间投递。深度调查沿用原额度，浏览、收藏、生成草稿不扣次 |
 | 可信度 | 事实、关系、可能影响分别呈现。KU ID 可定位记录，来源缺失时明确显示。未检索到记录不能推断无风险，部分覆盖不能显示为完整同步 |
 | 数据边界 | 先确认缓存、跨用户复用和展示范围。只在同一授权范围共享事件与关系，个人关注、已读、收藏和研究内容按账号隔离。未确认可共享的数据留在隔离测试环境 |
+
+## 实现现状（2026-12-24）
+
+Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 只完成回归清单与单机验收，负载、试用与开放决策保持待测。线上 KG 的实测结论、限制与交给下游的参数见 [kg-capability.md](./kg-capability.md)。各阶段的完成项、未完成项与交接记录写在对应阶段文件末尾。
+
+| 层 | 位置 | 说明 |
+|---|---|---|
+| 服务端 | `src/intelligence/`（`kg/`、`db/`、`services/`、`jobs/`、`handler.ts`、`index.ts`、`config.ts`） | 账号路由 `requireUser` 之后接入，路径相对 `/api/account`：`intelligence/status`、`entities/search`、`entities/:id[/status\|events\|relations\|sync]`、`watchlist[/:id]`、`feed[/unread-count\|/:id\|/:id/evidence\|/:id/read\|/:id/save]`、`saved`；会话改名 `PATCH sessions/:id` |
+| 存储 | `src/intelligence/db/` | SQLite，迁移版本 4（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列） |
+| 前端 | `web/src/workspace/`、`web/src/intelligence/` | 路由 `/app`（情报）、`/app/watchlist`、`/app/saved`、`/app/settings`、`/app/company/:id`、`/app/intelligence/:id`、`/app/research[/:id]`（调查，UserApp 常驻隐藏，切页不打断运行中的探索） |
+| 引导 | `web/src/components/OnboardingPage.tsx`、`UserGate.tsx` | 模块可用时引导首步为"关注第一家公司" |
+| 脚本 | `scripts/intelligence/validate-kg.ts` | 线上 KG 只读验证，报告写入 `docs/intelligence/kg-validation-data.json` |
+| 测试 | `tests/unit/intelligence-core.test.ts`、`intelligence-sync.test.ts`、`intelligence-indirect.test.ts` | 已接入根 `test:unit`，不联网 |
+| 文档 | 本目录 | 各阶段文件末尾的交接记录写明完成项、未完成项与已知限制 |
+
+关键行为：
+
+- 深入调查只预填草稿，不自动发送、不扣次数；当前会话为空时复用该会话（改标题、换草稿），避免连续点击堆出空会话。
+- 情报流按 `sync.feed_event_types` 过滤，行情、板块、宏观、会议类不进入情报流，公司档案仍显示全部缓存事件。
+- 来源缺链接时，证据页与草稿明确写"无原文链接"，并给出来源名、上游文档 ID 与原文句；天级精度的事件只显示日期并标注是否为推断。
+- 调度对账每 10 分钟一次，只为至少有一个未禁用关注者的公司排队任务；只剩禁用账号关注的公司取消待执行任务。进程被强杀后，遗留任务在租约到期的下一个 tick 被新进程接手，重跑不重复入库。
+
+## 验证记录（2026-12-24，本机 Node 24.15.0）
+
+| 项目 | 结果 |
+|---|---|
+| `npm run typecheck` | 通过 |
+| `npm test` | 全部通过。情报三套件 14 + 13 + 14 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行，需在沙箱外执行 |
+| `npm run build` | 通过。主包 568 kB、gzip 164 kB，Vite 提示超过 500 kB |
+| 进程强杀恢复 | 独立实例同步中途强杀，重启后租约到期的下一个 tick 重新领取并完成，15 条事件与 5 条情报与另一实例一致 |
+| 关闭模块 | 健康检查、注册、会话、A2A 均 200；`/me` 返回 `intelligence_enabled=false`；情报接口 503 |
+| 禁用账号 | 接口 401；对账后该公司待执行任务被清掉 |
+| 浏览器 | 桌面与 390px 走通关注、情报流、公司档案、证据、收藏、设置、调查草稿 |
+
+未验证：Node 20 降级与生产容器、负载与 P95、预算模拟、人工核验样本、试用指标、分享页与管理后台的逐页回归。详见 [Phase 5](./phase-5-validation.md)。
 
 ## 每阶段如何交接
 

@@ -20,6 +20,7 @@ import { readSettings, writeSettings } from "./settings-store.js";
 import { migrateUsers } from "./user-store.js";
 import { migrateUserSessions } from "./auth/session.js";
 import { createLogger } from "./logger.js";
+import { startIntelligence, stopIntelligence } from "./intelligence/index.js";
 
 const log = createLogger("init");
 
@@ -73,6 +74,7 @@ async function main() {
 
   // 初始化 MCP Server
   await initMcpServer();
+  await startIntelligence();
 
   // PORT / BASE_URL / HEADLESS 从环境变量读取，容器友好
   const port = Number(process.env.PORT ?? 3001);
@@ -152,6 +154,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info({ signal }, "收到终止信号，开始优雅退出");
+    void stopIntelligence();
 
     const forceExit = setTimeout(() => {
       log.warn("优雅退出超时，强制关闭剩余连接");

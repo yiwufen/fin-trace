@@ -17,7 +17,8 @@ import { ShareTokenManager } from "./components/ShareTokenManager";
 import { AuthOverlay } from "./components/AuthOverlay";
 import { UserAuthPage } from "./components/UserAuthPage";
 import { UserGate } from "./components/UserGate";
-import { UserApp } from "./components/UserApp";
+import { AppShell } from "./workspace/AppShell";
+import { useBrowserPath } from "./intelligence/hooks";
 import { UserManageModal } from "./components/UserManageModal";
 import { OnboardingPage } from "./components/OnboardingPage";
 import { Landing } from "./components/Landing";
@@ -551,8 +552,10 @@ export default function App() {
 
   // ─── 渲染 ───
 
+  // 路由：客户端导航（pushState / popstate）与首次渲染共用同一路径来源
+  const path = useBrowserPath().split("?")[0] || "/";
+
   // 路由：/s/:token → 访客视图（无需 admin token）
-  const path = window.location.pathname;
   const shareMatch = path.match(/^\/s\/([^/]+)$/);
   if (shareMatch) {
     return <ShareView token={shareMatch[1]} />;
@@ -562,8 +565,9 @@ export default function App() {
   if (path === "/login") return <UserAuthPage mode="login" />;
   if (path === "/register") return <UserAuthPage mode="register" />;
   if (path === "/onboarding") return <OnboardingPage />;
-  if (path === "/app" || path.startsWith("/app")) {
-    return <UserGate><UserApp /></UserGate>;
+  // 账号工作空间：情报页面与调查（聊天）共用常驻 UserApp；模块关闭时外壳自动回退到原聊天
+  if (path === "/app" || path.startsWith("/app/")) {
+    return <UserGate><AppShell /></UserGate>;
   }
 
   // 路由：/ → 未登录展示 Landing 落地页；已登录在 RootRedirect 内 replace 到 /app。

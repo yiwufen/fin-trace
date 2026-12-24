@@ -1,0 +1,88 @@
+// 情报卡片 — 顺序：标题 → 关注公司 → 关联依据 → 时间与线索来源 → 操作
+import type { ReactNode } from "react";
+import { Badge, Button } from "./ui";
+import {
+    formatEventRelative, impactPresentation, kindPresentation, relationTypeLabel, sameText, verificationPresentation,
+} from "../format";
+import type { FeedItem } from "../types";
+
+export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy, saveBusy, compact }: {
+  item: FeedItem;
+  onOpen: (id: string) => void;
+  onResearch: (item: FeedItem) => void;
+  onToggleSave: (item: FeedItem) => void;
+  researchBusy?: boolean;
+  saveBusy?: boolean;
+  compact?: boolean;
+}): ReactNode {
+  const kind = kindPresentation(item.kind);
+  const impact = impactPresentation(item.impact_status);
+  const unread = item.read_at === null;
+  const path = item.paths?.[0];
+
+  return (
+    <article className={`bg-white border border-gray-200 rounded-xl shadow-sm ${compact ? "p-3.5" : "p-4 sm:p-5"} ${unread ? "border-l-2 border-l-blue-500" : ""}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge tone={kind.tone}>{kind.label}</Badge>
+          <Badge tone={impact.tone}>{impact.label}</Badge>
+          {unread && <span className="text-[11px] text-blue-600">未读</span>}
+        </div>
+        <button
+          type="button"
+          onClick={() => onToggleSave(item)}
+          disabled={saveBusy}
+          aria-label={item.saved_at ? "取消收藏" : "收藏"}
+          className={`shrink-0 p-1.5 rounded-lg hover:bg-gray-100 transition-colors ${item.saved_at ? "text-amber-500" : "text-gray-300"}`}
+        >
+          <svg className="w-4 h-4" fill={item.saved_at ? "currentColor" : "none"} stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" />
+          </svg>
+        </button>
+      </div>
+
+      <button type="button" onClick={() => onOpen(item.id)} className="block text-left mt-2 w-full group">
+        <h3 className="text-sm sm:text-base font-semibold text-gray-900 leading-snug group-hover:text-blue-700 transition-colors">{item.title}</h3>
+      </button>
+      <p className="text-xs text-gray-500 mt-1.5">
+        关注公司 <button type="button" onClick={() => onOpen(item.id)} className="font-medium text-gray-700 hover:text-blue-700">{item.target_entity_name}</button>
+      </p>
+      {!compact && !sameText(item.summary, item.title) && <p className="text-sm text-gray-700 mt-2 leading-relaxed">{item.summary}</p>}
+      <p className="text-xs text-gray-500 mt-2 leading-relaxed">
+        <span className="text-gray-400">关联依据：</span>
+        {item.relevance_reason}
+      </p>
+      {path && (
+        <p className="text-xs text-gray-400 mt-1">
+          路径 {path.from_entity_name} → [{relationTypeLabel(path.relation_type)} · {verificationPresentation(path.verification_status).label}] → {path.to_entity_name}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2.5 text-[11px] text-gray-400">
+        <span>{formatEventRelative(item.event, item.created_at)}</span>
+        <span>KU {item.event.ku_id}</span>
+        {item.event.source_url
+          ? <span>有原文链接{item.event.source_name ? ` · ${item.event.source_name}` : ""}</span>
+          : <span>{item.event.source_name ? `来源：${item.event.source_name} · 无原文链接` : "上游未提供原文链接"}</span>}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-gray-100">
+        <Button size="sm" onClick={() => onOpen(item.id)}>查看证据</Button>
+        <Button size="sm" variant="secondary" onClick={() => onResearch(item)} loading={researchBusy} title="生成调查草稿，确认发送后才扣次数">
+          深入调查
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => onToggleSave(item)} disabled={saveBusy}>
+          {item.saved_at ? "已收藏" : "收藏"}
+        </Button>
+      </div>
+    </article>
+  );
+}
+
+export function SaveStateNotice({ saved, onUndo }: { saved: boolean; onUndo?: () => void }): ReactNode {
+  if (!saved) return null;
+  return (
+    <span className="text-xs text-gray-400">
+      已收藏{onUndo && <button type="button" onClick={onUndo} className="ml-1 underline underline-offset-2 hover:text-gray-600">撤销</button>}
+    </span>
+  );
+}
