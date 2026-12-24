@@ -7,7 +7,7 @@
 | 文件 | 用途 |
 |---|---|
 | `candidates.csv` | 冻结样本。每行一条 KU，含系统处理结果和空白标签列 |
-| `candidates.meta.json` | 生成时间、KG 地址、窗口、过滤配置、各公司计数。不含密钥 |
+| `candidates.meta.json` | 生成时间、KG 地址、`script_commit`、窗口参数（`window_days`、`top_k`、`max_calls_per_job`）、过滤配置、各公司的候选列表与计数、`sync_attempts`。不含密钥 |
 | `score.md` | 标注完成后的评分输出 |
 
 ## 样本怎么来的
@@ -20,7 +20,21 @@
 | 类型不进情报流 | 事件类型不在 `sync.feed_event_types`（行情、板块、会议等），只在公司档案可见 |
 | 参与方未匹配到本公司 | 参与方里认不出关注的公司，不生成情报 |
 
-窗口为生成时往前 `initial_lookback_days`（30 天），冻结在 meta.json 的 `generated_at`。重跑会得到不同样本，调参和验收必须用同一份文件。
+窗口为生成时往前 `initial_lookback_days`（30 天），按 UTC 自然日逐日查询（`window_days=1`，每家 31 次调用，原因见 [kg-capability.md](../kg-capability.md) 第 2 节），冻结在 meta.json 的 `generated_at` 与 `script_commit`。某家公司的同步因区间查询失败而 partial 时，脚本按产品的重试逻辑重跑，最多 3 次，次数记在 `sync_attempts`。重跑会得到不同样本，调参和验收必须用同一份文件。
+
+## 当前样本（2026-12-24 生成）
+
+| 项目 | 值 |
+|---|---|
+| 公司 | 20/20 识别并同步成功，全部 `ready` |
+| 事件 | 596 条，进情报流 374、类型不进 222、参与方未匹配 0 |
+| 调用 | 620 次（每家 31 次，无重试） |
+| 代码 | `script_commit=6e856e6`；其后 `1cae4f2` 只改调度退避与限制文案，样本路径未变 |
+| 样本组 | 调参 298、验收 298 |
+| 候选选择 | 京东、京东方为别名歧义，京东方按 `PREFERRED_CANDIDATES` 取上市公司（`candidate_override=true`）；特斯拉档案名为合并节点名，按别名精确命中（`alias_match=true`） |
+| 状态 | 未标注 |
+
+修复同步前同一脚本生成 358 条（进情报流 245），两版对比见 [validation-report.md](../validation-report.md) 第 2 节。
 
 样本组按序号交替：奇数为调参，偶数为验收。调参组用来调整类型过滤和角色权重；验收组只在最终验收时打开一次，避免反复看同一批样本把验收变成拟合。
 

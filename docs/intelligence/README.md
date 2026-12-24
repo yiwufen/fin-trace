@@ -41,7 +41,7 @@
 
 ## 实现现状（2026-12-24）
 
-Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 只完成回归清单与单机验收，负载、试用与开放决策保持待测。线上 KG 的实测结论、限制与交给下游的参数见 [kg-capability.md](./kg-capability.md)。各阶段的完成项、未完成项与交接记录写在对应阶段文件末尾。
+Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成回归清单、单机验收、线上复核修复与验证报告，负载、试用与开放决策保持待测。逐项结论见 [validation-report.md](./validation-report.md)；线上 KG 的实测结论、限制与交给下游的参数见 [kg-capability.md](./kg-capability.md)。各阶段的完成项、未完成项与交接记录写在对应阶段文件末尾。
 
 | 层 | 位置 | 说明 |
 |---|---|---|
@@ -49,9 +49,9 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 只完
 | 存储 | `src/intelligence/db/` | SQLite，迁移版本 4（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列） |
 | 前端 | `web/src/workspace/`、`web/src/intelligence/` | 路由 `/app`（情报）、`/app/watchlist`、`/app/saved`、`/app/settings`、`/app/company/:id`、`/app/intelligence/:id`、`/app/research[/:id]`（调查，UserApp 常驻隐藏，切页不打断运行中的探索） |
 | 引导 | `web/src/components/OnboardingPage.tsx`、`UserGate.tsx` | 模块可用时引导首步为"关注第一家公司" |
-| 脚本 | `scripts/intelligence/validate-kg.ts` | 线上 KG 只读验证，报告写入 `docs/intelligence/kg-validation-data.json` |
-| 测试 | `tests/unit/intelligence-core.test.ts`、`intelligence-sync.test.ts`、`intelligence-indirect.test.ts` | 已接入根 `test:unit`，不联网 |
-| 文档 | 本目录 | 各阶段文件末尾的交接记录写明完成项、未完成项与已知限制 |
+| 脚本 | `scripts/intelligence/validate-kg.ts`、`build-review-sheet.ts`、`score-review.ts` | 线上 KG 只读验证（报告写入 `docs/intelligence/kg-validation-data.json`）、人工核验样本生成与评分（样本在 `review/`） |
+| 测试 | `tests/unit/intelligence-core.test.ts`、`intelligence-sync.test.ts`、`intelligence-indirect.test.ts`、`intelligence-web.test.ts` | 已接入根 `test:unit`，不联网 |
+| 文档 | 本目录 | 各阶段文件末尾的交接记录写明完成项、未完成项与已知限制；[validation-report.md](./validation-report.md) 汇总逐项结论 |
 
 关键行为：
 
@@ -60,20 +60,22 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 只完
 - 来源缺链接时，证据页与草稿明确写"无原文链接"，并给出来源名、上游文档 ID 与原文句；天级精度的事件只显示日期并标注是否为推断。
 - 调度对账每 10 分钟一次，只为至少有一个未禁用关注者的公司排队任务；只剩禁用账号关注的公司取消待执行任务。进程被强杀后，遗留任务在租约到期的下一个 tick 被新进程接手，重跑不重复入库。
 
-## 验证记录（2026-12-24，本机 Node 24.15.0）
+## 验证记录（2026-12-25，本机 Node 24.15.0）
 
 | 项目 | 结果 |
 |---|---|
 | `npm run typecheck` | 通过 |
-| `npm test` | 全部通过。情报三套件 14 + 13 + 14 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行，需在沙箱外执行 |
-| `npm run build` | 通过。主包 568 kB、gzip 164 kB，Vite 提示超过 500 kB |
+| `npm test` | 全部通过。情报四套件 17 + 23 + 14 + 11 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行，需在沙箱外执行 |
+| `npm run build` | 通过。主包 569 kB、gzip 164 kB，Vite 提示超过 500 kB |
 | 进程强杀恢复 | 独立实例同步中途强杀，重启后租约到期的下一个 tick 重新领取并完成，15 条事件与 5 条情报与另一实例一致 |
 | 关闭模块 | 健康检查、注册、会话、A2A 均 200；`/me` 返回 `intelligence_enabled=false`；情报接口 503 |
 | 禁用账号 | 接口 401；对账后该公司待执行任务被清掉 |
 | 浏览器 | 桌面与 390px 走通关注、情报流、公司档案、证据、收藏、设置、调查草稿 |
-| CI（PR #44，Node 22） | typecheck、单元测试、OCI 镜像构建、Trivy 扫描全部通过；plugin-verify 通过 |
+| 线上复核修复 | KG 多日区间召回下降、参与方 ID 错挂、单日瞬时失败三项问题已修；冻结样本 358 → 596 条、进情报流 245 → 374，20/20 家公司有事件。见 [validation-report.md](./validation-report.md) 第 2 节 |
+| 前端 lint | `npm run lint`（`web/`）56 项存量：17 `set-state-in-effect`、24 `no-unused-vars`、12 `exhaustive-deps`、2 `react-refresh`、1 `no-useless-assignment`；无 `rules-of-hooks` 违规，本轮未处理 |
+| CI（PR #44，Node 22） | `7c420ba`：typecheck、单元测试、OCI 镜像构建、Trivy 扫描全部通过；plugin-verify 通过。`1cae4f2` 的 CI 在 push 后确认 |
 
-未验证：Node 20 降级与生产容器、负载与 P95、预算模拟、人工核验样本、试用指标、分享页与管理后台的逐页回归。详见 [Phase 5](./phase-5-validation.md)。
+未验证：Node 20 降级与生产容器、负载与 P95、预算模拟、人工标注、试用指标、分享页与管理后台的逐页回归、断线状态。逐项见 [validation-report.md](./validation-report.md)。
 
 ## 每阶段如何交接
 
