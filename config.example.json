@@ -27,7 +27,7 @@
       "tick_interval_ms": 30000,
       "lease_ms": 300000,
       "max_attempts": 5,
-      "budget_per_hour": 120,
+      "budget_per_hour": 600,
       "backoff_base_ms": 300000
     },
     "sync": {
@@ -36,9 +36,10 @@
       "lookback_days": 3,
       "initial_lookback_days": 30,
       "weekly_lookback_days": 14,
+      "window_days": 1,
       "top_k": 100,
       "request_timeout_ms": 25000,
-      "max_calls_per_job": 16,
+      "max_calls_per_job": 40,
       "feed_event_types": [
         "restructuring", "ipo", "shareholding_change", "equity_pledge", "dividend", "company_establishment",
         "investment", "financial_performance", "product_launch", "business_strategy", "executive_change",

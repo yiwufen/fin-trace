@@ -2,6 +2,7 @@
 // 运行: npx tsx tests/unit/intelligence-core.test.ts
 
 import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
 import { openIntelligenceDatabase, type IntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import type { EntityRecord } from "../../src/intelligence/types.js";
 import {
@@ -68,6 +69,11 @@ await test("迁移版本与表结构", () => {
   for (const col of ["baseline_ms", "display_name"]) {
     assert.ok(watchCols.includes(col), `watchlists 应含列 ${col}`);
   }
+});
+
+await test("config.example.json 的 intelligence 节与代码默认值逐键一致：照示例配置得到的就是实测过的参数", () => {
+  const example = JSON.parse(readFileSync(new URL("../../config.example.json", import.meta.url), "utf8")) as { intelligence: unknown };
+  assert.deepStrictEqual(example.intelligence, JSON.parse(JSON.stringify(DEFAULT_INTELLIGENCE_CONFIG)));
 });
 
 await test("同名但 KG ID 不同的实体不合并", () => {
