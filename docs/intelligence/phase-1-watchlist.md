@@ -8,7 +8,7 @@
 
 ## 实施顺序
 
-- [ ] 在 `src/intelligence/db/` 验证 SQLite 驱动，覆盖 [package.json](../../package.json) 声明的 Node 20.19+、CI 的 Node 22 和 [生产镜像](../../Dockerfile) 的 Node 22 slim。验证生产依赖安装、非 root 用户、只读根文件系统、data 卷写入、重启读回和迁移失败恢复。（已完成：本机 Node 24.15 下建库、迁移 v1→v4、重启读回。未完成：Node 20 降级实测、生产容器非 root 与只读 rootfs 下写 data 卷的实测、迁移失败恢复演练。Node 22 由 PR 的 CI 覆盖）
+- [ ] 在 `src/intelligence/db/` 验证 SQLite 驱动，覆盖 [package.json](../../package.json) 声明的 Node 20.19+、CI 的 Node 22 和 [生产镜像](../../Dockerfile) 的 Node 22 slim。验证生产依赖安装、非 root 用户、只读根文件系统、data 卷写入、重启读回和迁移失败恢复。（已完成：本机 Node 24.15 下建库、迁移 v1→v4、重启读回。未完成：Node 20 降级实测、生产容器非 root 与只读 rootfs 下写 data 卷的实测、迁移失败恢复演练。Node 22 由 PR 的 CI 覆盖，PR #44 已通过）
 - [x] 实现 `database.ts`、`migrations.ts`、`repositories.ts`。数据库位于 `data/intelligence.db`，启用外键，迁移按版本执行，写入使用短事务。测试使用独立临时库。新模块启动失败时保留原聊天服务并显示模块不可用。（配置关闭的降级路径已用真实进程验证；数据库打不开的分支未单独演练）
 - [x] 在 `kg/gateway.ts` 封装图谱调用，在 `kg/entity-resolver.ts` 实现实体识别。先查本地名称和别名，未命中时按配置发起受限 lookup。输入防抖，避免每个按键都调用 KG。（前端 350ms 防抖；搜索超时 20s、结果缓存 5 分钟；KG 未配置或失败时返回 degraded 提示，已实测）
 - [x] 在 `services/watchlist.ts` 实现增删查改、额度检查与初始化任务登记。写关注和登记任务同一事务完成，Phase 2 接管任务执行。缓存档案可直接使用。

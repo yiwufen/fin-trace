@@ -66,7 +66,7 @@
 
 **交接记录（2026-12-24，分支 `feature/intelligence-v3`）**
 
-- **验收提交**　分支 `feature/intelligence-v3`，基于 `1794a20`。确定性回归 T01～T18 中，T01～T06、T11～T15、T17、T18 有单测；T07～T10、T18 有单测；T16 由常驻容器保证，本轮未重新发起长调查复测。typecheck、`npm test`、`npm run build` 均通过。
+- **验收提交**　分支 `feature/intelligence-v3`，基于 `1794a20`。确定性回归 T01～T18 中，T01～T06、T11～T15、T17、T18 有单测；T07～T10、T18 有单测；T16 由常驻容器保证，本轮未重新发起长调查复测。typecheck、`npm test`、`npm run build` 均通过。PR #44 的 CI 在 Node 22 上通过：typecheck、单元测试、OCI 镜像构建与 Trivy 扫描；plugin-verify 通过。
 - **样本与实测环境**　线上 KG 20 家公司、30 天、425 条 KU，见 [kg-capability.md](./kg-capability.md)。本机 Node 24.15.0，Windows，独立端口 3102 与独立数据目录做进程级验证；未在生产容器（1.5 CPU、1536 MB）上运行。
 - **直接情报结论**　身份、时间线、KU 定位可放行，可先对小范围账号开放。证据页能回查到 KU、来源名、文档 ID 与原文句，但没有原文链接；事件时间多为推断。情报流类型过滤偏粗，宁德时代 5 条里 2 条偏弱。
 - **间接提醒结论**　代码路径与方向规则有单测，线上自动关系为 0，没有可评价的推送样本。相关率、召回率均无法评价，不具备开放条件；保持开关开启但预期量极低，或在试用前由运维关闭 `indirect_enabled`。
