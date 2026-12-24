@@ -137,7 +137,7 @@ async function main(): Promise<void> {
   } finally {
     process.chdir(origCwd);
     // Windows 下句柄/杀毒扫描可能短暂占用临时目录，按 Node 语义对 EPERM 线性退避重试
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
