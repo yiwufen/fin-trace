@@ -22,7 +22,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "typecheck:scripts": "tsc -p tsconfig.scripts.json",
     "test": "npm run test:unit",
-    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts && tsx tests/unit/research-summary.test.ts && tsx tests/unit/research-workbench-model.test.ts && tsx tests/unit/research-path-geometry.test.ts && tsx tests/unit/message-bubble-workbench-entry.test.ts && tsx tests/unit/event-threads-validation.test.ts && tsx tests/deploy-script.test.ts && tsx tests/unit/sw-registration.test.ts && tsx tests/unit/intelligence-core.test.ts && tsx tests/unit/intelligence-sync.test.ts && tsx tests/unit/intelligence-indirect.test.ts"
+    "test:unit": "tsx tests/unit/kg-compat.test.ts && tsx tests/unit/kg-event-types.test.ts && tsx tests/unit/kg-new-intents.test.ts && tsx tests/unit/kg-compat.integration.test.ts && tsx tests/archive-restore.test.ts && tsx tests/unit/research-summary.test.ts && tsx tests/unit/research-workbench-model.test.ts && tsx tests/unit/research-path-geometry.test.ts && tsx tests/unit/message-bubble-workbench-entry.test.ts && tsx tests/unit/event-threads-validation.test.ts && tsx tests/deploy-script.test.ts && tsx tests/unit/sw-registration.test.ts && tsx tests/unit/intelligence-core.test.ts && tsx tests/unit/intelligence-sync.test.ts && tsx tests/unit/intelligence-indirect.test.ts && tsx tests/unit/intelligence-web.test.ts"
   },
   "keywords": [
     "fin-trace",

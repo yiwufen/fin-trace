@@ -216,11 +216,27 @@ export function eventTypeLabel(type: string | null | undefined): string {
 
 // ─── 调查草稿（T14：只预填，不自动发送）───
 
+/** 去掉空白与句末标点后的比较用文本 */
+function normText(s: string | null | undefined): string {
+  return (s ?? "").replace(/\s+/g, "").replace(/[。．.!！?？;；,，、]+$/g, "");
+}
+
 /** 比较两段文本是否为同一内容（忽略空白与句末标点）；上游常把标题原样放进摘要字段 */
 export function sameText(a: string | null | undefined, b: string | null | undefined): boolean {
-  const norm = (s: string | null | undefined) => (s ?? "").replace(/\s+/g, "").replace(/[。．.!！?？;；,，、]+$/g, "");
-  const na = norm(a);
-  return na.length > 0 && na === norm(b);
+  const na = normText(a);
+  return na.length > 0 && na === normText(b);
+}
+
+/** 同步时没有独立标题，取摘要前 90 个字作标题；摘要更长时标题只是摘要的开头 */
+export function titleIsSummaryPrefix(title: string | null | undefined, summary: string | null | undefined): boolean {
+  const t = normText(title);
+  const s = normText(summary);
+  return t.length > 0 && s.length > t.length && s.startsWith(t);
+}
+
+/** 卡片、详情页与草稿里代表这条情报的文字：标题是被截断的摘要时用完整摘要，避免半句话与重复 */
+export function feedHeadline(item: { title: string; summary: string }): string {
+  return titleIsSummaryPrefix(item.title, item.summary) ? item.summary : item.title;
 }
 
 /** 参与方角色：上游用 unknown/空值表示"未标注"，不向用户展示 */
@@ -258,12 +274,15 @@ export function buildResearchDraft(item: FeedItem): string {
   lines.push("");
   lines.push(`【关注公司】${item.target_entity_name}`);
   lines.push(`【线索类型】${kindPresentation(item.kind).label}（${kindPresentation(item.kind).hint}）`);
-  lines.push(`【新事件】${item.title}`);
-  const body = item.event.summary || item.summary || "";
-  if (!body) lines.push("（事件缺少描述）");
-  else if (!sameText(body, item.title)) lines.push(body);
+  const headline = feedHeadline(item);
+  lines.push(`【新事件】${headline}`);
+  // 上游没有独立标题：标题可能就是摘要或摘要的开头。与事件行不同的内容才另起一行，避免重复
+  const eventSummary = item.event.summary || item.summary || "";
+  const detail = eventSummary && !sameText(eventSummary, headline) ? eventSummary : item.event.description;
+  if (detail && !sameText(detail, headline)) lines.push(detail);
+  else if (!headline.trim()) lines.push("（事件缺少描述）");
   const meta: string[] = [];
-    meta.push(`事件时间：${eventTimeLabel(item.event)}${item.event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
+  meta.push(`事件时间：${eventTimeLabel(item.event)}${item.event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
   meta.push(`KU：${item.event.ku_id}`);
   meta.push(`来源：${item.event.source_name ?? "上游未提供"}`);
   if (item.event.source_url) meta.push(`原文：${item.event.source_url}`);
@@ -306,14 +325,14 @@ export function buildEventDraft(entityName: string, event: EventRecord): string 
   lines.push("");
   lines.push(`【事件】${event.summary || "（缺少摘要）"}`);
   if (event.description && !sameText(event.description, event.summary)) lines.push(event.description);
-    const meta: string[] = [`事件类型：${eventTypeLabel(event.event_type)}`];
-    meta.push(`事件时间：${eventTimeLabel(event)}${event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
+  const meta: string[] = [`事件类型：${eventTypeLabel(event.event_type)}`];
+  meta.push(`事件时间：${eventTimeLabel(event)}${event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
   meta.push(`KU：${event.ku_id}`);
   meta.push(`来源：${event.source_name ?? "上游未提供"}`);
   if (event.source_url) meta.push(`原文：${event.source_url}`);
   lines.push(meta.join("；"));
   if (event.participants.length > 0) {
-  lines.push(`参与方：${event.participants.slice(0, 12).map(participantLabel).join("、")}`);
+    lines.push(`参与方：${event.participants.slice(0, 12).map(participantLabel).join("、")}`);
   }
   lines.push("");
   lines.push("【请重点核验】");

@@ -2,7 +2,8 @@
 import type { ReactNode } from "react";
 import { Badge, Button } from "./ui";
 import {
-    formatEventRelative, impactPresentation, kindPresentation, relationTypeLabel, sameText, verificationPresentation,
+    feedHeadline, formatEventRelative, impactPresentation, kindPresentation, relationTypeLabel, sameText,
+    verificationPresentation,
 } from "../format";
 import type { FeedItem } from "../types";
 
@@ -19,6 +20,8 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
   const impact = impactPresentation(item.impact_status);
   const unread = item.read_at === null;
   const path = item.paths?.[0];
+  // 上游没有独立标题，长摘要的标题会被截断：此时直接显示完整摘要，不再重复一遍
+  const headline = feedHeadline(item);
 
   return (
     <article className={`bg-white border border-gray-200 rounded-xl shadow-sm ${compact ? "p-3.5" : "p-4 sm:p-5"} ${unread ? "border-l-2 border-l-blue-500" : ""}`}>
@@ -42,12 +45,19 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
       </div>
 
       <button type="button" onClick={() => onOpen(item.id)} className="block text-left mt-2 w-full group">
-        <h3 className="text-sm sm:text-base font-semibold text-gray-900 leading-snug group-hover:text-blue-700 transition-colors">{item.title}</h3>
+        {/* 短标题加粗便于扫读；上游长摘要按正文字重排，避免一整段加粗压过卡片其余信息 */}
+        <h3
+          className={`group-hover:text-blue-700 transition-colors ${headline.length > 60
+            ? "text-sm sm:text-[15px] font-medium text-gray-900 leading-relaxed"
+            : "text-sm sm:text-base font-semibold text-gray-900 leading-snug"}`}
+        >
+          {headline}
+        </h3>
       </button>
       <p className="text-xs text-gray-500 mt-1.5">
         关注公司 <button type="button" onClick={() => onOpen(item.id)} className="font-medium text-gray-700 hover:text-blue-700">{item.target_entity_name}</button>
       </p>
-      {!compact && !sameText(item.summary, item.title) && <p className="text-sm text-gray-700 mt-2 leading-relaxed">{item.summary}</p>}
+      {!compact && !sameText(item.summary, headline) && <p className="text-sm text-gray-700 mt-2 leading-relaxed">{item.summary}</p>}
       <p className="text-xs text-gray-500 mt-2 leading-relaxed">
         <span className="text-gray-400">关联依据：</span>
         {item.relevance_reason}

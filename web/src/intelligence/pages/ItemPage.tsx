@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { IntelligenceApiError, intelligenceApi, errorMessage } from "../api";
 import type { EvidenceResponse, FeedItem } from "../types";
 import {
-  buildResearchDraft, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
+  buildResearchDraft, feedHeadline, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
       eventTimeLabel, eventTypeLabel, participantRoleLabel, sameText, verificationPresentation,
 } from "../format";
 import { notifyUnreadChanged } from "../hooks";
@@ -102,6 +102,8 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
   const kind = kindPresentation(item.kind);
   const impact = impactPresentation(item.impact_status);
   const path = item.paths?.[0];
+  // 标题是被截断的摘要时用完整摘要，避免半句话与下文重复
+  const headline = feedHeadline(item);
   const displayRelation = relation ?? (path ? {
     id: path.relation_id ?? "", from_id: path.from_entity_id, from_name: path.from_entity_name, to_id: path.to_entity_id,
     to_name: path.to_entity_name, type: path.relation_type, verification_status: path.verification_status as NonNullable<typeof relation>["verification_status"],
@@ -120,7 +122,7 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
           <Badge tone={kind.tone}>{kind.label}</Badge>
           <Badge tone={impact.tone}>{impact.label}</Badge>
         </div>
-        <h2 className="text-base sm:text-lg font-semibold text-gray-900 leading-snug mt-2">{item.title}</h2>
+        <h2 className="text-base sm:text-lg font-semibold text-gray-900 leading-snug mt-2">{headline}</h2>
         <p className="text-sm text-gray-500 mt-1.5">
           关注公司{" "}
           <button type="button" onClick={() => navigate(`/app/company/${encodeURIComponent(target.id)}`)} className="font-medium text-gray-800 hover:text-blue-700">
@@ -135,10 +137,10 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
 
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
         <SectionTitle>发生了什么</SectionTitle>
-        {event.summary && !sameText(event.summary, item.title) && (
+        {event.summary && !sameText(event.summary, headline) && (
           <p className="text-sm text-gray-800 leading-relaxed">{event.summary}</p>
         )}
-        {event.description && !sameText(event.description, event.summary) && !sameText(event.description, item.title) && (
+        {event.description && !sameText(event.description, event.summary) && !sameText(event.description, headline) && (
           <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap mt-2">{event.description}</p>
         )}
         {!event.summary && !event.description && (
