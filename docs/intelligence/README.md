@@ -39,14 +39,14 @@
 | 可信度 | 事实、关系、可能影响分别呈现。KU ID 可定位记录，来源缺失时明确显示。未检索到记录不能推断无风险，部分覆盖不能显示为完整同步 |
 | 数据边界 | 先确认缓存、跨用户复用和展示范围。只在同一授权范围共享事件与关系，个人关注、已读、收藏和研究内容按账号隔离。未确认可共享的数据留在隔离测试环境 |
 
-## 实现现状（2026-12-24）
+## 实现现状（2026-12-25）
 
 Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成回归清单、单机验收、线上复核修复与验证报告，负载、试用与开放决策保持待测。逐项结论见 [validation-report.md](./validation-report.md)；线上 KG 的实测结论、限制与交给下游的参数见 [kg-capability.md](./kg-capability.md)。各阶段的完成项、未完成项与交接记录写在对应阶段文件末尾。
 
 | 层 | 位置 | 说明 |
 |---|---|---|
-| 服务端 | `src/intelligence/`（`kg/`、`db/`、`services/`、`jobs/`、`handler.ts`、`index.ts`、`config.ts`） | 账号路由 `requireUser` 之后接入，路径相对 `/api/account`：`intelligence/status`、`entities/search`、`entities/:id[/status\|events\|relations\|sync]`、`watchlist[/:id]`、`feed[/unread-count\|/:id\|/:id/evidence\|/:id/read\|/:id/save]`、`saved`；会话改名 `PATCH sessions/:id` |
-| 存储 | `src/intelligence/db/` | SQLite，迁移版本 4（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列） |
+| 服务端 | `src/intelligence/`（`kg/`、`db/`、`services/`、`jobs/`、`handler.ts`、`index.ts`、`config.ts`） | 账号路由 `requireUser` 之后接入，路径相对 `/api/account`：`intelligence/status`、`entities/search`、`entities/:id[/status\|events\|relations\|sync]`、`watchlist[/:id]`、`feed[/unread-count\|/read-all\|/:id\|/:id/evidence\|/:id/read\|/:id/save]`、`saved`；会话改名 `PATCH sessions/:id` |
+| 存储 | `src/intelligence/db/` | SQLite，迁移版本 5（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列；v5 为 `events` 增加 `sort_at`、为 `watchlists` 增加 `baseline_ms` 并回填，情报流与公司档案按事件时间倒序，未读基线按毫秒比较） |
 | 前端 | `web/src/workspace/`、`web/src/intelligence/` | 路由 `/app`（情报）、`/app/watchlist`、`/app/saved`、`/app/settings`、`/app/company/:id`、`/app/intelligence/:id`、`/app/research[/:id]`（调查，UserApp 常驻隐藏，切页不打断运行中的探索） |
 | 引导 | `web/src/components/OnboardingPage.tsx`、`UserGate.tsx` | 模块可用时引导首步为"关注第一家公司" |
 | 脚本 | `scripts/intelligence/validate-kg.ts`、`build-review-sheet.ts`、`score-review.ts` | 线上 KG 只读验证（报告写入 `docs/intelligence/kg-validation-data.json`）、人工核验样本生成与评分（样本在 `review/`） |
@@ -57,23 +57,27 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 
 - 深入调查只预填草稿，不自动发送、不扣次数；当前会话为空时复用该会话（改标题、换草稿），避免连续点击堆出空会话。
 - 情报流按 `sync.feed_event_types` 过滤，行情、板块、宏观、会议类不进入情报流，公司档案仍显示全部缓存事件。
+- 情报流按事件合并：同一事件（上游 `cluster_id` 相同，没有聚类时 KU 相同）在当前用户关注范围内的记录合成一张卡片，关注公司并列显示，其余记录折叠为"同一事件另有 N 条记录"可展开；读过一张即整组已读，收藏不联动。「全部已读」一次处理关注范围内的全部未读，含尚未加载的分页。
 - 来源缺链接时，证据页与草稿明确写"无原文链接"，并给出来源名、上游文档 ID 与原文句；天级精度的事件只显示日期并标注是否为推断。
 - 调度对账每 10 分钟一次，只为至少有一个未禁用关注者的公司排队任务；只剩禁用账号关注的公司取消待执行任务。进程被强杀后，遗留任务在租约到期的下一个 tick 被新进程接手，重跑不重复入库。
+- 「立即同步」把排在以后的例行任务提前到现在并立即领取，对账与失败退避不会被提前。直接任务执行中或已到期待领取时 `sync_status.syncing=true`，关注页与档案页显示"同步中"、禁用按钮并以 5 秒轮询跟进到完成，进行中的提示随之清除。
 
 ## 验证记录（2026-12-25，本机 Node 24.15.0）
 
 | 项目 | 结果 |
 |---|---|
 | `npm run typecheck` | 通过 |
-| `npm test` | 全部通过。情报四套件 17 + 23 + 14 + 11 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行，需在沙箱外执行 |
-| `npm run build` | 通过。主包 569 kB、gzip 164 kB，Vite 提示超过 500 kB |
+| `npm test` | 全部通过（沙箱外执行）。情报四套件 23 + 27 + 14 + 14 项（core / sync / indirect / web），deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
+| `npm run build` | 通过。主包 572 kB、gzip 165 kB，Vite 提示超过 500 kB |
 | 进程强杀恢复 | 独立实例同步中途强杀，重启后租约到期的下一个 tick 重新领取并完成，15 条事件与 5 条情报与另一实例一致 |
 | 关闭模块 | 健康检查、注册、会话、A2A 均 200；`/me` 返回 `intelligence_enabled=false`；情报接口 503 |
 | 禁用账号 | 接口 401；对账后该公司待执行任务被清掉 |
-| 浏览器 | 桌面与 390px 走通关注、情报流、公司档案、证据、收藏、设置、调查草稿 |
+| 浏览器 | 桌面与 390px 走通关注、情报流、公司档案、证据、收藏、设置、调查草稿。本轮复检（1280px 与 390px）：v5 迁移后的真实冒烟库、事件时间倒序、合并卡片展开与证据、详情页关联记录、全部已读与只看未读空态、关注页候选排序与拦截提示、"同步中"徽标到完成自动切回；移动端详情页滚到底不再被操作栏遮挡 |
 | 线上复核修复 | KG 多日区间召回下降、参与方 ID 错挂、单日瞬时失败三项问题已修；冻结样本 358 → 596 条、进情报流 245 → 374，20/20 家公司有事件。见 [validation-report.md](./validation-report.md) 第 2 节 |
+| 迁移与真实同步 | v4 库（31 条事件）用新构建启动后 `user_version=5`，`sort_at` 全部回填、0 条解析失败；「立即同步」修复后真实 KG 12 秒完成 `partial → ready`，`limits=[]`，新事件进入情报流且此前已读保持 |
+| 接口冒烟 | 注册 → 关注 → 同步 → 情报流 → 证据 → 已读 → 收藏 → 公司档案 → 第二账号隔离 → 取消再关注，在新构建上全部符合预期：未登录 401、跨账号证据 404、注册 201、其余 200，无服务端错误日志 |
 | 前端 lint | `npm run lint`（`web/`）56 项存量：17 `set-state-in-effect`、24 `no-unused-vars`、12 `exhaustive-deps`、2 `react-refresh`、1 `no-useless-assignment`；无 `rules-of-hooks` 违规，本轮未处理 |
-| CI（PR #44，Node 22） | `7c420ba`：typecheck、单元测试、OCI 镜像构建、Trivy 扫描全部通过；plugin-verify 通过。`1cae4f2` 的 CI 在 push 后确认 |
+| CI（PR #44，Node 22） | `7c420ba`：typecheck、单元测试、OCI 镜像构建、Trivy 扫描全部通过；plugin-verify 通过。`9f6ceae` 的 CI 在 push 后确认 |
 
 未验证：Node 20 降级与生产容器、负载与 P95、预算模拟、人工标注、试用指标、分享页与管理后台的逐页回归、断线状态。逐项见 [validation-report.md](./validation-report.md)。
 
