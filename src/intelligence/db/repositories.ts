@@ -140,30 +140,36 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
   return db.transaction(() => {
     const iso = nowIso(now);
     const status = input.resolution_status ?? "verified";
-    let row: EntityRow | undefined;
-
-    if (input.kg_entity_id) {
-      row = db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", input.kg_entity_id);
-    }
+    const existing = input.kg_entity_id
+      ? db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", input.kg_entity_id)
+      : undefined;
     // 名称相同不足以合并两个实体；没有 KG ID 时创建独立的未核验记录
 
-    if (row) {
+    let row: EntityRow;
+    if (existing) {
       db.run(
         "UPDATE entities SET kg_entity_id = COALESCE(?, kg_entity_id), canonical_name = ?, entity_type = COALESCE(?, entity_type), resolution_status = ?, updated_at = ? WHERE id = ?",
-        input.kg_entity_id ?? null, input.canonical_name || row.canonical_name,
-        input.entity_type ?? null, status, iso, row.id,
+        input.kg_entity_id ?? null, input.canonical_name || existing.canonical_name,
+        input.entity_type ?? null, status, iso, existing.id,
       );
+      row = existing;
     } else {
       const id = `ent_${randomUUID()}`;
       db.run(
         "INSERT INTO entities (id, kg_entity_id, canonical_name, entity_type, resolution_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         id, input.kg_entity_id ?? null, input.canonical_name, input.entity_type ?? null, status, iso, iso,
       );
-      row = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", id);
-      if (!row) throw new Error("实体写入失败");
+      const inserted = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", id);
+      if (!inserted) throw new Error("实体写入失败");
+      row = inserted;
     }
 
+    const known = new Set(
+      db.all<{ normalized_alias: string }>("SELECT normalized_alias FROM entity_aliases WHERE entity_id = ?", row.id)
+        .map((r) => r.normalized_alias),
+    );
     const aliases = new Set<string>([row.canonical_name, ...(input.aliases ?? [])].filter(Boolean));
+    let aliasesAdded = false;
     for (const alias of aliases) {
       const normalized = normalizeName(alias);
       if (!normalized) continue;
@@ -171,7 +177,11 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
         "INSERT INTO entity_aliases (entity_id, alias, normalized_alias) VALUES (?, ?, ?) ON CONFLICT(entity_id, normalized_alias) DO UPDATE SET alias = excluded.alias",
         row.id, alias, normalized,
       );
+      if (!known.has(normalized)) aliasesAdded = true;
     }
+
+    // 实体新建或别名扩充后，把此前无法归属的事件参与方重新归属（事件可能先于实体入库）
+    if (!existing || aliasesAdded) relinkEventParticipants(db, row.id);
 
     return toEntityRecord(db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.id)!);
   });
@@ -205,6 +215,84 @@ export function searchEntitiesLocal(db: IntelligenceDatabase, query: string, lim
     normalized, `${normalized}%`, `%${query}%`, normalized, limit,
   );
   return rows.map(toEntityRecord);
+}
+
+export function findEntityByKgId(db: IntelligenceDatabase, kgEntityId: string): EntityRecord | null {
+  const row = db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", kgEntityId);
+  return row ? toEntityRecord(row) : null;
+}
+
+/** 名称与档案名（canonical）或别名（alias）完全一致（忽略大小写、空白与间隔号）的实体；最多取 2 个用于判断是否唯一 */
+function findEntitiesByName(db: IntelligenceDatabase, name: string, scope: "canonical" | "alias"): EntityRecord[] {
+  const normalized = normalizeName(name);
+  if (!normalized) return [];
+  const rows = db.all<EntityRow>(
+    scope === "canonical"
+      ? `SELECT e.* FROM entities e JOIN entity_aliases a ON a.entity_id = e.id
+         WHERE a.normalized_alias = ? AND a.alias = e.canonical_name
+         ORDER BY e.canonical_name
+         LIMIT 2`
+      : `SELECT e.* FROM entities e JOIN entity_aliases a ON a.entity_id = e.id
+         WHERE a.normalized_alias = ? AND a.alias <> e.canonical_name
+         ORDER BY e.canonical_name
+         LIMIT 2`,
+    normalized,
+  );
+  return rows.map(toEntityRecord);
+}
+
+/**
+ * 事件参与方归属到本地实体的唯一规则，写入事件、回链与情报流判断共用：
+ * 1. 名称与某个实体的档案名完全一致且唯一 → 该实体；
+ * 2. 否则与某个实体的别名完全一致且唯一 → 该实体；
+ * 3. 否则 KG ID 命中本地实体 → 该实体（线上参与方常写"腾讯控股"，档案别名里没有它，只能靠 ID）；
+ * 4. 其余不归属。
+ * 名称能唯一对上时以名称为准，即使 ID 指向别的节点：线上实测部分事件参与方写"京东"却挂着京东云节点的 ID。
+ * 不做前缀或包含匹配（"京东"不归到"京东云"），同名实体多于一个时无法判断，不归属。
+ */
+export function findEntityForParticipant(
+  db: IntelligenceDatabase, participant: { mention: string; kg_entity_id?: string | null },
+): EntityRecord | null {
+  const canonical = findEntitiesByName(db, participant.mention, "canonical");
+  if (canonical.length === 1) return canonical[0];
+  if (canonical.length === 0) {
+    const byAlias = findEntitiesByName(db, participant.mention, "alias");
+    if (byAlias.length === 1) return byAlias[0];
+  }
+  if (participant.kg_entity_id) {
+    const byKgId = findEntityByKgId(db, participant.kg_entity_id);
+    if (byKgId) return byKgId;
+  }
+  return null;
+}
+
+/**
+ * 把尚未归属到任何实体的事件参与方重新归属。实体可能晚于事件入库（别的公司同步时先带来了提到它的事件），
+ * 新建实体或补充别名后调用，已缓存事件才会出现在该公司档案里。传入 entityId 时只处理可能与该实体对应的参与方。
+ * 返回归属的行数。
+ */
+export function relinkEventParticipants(db: IntelligenceDatabase, entityId?: string): number {
+  interface Group { mention: string; kg_entity_id: string | null }
+  const groups = entityId
+    ? db.all<Group>(
+      `SELECT DISTINCT ee.mention, ee.kg_entity_id FROM event_entities ee
+       WHERE ee.entity_id IS NULL
+         AND (ee.kg_entity_id = (SELECT kg_entity_id FROM entities WHERE id = ?)
+              OR ee.mention IN (SELECT alias FROM entity_aliases WHERE entity_id = ?))`,
+      entityId, entityId,
+    )
+    : db.all<Group>("SELECT DISTINCT mention, kg_entity_id FROM event_entities WHERE entity_id IS NULL");
+  let linked = 0;
+  for (const group of groups) {
+    const target = findEntityForParticipant(db, group);
+    if (!target || (entityId && target.id !== entityId)) continue;
+    const result = db.prepare(
+      `UPDATE event_entities SET entity_id = ?, resolved = 1
+       WHERE entity_id IS NULL AND mention = ? AND kg_entity_id IS ?`,
+    ).run(target.id, group.mention, group.kg_entity_id);
+    linked += Number(result.changes);
+  }
+  return linked;
 }
 export function countWatches(db: IntelligenceDatabase, userId: string): number {
   const row = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM watchlists WHERE user_id = ?", userId);

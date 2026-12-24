@@ -3,9 +3,9 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  getEntityAliases, getSyncState, listNewEventIdsForEntity, setBaselineForPendingWatches,
-  upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
-  nowIso,
+  getSyncState, listEventsForEntity, listNewEventIdsForEntity,
+  setBaselineForPendingWatches, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
+  nowIso, type ItemUpsert,
 } from "../db/repositories.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
 import { normalizeKgPayload, type NormalizedUnit } from "../kg/normalize.js";
@@ -14,7 +14,10 @@ import type { EntityRecord, SyncStatusKind } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 
 const DAY_MS = 86_400_000;
+const WEEK_MS = 7 * DAY_MS;
 const MAX_SPLIT_DEPTH = 12;
+/** 首次同步按公司档案补齐情报时最多处理的事件数 */
+const BACKFILL_LIMIT = 1000;
 
 export interface SyncDeps {
   db: IntelligenceDatabase;
@@ -55,13 +58,22 @@ function detectTruncation(data: unknown, count: number): boolean {
   return false;
 }
 
-function buildWindows(startMs: number, endMs: number, maxDays: number): Window[] {
+/**
+ * 按日历日（UTC）对齐切窗，双端日期都包含，窗口之间连续且不重叠。
+ * 线上实测 timeline 对多日区间的召回随区间变长明显下降（贵州茅台 30 天整段 3 条，按天合计 22 条），
+ * 默认每天一个窗口；window_days 可配，仅用于 KG 行为变化时调整。
+ */
+function buildWindows(startMs: number, endMs: number, windowDays: number): Window[] {
+  const days = Math.max(1, Math.floor(windowDays));
   const windows: Window[] = [];
-  let cursor = startMs;
+  const endDate = dateStr(endMs);
+  const start = new Date(startMs);
+  let cursor = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate());
   while (cursor <= endMs) {
-    const winEnd = Math.min(endMs, cursor + Math.max(1, maxDays) * DAY_MS);
-    windows.push({ startMs: cursor, endMs: winEnd, start: dateStr(cursor), end: dateStr(winEnd) });
-    if (winEnd >= endMs) break;
+    const winEnd = Math.min(endMs, cursor + (days - 1) * DAY_MS);
+    const end = dateStr(winEnd);
+    windows.push({ startMs: cursor, endMs: winEnd, start: dateStr(cursor), end });
+    if (end >= endDate) break;
     cursor = winEnd + DAY_MS;
   }
   return windows;
@@ -175,28 +187,41 @@ function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], now: nu
   return newEvents;
 }
 
-/** 按配置的事件类型允许列表过滤情报流；null 表示不过滤。事件本身仍已写入公司档案 */
+function directItem(
+  entity: EntityRecord, eventId: string, summary: string, description: string,
+): ItemUpsert {
+  return {
+    target_entity_id: entity.id,
+    event_id: eventId,
+    kind: "direct",
+    title: (summary || description || "新事件记录").slice(0, 90),
+    summary: summary || description || "该记录缺少描述，请查看证据原文。",
+    relevance_reason: `事件参与方包含「${entity.canonical_name}」`,
+    impact_status: "unknown",
+  };
+}
+
+/**
+ * 按配置的事件类型允许列表过滤情报流；null 表示不过滤。事件本身仍已写入公司档案。
+ * backfill 为 true 时再按公司档案里已归属的事件补齐情报：实体可能晚于事件入库
+ * （别的公司同步先带来了提到本公司的事件），这些已缓存事件不一定出现在本次查询结果里。
+ */
 function createDirectItems(
   db: IntelligenceDatabase, entity: EntityRecord, units: NormalizedUnit[], now: number,
-  feedEventTypes: string[] | null,
+  feedEventTypes: string[] | null, options: { backfill?: boolean } = {},
 ): number {
-  const aliases = getEntityAliases(db, entity.id);
   const allowed = feedEventTypes ? new Set(feedEventTypes) : null;
   let created = 0;
   for (const unit of units) {
     if (allowed && !allowed.has(unit.event_type)) continue;
-    const matched = unit.participants.some((p) => participantMatchesEntity(db, p, entity, aliases));
+    const matched = unit.participants.some((p) => participantMatchesEntity(db, p, entity));
     if (!matched) continue;
-    const result = upsertIntelligenceItem(db, {
-      target_entity_id: entity.id,
-      event_id: unit.ku_id,
-      kind: "direct",
-      title: (unit.summary || unit.description || "新事件记录").slice(0, 90),
-      summary: unit.summary || unit.description || "该记录缺少描述，请查看证据原文。",
-      relevance_reason: `事件参与方包含「${entity.canonical_name}」`,
-      impact_status: "unknown",
-    }, now);
-    if (result.created) created += 1;
+    if (upsertIntelligenceItem(db, directItem(entity, unit.ku_id, unit.summary, unit.description), now).created) created += 1;
+  }
+  if (!options.backfill) return created;
+  for (const event of listEventsForEntity(db, entity.id, BACKFILL_LIMIT)) {
+    if (allowed && !allowed.has(event.event_type)) continue;
+    if (upsertIntelligenceItem(db, directItem(entity, event.ku_id, event.summary, event.description), now).created) created += 1;
   }
   return created;
 }
@@ -214,7 +239,12 @@ export async function syncDirectEntity(
   const config = deps.config;
   const previous = getSyncState(deps.db, entity.id);
   const isInitial = options.initial ?? (!previous || !previous.last_success_at);
-  const lookbackDays = isInitial ? config.sync.initial_lookback_days : config.sync.lookback_days;
+  // 跨过自然周后的第一次例行同步扩大回查范围，补上迟到的旧事件（上游常在事件发生数日后才收录）
+  const weeklyDue = !isInitial && !!previous?.last_success_at
+    && Math.floor(now / WEEK_MS) > Math.floor(previous.last_success_at / WEEK_MS);
+  const lookbackDays = isInitial
+    ? config.sync.initial_lookback_days
+    : weeklyDue ? config.sync.weekly_lookback_days : config.sync.lookback_days;
   const endMs = now;
   let startMs = endMs - lookbackDays * DAY_MS;
 
@@ -232,7 +262,7 @@ export async function syncDirectEntity(
     limitations.add("停机缺口超过回查上限，更早区间未补齐");
   }
 
-  const windows = buildWindows(startMs, endMs, isInitial ? 7 : config.sync.lookback_days);
+  const windows = buildWindows(startMs, endMs, config.sync.window_days);
   const state: FetchState = {
     calls: 0,
     truncated: false,
@@ -266,7 +296,7 @@ export async function syncDirectEntity(
   const newEvents = persistUnits(deps.db, units, now);
   const newItems = options.createDirectItems === false
     ? 0
-    : createDirectItems(deps.db, entity, units, now, config.sync.feed_event_types);
+    : createDirectItems(deps.db, entity, units, now, config.sync.feed_event_types, { backfill: isInitial });
 
   const status: SyncStatusKind = failed
     ? units.length > 0 ? "partial" : "failed"

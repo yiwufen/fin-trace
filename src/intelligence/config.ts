@@ -21,6 +21,8 @@ export interface IntelligenceConfig {
     lookback_days: number;
     initial_lookback_days: number;
     weekly_lookback_days: number;
+    /** 每个查询窗口覆盖的天数（按日历日对齐）。线上实测窗口越小召回越高，默认每天一窗 */
+    window_days: number;
     top_k: number;
     request_timeout_ms: number;
     max_calls_per_job: number;
@@ -48,7 +50,8 @@ export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
     tick_interval_ms: 30_000,
     lease_ms: 5 * 60_000,
     max_attempts: 5,
-    budget_per_hour: 120,
+    // 首次同步约 31 次调用（30 天按天查询），600/小时约可完成 19 家公司的首次同步，或维持数百家公司的例行同步
+    budget_per_hour: 600,
     backoff_base_ms: 5 * 60_000,
   },
   sync: {
@@ -57,9 +60,11 @@ export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
     lookback_days: 3,
     initial_lookback_days: 30,
     weekly_lookback_days: 14,
+    window_days: 1,
     top_k: 100,
     request_timeout_ms: 25_000,
-    max_calls_per_job: 16,
+    // 首次同步 31 次 + 触顶拆窗余量
+    max_calls_per_job: 40,
     // 依据线上实测的事件类型分布：行情、板块、宏观、同场参会类不进入情报流
     feed_event_types: [
       "restructuring", "ipo", "shareholding_change", "equity_pledge", "dividend", "company_establishment",
@@ -135,6 +140,7 @@ export function resolveIntelligenceConfig(raw: RawConfig): IntelligenceConfig {
       lookback_days: numberOr(sync.lookback_days, d.sync.lookback_days),
       initial_lookback_days: numberOr(sync.initial_lookback_days, d.sync.initial_lookback_days),
       weekly_lookback_days: numberOr(sync.weekly_lookback_days, d.sync.weekly_lookback_days),
+      window_days: numberOr(sync.window_days, d.sync.window_days),
       top_k: numberOr(sync.top_k, d.sync.top_k),
       request_timeout_ms: numberOr(sync.request_timeout_ms, d.sync.request_timeout_ms),
       max_calls_per_job: numberOr(sync.max_calls_per_job, d.sync.max_calls_per_job),

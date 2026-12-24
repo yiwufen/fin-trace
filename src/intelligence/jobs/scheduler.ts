@@ -133,6 +133,12 @@ export class IntelligenceScheduler {
   }
 
   private async runOne(job: { id: string; entity_id: string; type: string; attempts: number }, startedAt: number): Promise<void> {
+    // 执行期间定期续租：首次同步要按天查询数十次，KG 变慢时可能超过初始租约，否则会被重复领取
+    const renewal = setInterval(
+      () => this.renew(job.id),
+      Math.max(10_000, Math.floor(this.config.scheduler.lease_ms / 3)),
+    );
+    renewal.unref();
     const task = (async () => {
       try {
         const result = await runSyncJob(this.db, job, this.config, this.budget, startedAt);
@@ -165,6 +171,7 @@ export class IntelligenceScheduler {
     try {
       await task;
     } finally {
+      clearInterval(renewal);
       this.inFlight.delete(task);
     }
   }

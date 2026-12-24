@@ -4,7 +4,7 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  addRelationEvidence, attachPath, getEntity, getEntityAliases, listCooccurringEntities,
+  addRelationEvidence, attachPath, getEntity, listCooccurringEntities,
   listEventsForEntity, listEventsForEntitySince, listExplicitRelationsFrom, listExplicitRelationsTo,
   listRelationsForEntity, touchRelationSync, upsertIntelligenceItem, upsertRelation,
 } from "../db/repositories.js";
@@ -285,7 +285,6 @@ export async function syncRelations(
   let newItems = 0;
   let skipped = 0;
   const limitations = new Set<string>();
-  const targetAliases = getEntityAliases(deps.db, entity.id);
   const lookbackMs = config.sync.lookback_days * DAY_MS;
 
   for (const relation of relations.values()) {
@@ -312,7 +311,7 @@ export async function syncRelations(
         entity_id: p.kg_entity_id ?? undefined,
         entity_type: p.entity_type ?? undefined,
         role: p.role === "unknown" ? undefined : p.role,
-      }, entity, targetAliases));
+      }, entity));
       if (mentionsTarget) continue;
       if (!passesRelationGate(relation, event)) {
         skipped += 1;

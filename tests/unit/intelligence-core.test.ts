@@ -228,6 +228,45 @@ await test("情报流翻页期间新增情报：不重复、不遗漏（同一�
   assert.ok("error" in invalid);
 });
 
+await test("旧事件延迟入库：发生时间与发现时间分开返回，补录更正不改写首次发现时间", () => {
+  const lateEntity = ensureEntity(db, { kg_entity_id: "kg_late", canonical_name: "延迟入库公司" }, now);
+  assert.equal(addWatch(db, "user_late", lateEntity.id, DEFAULT_INTELLIGENCE_CONFIG, now).ok, true);
+  // 事件发生在 9 月，上游 100 天后才补录；此时用户已经在关注这家公司
+  const discoveredAt = now + 100 * 86_400_000;
+  const lateEvent = (summary: string) => ({
+    ku_id: "ku_late_1", event_type: "sanction", summary,
+    description: "处罚发生在三个月前，上游今天才补录", event_time: "2026-09-15", published_at: "2026-09-16",
+    cluster_id: null, source_name: null, source_url: null, payload: null,
+  });
+  upsertEvent(db, lateEvent("延迟入库公司受到处罚"), discoveredAt);
+  upsertEventParticipant(db, "ku_late_1", { mention: "延迟入库公司", entity_id: lateEntity.id, role: "subject", resolved: true });
+  upsertIntelligenceItem(db, {
+    target_entity_id: lateEntity.id, event_id: "ku_late_1", kind: "direct",
+    title: "延迟入库公司受到处罚", summary: "处罚发生在三个月前，上游今天才补录",
+    relevance_reason: "事件参与方包含「延迟入库公司」", impact_status: "unknown",
+  }, discoveredAt);
+
+  const query = () => getFeed(db, "user_late", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  const first = query();
+  assert.ok("response" in first);
+  const item = first.response.items.find((i) => i.event_id === "ku_late_1");
+  assert.ok(item, "补录的历史事件应进入情报流");
+  assert.equal(item.event.event_time, "2026-09-15", "发生时间保持为事件真实时间，不被改写成入库当天");
+  assert.equal(item.event.first_seen_at, discoveredAt, "发现时间为入库时间");
+  assert.equal(item.created_at, discoveredAt, "进入情报的时间单独返回，页面据此分开显示");
+  assert.equal(getUnreadCount(db, "user_late"), 1, "刚入库的补录对关注者是一条新情报");
+
+  // 上游更正内容后再次下发：内容更新，首次发现时间与情报条数不变
+  upsertEvent(db, lateEvent("延迟入库公司受到处罚（更正）"), discoveredAt + 60_000);
+  const again = query();
+  assert.ok("response" in again);
+  const corrected = again.response.items.find((i) => i.event_id === "ku_late_1");
+  assert.equal(corrected?.event.first_seen_at, discoveredAt, "补录更正不得改写首次发现时间");
+  assert.equal(corrected?.event.summary, "延迟入库公司受到处罚（更正）");
+  assert.equal(corrected?.id, item.id, "同一条情报原地更新，不产生第二条");
+  assert.equal(again.response.items.filter((i) => i.event_id === "ku_late_1").length, 1);
+});
+
 await test("实体事件与关系读取（按事件时间倒序，不受 ku_id 顺序影响）", () => {
   // ku_aaa 的字典序在 ku_test_1 之前，但事件时间更早：列表必须按事件时间排序
   upsertEvent(db, {

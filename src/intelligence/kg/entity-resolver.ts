@@ -3,7 +3,7 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  ensureEntity, getEntityAliases, searchEntitiesLocal,
+  ensureEntity, findEntityForParticipant, getEntityAliases, searchEntitiesLocal,
 } from "../db/repositories.js";
 import type { EntityCandidate, EntityRecord } from "../types.js";
 import type { KgGatewayLike } from "./gateway.js";
@@ -176,32 +176,25 @@ export async function searchEntities(
   return response;
 }
 
-/** 把 KU 参与方映射到本地实体；无法确认身份时返回 null，不强行映射 */
+/** 把 KU 参与方映射到本地实体；规则见 findEntityForParticipant，无法确认身份时返回 null，不强行映射 */
 export function resolveParticipant(
   db: IntelligenceDatabase, participant: NormalizedParticipant,
 ): EntityRecord | null {
-  if (participant.entity_id) {
-    const byKgId = searchEntitiesLocal(db, participant.mention, 5)
-      .find((e) => e.kg_entity_id === participant.entity_id);
-    if (byKgId) return byKgId;
-  }
-  const matches = searchEntitiesLocal(db, participant.mention, 5);
-  if (matches.length === 1) return matches[0];
-  return null;
+  return findEntityForParticipant(db, {
+    mention: participant.mention,
+    kg_entity_id: participant.entity_id ?? null,
+  });
 }
 
-/** 判断事件参与方是否就是目标公司（KG ID 相等，或名称与档案名/别名精确一致） */
+/**
+ * 判断事件参与方是否归属到目标公司。规则统一在 findEntityForParticipant
+ * （档案名 → 唯一别名 → KG ID），与事件写入、回链使用同一结论，保证公司档案与情报流一致。
+ */
 export function participantMatchesEntity(
   db: IntelligenceDatabase, participant: NormalizedParticipant, target: EntityRecord,
-  aliases: string[],
 ): boolean {
-  if (participant.entity_id && target.kg_entity_id && participant.entity_id === target.kg_entity_id) return true;
-  // ID 不同不能直接判否：上游同一家公司可能存在多个实体节点（线上实测隆基绿能有 ent_c202… 与 ent_6ebb… 两个 ID），
-  // 事件参与方引用的是另一个节点时，名称仍然一字不差，应按名称认定为本公司
-  const normalizedMention = participant.mention.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
-  if (!normalizedMention) return false;
-  const names = [target.canonical_name, ...aliases]
-    .map((n) => n.normalize("NFKC").toLowerCase().replace(/\s+/g, ""))
-    .filter(Boolean);
-  return names.includes(normalizedMention);
+  return findEntityForParticipant(db, {
+    mention: participant.mention,
+    kg_entity_id: participant.entity_id ?? null,
+  })?.id === target.id;
 }

@@ -6,7 +6,7 @@ import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { execSync } from "node:child_process";
 import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
-import { getEntity, getEntityAliases, listEventsForEntity } from "../../src/intelligence/db/repositories.js";
+import { getEntity, listEventsForEntity } from "../../src/intelligence/db/repositories.js";
 import { addWatch } from "../../src/intelligence/services/watchlist.js";
 import { syncDirectEntity } from "../../src/intelligence/services/event-sync.js";
 import { participantMatchesEntity, searchEntities, type EntitySearchResult } from "../../src/intelligence/kg/entity-resolver.js";
@@ -55,11 +55,24 @@ function normalizeName(s: string): string {
   return s.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
 }
 
-/** 优先选名称精确匹配且可订阅的候选；返回是否精确命中与是否歧义，供元数据记录 */
-function pickCandidate(result: EntitySearchResult, name: string): { candidate: EntityCandidate | null; exact: boolean } {
+/**
+ * 查询词同时是多家主体的别名时（线上实测"京东方"既是京东方A也是京东方能源科技的别名），
+ * 样本取上市公司，与用户在候选列表里的选择一致；选择记录在元数据里，不代表产品会自动选中它。
+ */
+const PREFERRED_CANDIDATES: Record<string, string> = { 京东方: "京东方A" };
+
+/** 优先选名称精确匹配且可订阅的候选；返回是否精确命中与是否人工指定，供元数据记录 */
+function pickCandidate(
+  result: EntitySearchResult, name: string,
+): { candidate: EntityCandidate | null; exact: boolean; alias: boolean; preferred: boolean } {
   const subscribable = result.candidates.filter((c) => c.subscribable);
+  const preferredName = PREFERRED_CANDIDATES[name];
+  const preferred = preferredName ? subscribable.find((c) => c.name === preferredName) : undefined;
+  if (preferred) return { candidate: preferred, exact: true, alias: false, preferred: true };
+  // 与服务端 isExactName 口径一致：档案名或别名与查询词完全一致都算精确命中（线上"特斯拉"节点档案名是子公司名、别名为特斯拉）
   const exact = subscribable.find((c) => normalizeName(c.name) === normalizeName(name));
-  return { candidate: exact ?? subscribable[0] ?? null, exact: !!exact };
+  const alias = exact ? undefined : subscribable.find((c) => c.aliases.some((a) => normalizeName(a) === normalizeName(name)));
+  return { candidate: exact ?? alias ?? subscribable[0] ?? null, exact: !!exact, alias: !!alias, preferred: false };
 }
 
 function toNormalized(p: EventParticipant): NormalizedParticipant {
@@ -91,6 +104,9 @@ async function main(): Promise<void> {
     feed_event_types: config.sync.feed_event_types,
     top_k: config.sync.top_k,
     initial_lookback_days: config.sync.initial_lookback_days,
+    window_days: config.sync.window_days,
+    max_calls_per_job: config.sync.max_calls_per_job,
+    expected_calls_per_company: config.sync.initial_lookback_days + 1,
     companies: [] as unknown[],
     totals: { events: 0, in_feed: 0, excluded_by_type: 0, excluded_by_match: 0, unresolved_companies: 0 },
   };
@@ -102,8 +118,11 @@ async function main(): Promise<void> {
       if (ONLY.length > 0 && !ONLY.includes(name)) continue;
       const entry: Record<string, unknown> = { name };
       const search = await searchEntities(ctx, name);
-      const { candidate, exact } = pickCandidate(search, name);
-      Object.assign(entry, { search_source: search.source, ambiguous: search.ambiguous, exact_name_match: exact });
+      const { candidate, exact, alias, preferred } = pickCandidate(search, name);
+      Object.assign(entry, {
+        search_source: search.source, ambiguous: search.ambiguous, exact_name_match: exact, alias_match: alias,
+        candidate_override: preferred || undefined, candidate_names: search.candidates.map((c) => c.name),
+      });
       if (!candidate) {
         Object.assign(entry, { status: "unresolved", message: search.message });
         totals.unresolved_companies += 1;
@@ -123,7 +142,6 @@ async function main(): Promise<void> {
       entry.canonical_name = entity.canonical_name;
 
       const outcome = await syncDirectEntity({ db, gateway, config }, entity, { initial: true });
-      const aliases = getEntityAliases(db, entity.id);
       const allowed = config.sync.feed_event_types ? new Set(config.sync.feed_event_types) : null;
       const events = listEventsForEntity(db, entity.id, 1000);
       const pushed = new Set(db.all<{ event_id: string }>(
@@ -133,7 +151,7 @@ async function main(): Promise<void> {
       let inFeed = 0; let byType = 0; let byMatch = 0;
       for (const event of events) {
         seq += 1;
-        const matching = event.participants.find((p) => participantMatchesEntity(db, toNormalized(p), entity, aliases));
+        const matching = event.participants.find((p) => participantMatchesEntity(db, toNormalized(p), entity));
         let decision = DECISION_IN_FEED;
         if (!pushed.has(event.ku_id)) {
           if (allowed && !allowed.has(event.event_type)) { decision = DECISION_BY_TYPE; byType += 1; }
