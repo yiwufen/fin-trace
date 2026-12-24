@@ -8,7 +8,7 @@
 
 ## 实施顺序
 
-- [ ] 在 `src/intelligence/db/` 验证 SQLite 驱动，覆盖 [package.json](../../package.json) 声明的 Node 20.19+、CI 的 Node 22 和 [生产镜像](../../Dockerfile) 的 Node 22 slim。验证生产依赖安装、非 root 用户、只读根文件系统、data 卷写入、重启读回和迁移失败恢复。（已完成：本机 Node 24.15 下建库、迁移 v1→v5、重启读回（v5 在 31 条事件的真实冒烟库上回填 `sort_at`，0 条解析失败）。未完成：Node 20 降级实测、生产容器非 root 与只读 rootfs 下写 data 卷的实测、迁移失败恢复演练。Node 22 由 PR 的 CI 覆盖，PR #44 已通过）
+- [ ] 在 `src/intelligence/db/` 验证 SQLite 驱动，覆盖 [package.json](../../package.json) 声明的 Node 20.19+、CI 的 Node 22 和 [生产镜像](../../Dockerfile) 的 Node 22 slim。验证生产依赖安装、非 root 用户、只读根文件系统、data 卷写入、重启读回和迁移失败恢复。（已完成：本机 Node 24.15 下建库、迁移 v1→v6、重启读回（v5 在 31 条事件的真实冒烟库上回填 `sort_at`，0 条解析失败；v5 → v6 在 6 关注 / 12 情报 / 35 事件的真实冒烟库上加 `display_name` 列，重开幂等）。未完成：Node 20 降级实测、生产容器非 root 与只读 rootfs 下写 data 卷的实测、迁移失败恢复演练。Node 22 由 PR 的 CI 覆盖，PR #44 已通过）
 - [x] 实现 `database.ts`、`migrations.ts`、`repositories.ts`。数据库位于 `data/intelligence.db`，启用外键，迁移按版本执行，写入使用短事务。测试使用独立临时库。新模块启动失败时保留原聊天服务并显示模块不可用。（配置关闭的降级路径已用真实进程验证；数据库打不开的分支未单独演练）
 - [x] 在 `kg/gateway.ts` 封装图谱调用，在 `kg/entity-resolver.ts` 实现实体识别。先查本地名称和别名，未命中时按配置发起受限 lookup。输入防抖，避免每个按键都调用 KG。（前端 350ms 防抖；搜索超时 20s、结果缓存 5 分钟；KG 未配置或失败时返回 degraded 提示，已实测）
 - [x] 在 `services/watchlist.ts` 实现增删查改、额度检查与初始化任务登记。写关注和登记任务同一事务完成，Phase 2 接管任务执行。缓存档案可直接使用。
@@ -22,7 +22,7 @@
 |---|---|
 | `entities` | 本地稳定 `id` 为主键。保存可选 `kg_entity_id`、`canonical_name`、`entity_type`、`resolution_status`、创建及更新时间。经核验的 KG ID 非空时唯一 |
 | `entity_aliases` | `entity_id, alias, normalized_alias`。同一实体的标准化别名去重，允许不同实体共用简称 |
-| `watchlists` | `user_id, entity_id, created_at, baseline_at, settings`。唯一键为用户和实体。基线由 Phase 2 确认。用户 ID 引用现有账号，服务层核对账号有效性 |
+| `watchlists` | `user_id, entity_id, display_name, created_at, baseline_at, settings`。唯一键为用户和实体。`display_name`（v6）是关注时搜索命中的名称，为空时显示档案名。基线由 Phase 2 确认。用户 ID 引用现有账号，服务层核对账号有效性 |
 | `sync_jobs` | `id, entity_id, type, status, attempts, run_after, lease_until, last_error`。同一实体、任务类型只允许一个待执行或运行中的任务 |
 
 实体识别状态为 `verified`、`ambiguous`、`unresolved`。用户从有明确身份的候选中选择，核验后才允许订阅。KG 以名称查询时再次核对返回参与方。名称相似、同名、相同别名都不足以合并两个实体。
@@ -34,10 +34,10 @@
 | 方法与路径 | 行为 |
 |---|---|
 | `GET /entities/search?q=...` | 返回候选 ID、名称、类型、别名、可关注状态。无结果、暂不可用和同名候选分别处理 |
-| `GET /entities/:id` | 返回有权查看的公司基础档案。事件、关系由后续阶段补齐 |
+| `GET /entities/:id` | 返回有权查看的公司基础档案，已关注时附带 `display_name`（没有则 null）。事件、关系由后续阶段补齐 |
 | `GET /entities/:id/status` | 返回初始化状态、最近成功时间和覆盖限制，未完成时不伪造更新时间 |
-| `GET /watchlist` | 返回当前用户关注的公司、个人设置和剩余名额 |
-| `POST /watchlist` | 请求体 `{ "entity_id": "..." }`。首次创建返回 201，重复返回已有结果且不占新名额。并发时在事务内复核上限 |
+| `GET /watchlist` | 返回当前用户关注的公司（含 `display_name`，为空时界面回退档案名）、个人设置和剩余名额 |
+| `POST /watchlist` | 请求体 `{ "entity_id": "...", "query": "可选，产生候选的搜索词" }`。`query` 与档案名或某个别名完全一致时记为显示名（档案名不足 10 字且已包含它时保留档案名，超过 40 字的别名不采用，其余不记）。首次创建返回 201，重复返回已有结果且不占新名额、不改已记的显示名。并发时在事务内复核上限 |
 | `PATCH /watchlist/:entityId` | 更新允许的提醒偏好，校验字段和权益 |
 | `DELETE /watchlist/:entityId` | 幂等取消。保留其他用户的关注和共享档案。无人需要时停止后续调度 |
 
@@ -50,7 +50,7 @@
 **交接记录（2026-12-24，分支 `feature/intelligence-v3`）**
 
 - **驱动与实测环境**　`node:sqlite`（Node ≥ 22.13）。本机 Node 24.15.0 实测通过；Node 22 由 CI 覆盖；生产镜像 `node:22-slim` 未在本机实测。Node 20 下模块自动降级为不可用（`available=false`），聊天不受影响，该分支未在 Node 20 运行时实测。
-- **迁移版本**　`PRAGMA user_version = 5`（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列；v5 为 `events` 增加 `sort_at`、为 `watchlists` 增加 `baseline_ms`，由 JS 回填，解析不了的事件时间留空、查询回退到 `first_seen_at`）。迁移只前进；回退方式是升级前备份 `data/intelligence.db`，旧版本不读取该文件。
-- **关注接口和样例**　`GET /entities/search?q=宁德时代` 返回 11 个候选，精确同名排首位且 `subscribable=true`；`POST /watchlist {entity_id}` 首次 201、重复返回已有记录；上限默认 10 家/人；`PATCH /watchlist/:id` 只接受 `notify_direct`、`notify_indirect`；`DELETE` 幂等，最后一位关注者取消后清掉待执行任务。
+- **迁移版本**　`PRAGMA user_version = 6`（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列；v5 为 `events` 增加 `sort_at`、为 `watchlists` 增加 `baseline_ms`，由 JS 回填，解析不了的事件时间留空、查询回退到 `first_seen_at`；v6 为 `watchlists` 增加 `display_name`，旧行为空、显示档案名）。迁移只前进；回退方式是升级前备份 `data/intelligence.db`，旧版本不读取该文件。
+- **关注接口和样例**　`GET /entities/search?q=宁德时代` 返回 11 个候选，精确同名排首位且 `subscribable=true`；`POST /watchlist {entity_id, query?}` 首次 201、重复返回已有记录；带 `query` 且与档案名或别名完全一致时记录显示名（真实数据：搜"特斯拉"关注后显示"特斯拉"，档案名为"特斯拉汽车销售服务（雄安）有限公司"；贵州茅台别名"茅台 / 贵州茅台酒股份有限公司"，搜"茅台"保留档案名"贵州茅台"；VOLVO 别名"Volvo / 沃尔沃"）；上限默认 10 家/人；`PATCH /watchlist/:id` 只接受 `notify_direct`、`notify_indirect`；`DELETE` 幂等，最后一位关注者取消后清掉待执行任务。
 - **待执行任务示例**　关注后同事务写入 `sync_jobs(direct, pending, run_after=关注时间)`；间接开启时对账补一条 `relation` 任务。同一实体、同一类型在 pending/running 状态下只允许一条。对账每 10 分钟一次，只剩禁用账号关注的公司会被清掉待执行任务。
 - **尚不支持的公司**　`resolution_status` 非 `verified` 的实体不能订阅；精确同名候选 ≥2 时要求用户先选择，不自动合并；没有 KG ID 的名称命中只作提示。

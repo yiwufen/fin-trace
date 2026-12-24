@@ -46,7 +46,7 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 | 层 | 位置 | 说明 |
 |---|---|---|
 | 服务端 | `src/intelligence/`（`kg/`、`db/`、`services/`、`jobs/`、`handler.ts`、`index.ts`、`config.ts`） | 账号路由 `requireUser` 之后接入，路径相对 `/api/account`：`intelligence/status`、`entities/search`、`entities/:id[/status\|events\|relations\|sync]`、`watchlist[/:id]`、`feed[/unread-count\|/read-all\|/:id\|/:id/evidence\|/:id/read\|/:id/save]`、`saved`；会话改名 `PATCH sessions/:id` |
-| 存储 | `src/intelligence/db/` | SQLite，迁移版本 5（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列；v5 为 `events` 增加 `sort_at`、为 `watchlists` 增加 `baseline_ms` 并回填，情报流与公司档案按事件时间倒序，未读基线按毫秒比较） |
+| 存储 | `src/intelligence/db/` | SQLite，迁移版本 6（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列；v5 为 `events` 增加 `sort_at`、为 `watchlists` 增加 `baseline_ms` 并回填，情报流与公司档案按事件时间倒序，未读基线按毫秒比较；v6 为 `watchlists` 增加 `display_name`，保存关注时搜索命中的名称） |
 | 前端 | `web/src/workspace/`、`web/src/intelligence/` | 路由 `/app`（情报）、`/app/watchlist`、`/app/saved`、`/app/settings`、`/app/company/:id`、`/app/intelligence/:id`、`/app/research[/:id]`（调查，UserApp 常驻隐藏，切页不打断运行中的探索） |
 | 引导 | `web/src/components/OnboardingPage.tsx`、`UserGate.tsx` | 模块可用时引导首步为"关注第一家公司" |
 | 脚本 | `scripts/intelligence/validate-kg.ts`、`build-review-sheet.ts`、`score-review.ts` | 线上 KG 只读验证（报告写入 `docs/intelligence/kg-validation-data.json`）、人工核验样本生成与评分（样本在 `review/`） |
@@ -61,23 +61,25 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 - 来源缺链接时，证据页与草稿明确写"无原文链接"，并给出来源名、上游文档 ID 与原文句；天级精度的事件只显示日期并标注是否为推断。
 - 调度对账每 10 分钟一次，只为至少有一个未禁用关注者的公司排队任务；只剩禁用账号关注的公司取消待执行任务。进程被强杀后，遗留任务在租约到期的下一个 tick 被新进程接手，重跑不重复入库。
 - 「立即同步」把排在以后的例行任务提前到现在并立即领取，对账与失败退避不会被提前。直接任务执行中或已到期待领取时 `sync_status.syncing=true`，关注页与档案页显示"同步中"、禁用按钮并以 5 秒轮询跟进到完成，进行中的提示随之清除。
+- 关注公司显示用户搜索命中的名称：搜索词与档案名或某个别名完全一致（忽略大小写与空白）时记为显示名，档案名不足 10 字且已包含它时保留档案名，超过 40 字的别名不采用，其余一律沿用档案名。关注列表、档案页、情报卡片、关联依据、证据页、设置页与调查草稿统一使用显示名，档案页在名称下方标注档案名；迁移前已关注的条目与从档案页直接关注的条目显示档案名。
+- 档案页的关联分两组：已核验的关系用箭头表示方向；未核验的关系只说明与本公司出现在同一事件，不给方向（方向本就由实体 ID 顺序决定），并注明不用于间接提醒。"数据范围"里的限制徽标不再与状态句重复。
 
 ## 验证记录（2026-12-25，本机 Node 24.15.0）
 
 | 项目 | 结果 |
 |---|---|
 | `npm run typecheck` | 通过 |
-| `npm test` | 全部通过（沙箱外执行）。情报四套件 23 + 27 + 14 + 14 项（core / sync / indirect / web），deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
-| `npm run build` | 通过。主包 572 kB、gzip 165 kB，Vite 提示超过 500 kB |
+| `npm test` | 全部通过（沙箱外执行）。情报四套件 24 + 27 + 14 + 16 项（core / sync / indirect / web），deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
+| `npm run build` | 通过。主包 573.80 kB、gzip 165.77 kB，Vite 提示超过 500 kB |
 | 进程强杀恢复 | 独立实例同步中途强杀，重启后租约到期的下一个 tick 重新领取并完成，15 条事件与 5 条情报与另一实例一致 |
 | 关闭模块 | 健康检查、注册、会话、A2A 均 200；`/me` 返回 `intelligence_enabled=false`；情报接口 503 |
 | 禁用账号 | 接口 401；对账后该公司待执行任务被清掉 |
-| 浏览器 | 桌面与 390px 走通关注、情报流、公司档案、证据、收藏、设置、调查草稿。本轮复检（1280px 与 390px）：v5 迁移后的真实冒烟库、事件时间倒序、合并卡片展开与证据、详情页关联记录、全部已读与只看未读空态、关注页候选排序与拦截提示、"同步中"徽标到完成自动切回；移动端详情页滚到底不再被操作栏遮挡 |
+| 浏览器 | 桌面与 390px 走通关注、情报流、公司档案、证据、收藏、设置、调查草稿。本轮复检（1280px 与 390px）：v5 迁移后的真实冒烟库、事件时间倒序、合并卡片展开与证据、详情页关联记录、全部已读与只看未读空态、关注页候选排序与拦截提示、"同步中"徽标到完成自动切回、关注公司显示名（真实 KG 搜"特斯拉"后关注：档案页头部、关注列表、情报卡片与关联依据均显示"特斯拉"，档案页标注档案名；从档案页直接关注宁德时代仍显示档案名）、档案页"数据范围"不再重复同一句限制、未核验关系单独分组且不显示方向；移动端详情页滚到底不再被操作栏遮挡 |
 | 线上复核修复 | KG 多日区间召回下降、参与方 ID 错挂、单日瞬时失败三项问题已修；冻结样本 358 → 596 条、进情报流 245 → 374，20/20 家公司有事件。见 [validation-report.md](./validation-report.md) 第 2 节 |
-| 迁移与真实同步 | v4 库（31 条事件）用新构建启动后 `user_version=5`，`sort_at` 全部回填、0 条解析失败；「立即同步」修复后真实 KG 12 秒完成 `partial → ready`，`limits=[]`，新事件进入情报流且此前已读保持 |
+| 迁移与真实同步 | v4 库（31 条事件）用新构建启动后 `user_version=5`，`sort_at` 全部回填、0 条解析失败；「立即同步」修复后真实 KG 12 秒完成 `partial → ready`，`limits=[]`，新事件进入情报流且此前已读保持；v5 库（6 关注 / 12 情报 / 35 事件）用新构建启动后 `user_version=6`、`display_name` 列已加、数据保留，重开幂等。真实 KG 上特斯拉首次同步按天窗口用完 40 次预算后为 `partial`（50 条事件，覆盖到 12-09），退避 5 分钟后由调度器自动补查到 `ready`（74 条事件，覆盖到 12-24），期间档案页显示"部分覆盖"与补查说明 |
 | 接口冒烟 | 注册 → 关注 → 同步 → 情报流 → 证据 → 已读 → 收藏 → 公司档案 → 第二账号隔离 → 取消再关注，在新构建上全部符合预期：未登录 401、跨账号证据 404、注册 201、其余 200，无服务端错误日志 |
 | 前端 lint | `npm run lint`（`web/`）56 项存量：17 `set-state-in-effect`、24 `no-unused-vars`、12 `exhaustive-deps`、2 `react-refresh`、1 `no-useless-assignment`；无 `rules-of-hooks` 违规，本轮未处理 |
-| CI（PR #44，Node 22） | `7c420ba`：typecheck、单元测试、OCI 镜像构建、Trivy 扫描全部通过；plugin-verify 通过。`9f6ceae` 的 CI 在 push 后确认 |
+| CI（PR #44，Node 22） | `35ca1cc`：CI（typecheck、单元测试、OCI 镜像构建、Trivy 扫描）与 plugin-verify 均通过。`57b463b` 的 CI 在 push 后确认 |
 
 未验证：Node 20 降级与生产容器、负载与 P95、预算模拟、人工标注、试用指标、分享页与管理后台的逐页回归、断线状态。逐项见 [validation-report.md](./validation-report.md)。
 
