@@ -272,6 +272,47 @@ await test("查询失败保留旧数据且不推进覆盖边界", async () => {
   assert.equal(countEventsForEntity(db, entity.id) > 0, true, "旧数据必须保留");
 });
 
+/** 按调用序号决定失败的假网关；成功的调用返回一条本公司事件，事件时间取窗口日期 */
+class FlakyGateway implements KgGatewayLike {
+  calls = 0;
+  constructor(private readonly failAt: (index: number) => boolean, private readonly mention: string) {}
+  async call(tool: McpToolName, args: ToolInput, _timeout: number): Promise<KgCallOutcome> {
+    this.calls += 1;
+    if (this.failAt(this.calls)) return { result: failure(`第 ${this.calls} 次调用失败`), attempts: 3, durationMs: 1, timedOut: false };
+    const range = typeof args.time_range === "string" ? args.time_range : "";
+    const unit = ku(`ku_flaky_${this.calls}`, `${this.mention}事件 ${range}`, [{ mention: this.mention, entity_id: "kg_flaky" }], { time: range.slice(0, 10) || "2026-12-20" });
+    return { result: success([unit]), attempts: 1, durationMs: 1, timedOut: false };
+  }
+  async close(): Promise<void> {}
+}
+
+await test("单个区间查询失败不中断整批：其余日期照常入库、标记 partial 且不推进覆盖", async () => {
+  const flakyDb = await openIntelligenceDatabase(":memory:");
+  const flakyEntity = ensureEntity(flakyDb, { kg_entity_id: "kg_flaky", canonical_name: "容错公司" }, now);
+  const gateway = new FlakyGateway((index) => index === 5, "容错公司");
+  const outcome = await syncDirectEntity({ db: flakyDb, gateway, config, now: () => now }, flakyEntity, { initial: true });
+  assert.equal(outcome.calls, 31, "失败后继续查询其余日期");
+  assert.equal(outcome.status, "partial");
+  assert.equal(countEventsForEntity(flakyDb, flakyEntity.id), 30, "30 个成功窗口各一条事件入库");
+  assert.ok(outcome.limitations.some((l) => l.includes("查询失败")), "限制原因记录失败的日期");
+  const state = getSyncState(flakyDb, flakyEntity.id);
+  assert.equal(state?.coverage_to, null, "有失败窗口时不推进覆盖边界");
+  assert.equal(state?.last_success_at, null, "有失败窗口时不记成功");
+  flakyDb.close();
+});
+
+await test("连续 3 个区间查询失败视为图谱不可用：停止本批，不多耗调用", async () => {
+  const downDb = await openIntelligenceDatabase(":memory:");
+  const downEntity = ensureEntity(downDb, { kg_entity_id: "kg_down", canonical_name: "宕机公司" }, now);
+  const gateway = new FlakyGateway((index) => index >= 4, "宕机公司");
+  const outcome = await syncDirectEntity({ db: downDb, gateway, config, now: () => now }, downEntity, { initial: true });
+  assert.equal(outcome.calls, 6, "前 3 次成功，第 4～6 次失败后停止");
+  assert.equal(outcome.status, "partial");
+  assert.equal(countEventsForEntity(downDb, downEntity.id), 3, "失败前的窗口已入库");
+  assert.ok(outcome.limitations.some((l) => l.includes("连续 3 个区间")), "写明剩余区间未查询");
+  downDb.close();
+});
+
 await test("首次同步完成补齐待定基线", async () => {
   const pending = ensureEntity(db, { kg_entity_id: "kg_base", canonical_name: "基线公司" }, now);
   const cfg = { ...config, limits: { ...config.limits, watchlist_per_user: 10 } };

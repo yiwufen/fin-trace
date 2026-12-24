@@ -18,6 +18,11 @@ const WEEK_MS = 7 * DAY_MS;
 const MAX_SPLIT_DEPTH = 12;
 /** 首次同步按公司档案补齐情报时最多处理的事件数 */
 const BACKFILL_LIMIT = 1000;
+/**
+ * 连续多少个窗口查询失败后停止本批。按天窗口后单次同步有 31 次调用，一天瞬时失败不该丢掉整个区间；
+ * 连续失败视为 KG 不可用，停止以免每次失败都等满 request_timeout_ms
+ */
+const MAX_CONSECUTIVE_WINDOW_FAILURES = 3;
 
 export interface SyncDeps {
   db: IntelligenceDatabase;
@@ -276,15 +281,22 @@ export async function syncDirectEntity(
   const collected: NormalizedUnit[] = [];
   let failed = false;
   let errorMessage: string | undefined;
-  for (const win of windows) {
+  let consecutiveFailures = 0;
+  for (const [index, win] of windows.entries()) {
     try {
       const units = await fetchWindow(entity, win, state);
       collected.push(...units);
+      consecutiveFailures = 0;
     } catch (err) {
       failed = true;
       errorMessage = err instanceof Error ? err.message : String(err);
-      limitations.add(`区间 ${win.start} 至 ${win.end} 查询失败`);
-      break;
+      limitations.add(`区间 ${win.start} 至 ${win.end} 查询失败：${errorMessage.slice(0, 120)}`);
+      consecutiveFailures += 1;
+      // 失败的日期记入限制原因，继续查其余日期；连续失败则视为 KG 不可用，停止本批
+      if (consecutiveFailures >= MAX_CONSECUTIVE_WINDOW_FAILURES) {
+        limitations.add(`连续 ${consecutiveFailures} 个区间查询失败，剩余 ${windows.length - index - 1} 个区间未查询`);
+        break;
+      }
     }
   }
 

@@ -117,7 +117,13 @@ async function main(): Promise<void> {
     for (const name of COMPANIES) {
       if (ONLY.length > 0 && !ONLY.includes(name)) continue;
       const entry: Record<string, unknown> = { name };
-      const search = await searchEntities(ctx, name);
+      // lookup 长尾明显（P90 14s），瞬时超时不该让一家公司从冻结样本里缺席：失败最多再试 2 次
+      let search = await searchEntities(ctx, name);
+      for (let attempt = 2; attempt <= 3 && search.candidates.length === 0; attempt += 1) {
+        console.log(`[company] ${name} 第 ${attempt - 1} 次搜索失败（${search.message}），重试`);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        search = await searchEntities(ctx, name);
+      }
       const { candidate, exact, alias, preferred } = pickCandidate(search, name);
       Object.assign(entry, {
         search_source: search.source, ambiguous: search.ambiguous, exact_name_match: exact, alias_match: alias,
@@ -141,7 +147,19 @@ async function main(): Promise<void> {
       entry.kg_entity_id = entity.kg_entity_id;
       entry.canonical_name = entity.canonical_name;
 
-      const outcome = await syncDirectEntity({ db, gateway, config }, entity, { initial: true });
+      let outcome = await syncDirectEntity({ db, gateway, config }, entity, { initial: true });
+      let totalCalls = outcome.calls;
+      let syncAttempts = 1;
+      const firstAttemptLimitations = [...outcome.limitations];
+      // 产品对查询失败的同步会退避后重跑（首次同步没有 last_success_at，重跑仍是完整回查）；脚本立即重跑，最多 3 次
+      while (syncAttempts < 3 && (outcome.status === "partial" || outcome.status === "failed")
+        && outcome.limitations.some((l) => l.includes("查询失败"))) {
+        syncAttempts += 1;
+        console.log(`[company] ${name} 第 ${syncAttempts - 1} 次同步有区间查询失败（${outcome.status}），按产品重试逻辑重跑`);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        outcome = await syncDirectEntity({ db, gateway, config }, entity, { initial: true });
+        totalCalls += outcome.calls;
+      }
       const allowed = config.sync.feed_event_types ? new Set(config.sync.feed_event_types) : null;
       const events = listEventsForEntity(db, entity.id, 1000);
       const pushed = new Set(db.all<{ event_id: string }>(
@@ -165,12 +183,13 @@ async function main(): Promise<void> {
         ]);
       }
       Object.assign(entry, {
-        status: "ok", sync_status: outcome.status, calls: outcome.calls, truncated: outcome.truncated,
+        status: "ok", sync_status: outcome.status, calls: totalCalls, sync_attempts: syncAttempts,
+        first_attempt_limitations: syncAttempts > 1 ? firstAttemptLimitations : undefined, truncated: outcome.truncated,
         limitations: outcome.limitations, events: events.length, in_feed: inFeed, excluded_by_type: byType, excluded_by_match: byMatch,
       });
       totals.events += events.length; totals.in_feed += inFeed; totals.excluded_by_type += byType; totals.excluded_by_match += byMatch;
       (meta.companies as unknown[]).push(entry);
-      console.log(`[company] ${name} events=${events.length} in_feed=${inFeed} by_type=${byType} by_match=${byMatch} calls=${outcome.calls} ${outcome.status}`);
+      console.log(`[company] ${name} events=${events.length} in_feed=${inFeed} by_type=${byType} by_match=${byMatch} calls=${totalCalls} ${outcome.status}${syncAttempts > 1 ? ` attempts=${syncAttempts}` : ""}`);
     }
   } finally {
     await gateway.close();
