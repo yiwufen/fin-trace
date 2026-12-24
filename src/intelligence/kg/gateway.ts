@@ -2,6 +2,7 @@
 // 每个同步批次建立独立连接并在结束时关闭，避免后台任务的降级状态影响聊天
 
 import { KgMcpClient } from "../../agent/mcp-client.js";
+import type { McpServerConfig } from "../../agent/config.js";
 import type { McpToolName, ToolResult } from "../../agent/state.js";
 import type { ToolInput } from "../../agent/tools.js";
 
@@ -42,7 +43,8 @@ export class IntelligenceKgGateway {
   private connecting: Promise<void> | null = null;
   readonly budget: KgBudget;
 
-  constructor(budgetPerHour?: number, sharedBudget?: KgBudget) {
+  /** clientConfig 用于脚本覆盖地址（如 --url）；运行时不传，沿用 config.json */
+  constructor(budgetPerHour?: number, sharedBudget?: KgBudget, private readonly clientConfig?: McpServerConfig) {
     this.budget = sharedBudget ?? new KgBudget(budgetPerHour ?? 120);
   }
 
@@ -50,7 +52,7 @@ export class IntelligenceKgGateway {
     if (this.client) return this.client;
     if (!this.connecting) {
       this.connecting = (async () => {
-        const client = new KgMcpClient();
+        const client = new KgMcpClient(this.clientConfig);
         await client.connect();
         this.client = client;
       })().finally(() => {
