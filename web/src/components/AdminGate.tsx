@@ -1,8 +1,10 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { login, checkAuth } from "../api";
 
 interface Props {
   children: React.ReactNode;
+  /** 门禁放行时调用（已有有效 Cookie 或刚登录成功）。受保护的数据应在此之后再加载 */
+  onOpen?: () => void;
 }
 
 type GateState = "checking" | "required" | "open" | "error";
@@ -16,8 +18,14 @@ type GateState = "checking" | "required" | "open" | "error";
  * 但仍加一层 .catch 兜底，并在请求失败（status.error）或极端异常时
  * 切换到 error 态，展示"无法连接服务器"+重试按钮，避免永久卡在"验证访问权限..."。
  */
-export function AdminGate({ children }: Props) {
+export function AdminGate({ children, onOpen }: Props) {
   const [state, setState] = useState<GateState>("checking");
+  const onOpenRef = useRef(onOpen);
+  useEffect(() => { onOpenRef.current = onOpen; }, [onOpen]);
+  // 进入 open 态时通知一次：登录前发出的请求会 401，父组件据此丢弃过期的失效标记并加载数据
+  useEffect(() => {
+    if (state === "open") onOpenRef.current?.();
+  }, [state]);
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [retryKey, setRetryKey] = useState(0);
