@@ -811,6 +811,18 @@ export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: s
      ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
     userId, itemId, now,
   );
+  // 同一事件会为每家关注公司各生成一条情报：读过其中一条，该用户关注的其余条目也视为已读，避免未读数虚高。
+  // 只写 read_at，不动已有的收藏状态
+  db.run(
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at)
+     SELECT ?, sibling.id, ?, NULL
+     FROM intelligence_items sibling
+     JOIN intelligence_items origin ON origin.id = ? AND origin.event_id = sibling.event_id
+     JOIN watchlists w ON w.entity_id = sibling.target_entity_id AND w.user_id = ?
+     WHERE sibling.id != ?
+     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
+    userId, now, itemId, userId, itemId,
+  );
 }
 
 export function setItemSaved(db: IntelligenceDatabase, userId: string, itemId: string, saved: boolean, now = Date.now()): void {

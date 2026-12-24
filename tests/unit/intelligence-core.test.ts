@@ -132,6 +132,41 @@ await test("初始化完成后补齐待定基线", () => {
   assert.ok(after?.baseline_at);
 });
 
+await test("同一事件涉及两家关注公司：读过一条后另一条也计为已读，收藏不受影响", async () => {
+  const shareDb = await openIntelligenceDatabase(":memory:");
+  const a = ensureEntity(shareDb, { kg_entity_id: "kg_share_a", canonical_name: "共享甲公司" }, now);
+  const b = ensureEntity(shareDb, { kg_entity_id: "kg_share_b", canonical_name: "共享乙公司" }, now);
+  addWatch(shareDb, "user_share", a.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  addWatch(shareDb, "user_share", b.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  upsertEvent(shareDb, {
+    ku_id: "ku_share_1", event_type: "strategic_cooperation", summary: "甲公司与乙公司签署合作协议",
+    description: "甲公司与乙公司签署合作协议", event_time: "2026-12-20", published_at: "2026-12-21",
+    cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now + 1000);
+  const base = {
+    event_id: "ku_share_1", kind: "direct" as const, title: "甲公司与乙公司签署合作协议", summary: "甲公司与乙公司签署合作协议",
+    impact_status: "unknown" as const,
+  };
+  const itemA = upsertIntelligenceItem(shareDb, { ...base, target_entity_id: a.id, relevance_reason: "事件参与方包含「共享甲公司」" }, now + 2000);
+  const itemB = upsertIntelligenceItem(shareDb, { ...base, target_entity_id: b.id, relevance_reason: "事件参与方包含「共享乙公司」" }, now + 3000);
+  const feed = getFeed(shareDb, "user_share", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in feed);
+  assert.equal(feed.response.items.length, 2, "两家公司各一条情报（卡片合并是待办）");
+  assert.equal(getUnreadCount(shareDb, "user_share"), 2);
+  assert.equal(setSaved(shareDb, "user_share", itemB.id, true, now + 4000), true);
+  assert.equal(markRead(shareDb, "user_share", itemA.id, now + 5000), true);
+  assert.equal(getUnreadCount(shareDb, "user_share"), 0, "读过一条后另一条不再计为未读");
+  const stateB = shareDb.get<{ read_at: number | null; saved_at: number | null }>(
+    "SELECT read_at, saved_at FROM user_item_states WHERE user_id = ? AND item_id = ?", "user_share", itemB.id,
+  );
+  assert.equal(stateB?.read_at, now + 5000, "兄弟条目写入同一已读时间");
+  assert.equal(stateB?.saved_at, now + 4000, "同步已读不改动收藏状态");
+  const saved = getSaved(shareDb, "user_share", null, 20);
+  assert.ok(!("error" in saved));
+  assert.equal(saved.items.length, 1, "收藏不被同步到兄弟条目");
+  shareDb.close();
+});
+
 await test("情报未读、已读、收藏与证据授权", () => {
   upsertEvent(db, {
     ku_id: "ku_test_1", event_type: "sanction", summary: "测试公司受到处罚",
