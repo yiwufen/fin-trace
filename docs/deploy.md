@@ -193,6 +193,7 @@ ssh deployer@182.61.1.77 'docker network inspect edge-net'
 - **优雅退出**：应用处理 `SIGTERM`/`SIGINT`，排空空闲连接；SSE 最多保留 15s，compose `stop_grace_period: 30s`
 - **健康检查**：独立 `/api/health`（无需 admin token），返回 `status/version/uptime`；容器 HEALTHCHECK 优先用它，旧镜像回退 `/`
 - **情报模块不在健康检查内**：`/api/health` 通过不代表 V3.0 情报模块可用。发版后看一眼日志：`docker logs fin-trace 2>&1 | grep 情报模块`，应出现"情报模块已启动"；出现"情报模块启动失败，已降级"时聊天不受影响，但页面加载后不显示情报入口，优先检查 `data/` 卷是否对 uid 1000 可写；出现"情报模块已按配置关闭"说明 `intelligence.enabled=false`
+- **情报模块的配置与开关**：`config.json` 没有 `intelligence` 节时使用代码默认值（与 `config.example.json` 逐键一致，有测试锁定），默认开启。开关是全局的，没有账号白名单，发版后对所有账号生效。`intelligence.enabled=false` 关闭整个模块并回退为原聊天界面，`intelligence.indirect_enabled=false` 只关间接提醒；改完 `config.json` 执行 `docker compose restart fin-trace` 生效。回退到不含本模块的旧版本前，先按"数据备份"做一致性备份；旧版本不读取 `intelligence.db`，文件留在原地即可
 - **运行时**：`node:22-slim`（Node 22 LTS）；`npm ci --omit=dev`，不回退 `npm install`；装完依赖后**移除 npm / corepack 及其捆绑 node_modules**（运行时只需 `node`，镜像更小，且 Trivy 不再扫到基础镜像自带 npm 的漏洞）
 
 ## 数据备份

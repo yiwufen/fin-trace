@@ -34,7 +34,7 @@
 | 图谱 | 复用 [KgMcpClient](../../src/agent/mcp-client.ts) 和 [五工具契约](../../design-docs/tools.md)。保持单次单语义跳，不改 Agent Loop，不将定时任务伪装成聊天 |
 | 持久化 | `data/intelligence.db` 保存新模块数据，沿用现有 data 卷。现有用户、会话、设置继续使用原存储。驱动为 Node 内置 `node:sqlite`，需 Node ≥ 22.13（生产镜像 `node:22-slim` 满足）；Node 22 会输出一条 ExperimentalWarning，Node 20 下模块自动降级为不可用、聊天不受影响 |
 | 前端 | 在 `web/src/workspace/` 组织导航，`web/src/intelligence/` 放页面、组件及数据模型。复用 [V2 工作台](../research-workbench-v2.md) 和账号请求封装 |
-| 配置 | `config.json` 增加可选 `intelligence` 节并同步示例。总开关 `enabled`、间接提醒 `indirect_enabled` 缺省均为 true；启动失败只降级本模块，原聊天入口始终保留。KG 地址与密钥沿用现有配置读取逻辑 |
+| 配置 | `config.json` 增加可选 `intelligence` 节并同步示例（示例与代码默认值由 core 用例锁定逐键一致）。总开关 `enabled`、间接提醒 `indirect_enabled` 缺省均为 true；启动失败只降级本模块，原聊天入口始终保留。KG 地址与密钥沿用现有配置读取逻辑 |
 | 权益 | 服务端统一读取关注数量、关联数、同步频率、间接提醒与摘要权限。共享抓取按所需最快频率合并，按用户权限和可见时间投递。深度调查沿用原额度，浏览、收藏、生成草稿不扣次 |
 | 可信度 | 事实、关系、可能影响分别呈现。KU ID 可定位记录，来源缺失时明确显示。未检索到记录不能推断无风险，部分覆盖不能显示为完整同步 |
 | 数据边界 | 先确认缓存、跨用户复用和展示范围。只在同一授权范围共享事件与关系，个人关注、已读、收藏和研究内容按账号隔离。未确认可共享的数据留在隔离测试环境 |
@@ -69,7 +69,7 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 | 项目 | 结果 |
 |---|---|
 | `npm run typecheck` | 通过 |
-| `npm test` | 全部通过（沙箱外执行）。情报四套件 24 + 27 + 14 + 16 项（core / sync / indirect / web），deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
+| `npm test` | 全部通过（沙箱外执行）。情报四套件 25 + 27 + 14 + 16 项（core / sync / indirect / web），deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
 | `npm run build` | 通过。主包 573.80 kB、gzip 165.77 kB，Vite 提示超过 500 kB |
 | 进程强杀恢复 | 独立实例同步中途强杀，重启后租约到期的下一个 tick 重新领取并完成，15 条事件与 5 条情报与另一实例一致 |
 | 关闭模块 | 健康检查、注册、会话、A2A 均 200；`/me` 返回 `intelligence_enabled=false`；情报接口 503；`/app` 回退为原聊天界面（账号、剩余次数、会话列表、输入框，无情报导航），`/onboarding` 首步为原"装到桌面"引导，1280px 目检布局正常 |
@@ -81,9 +81,13 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 | 容器演练 | 官方 `node:22-slim`（22.24.0）加当前构建产物与冒烟库副本，按生产 compose 同样的只读 rootfs、uid 1000、`--cap-drop ALL`、`--security-opt no-new-privileges:true`、内存 / CPU / PID 限制启动：情报模块启动、健康检查 200、未登录 401、登录后关注列表 / 情报流 / 未读数正常，「立即同步」在容器内对真实 KG 完成并写入卷内数据库，重启后 20 秒恢复健康且数据保留。不是 CI 产出的镜像层，未经过 Caddy 与 `edge-net`，详见 [validation-report.md](./validation-report.md) 第 7 节 |
 | 管理后台与分享页回归 | 模块关闭的独立实例（冒烟库副本，1280px）：`/admin` 令牌门禁放行后加载会话列表；用户管理（注册设置、邀请码、用户列表）、设置（LLM 与 KG 配置读取正常，密钥字段掩码）、分享面板（为已有会话创建分享链接）均正常；访客页 `/s/<token>` 正常渲染（空会话显示空态与输入框），不存在的令牌显示"链接已失效 / 链接无效或已禁用"。未覆盖重置密码、禁用账号、归档、删除链接等写操作 |
 | 前端 lint | `npm run lint`（`web/`）56 项存量：17 `set-state-in-effect`、24 `no-unused-vars`、12 `exhaustive-deps`、2 `react-refresh`、1 `no-useless-assignment`；无 `rules-of-hooks` 违规，本轮未处理 |
-| CI（PR #44，Node 22） | `35ca1cc`：CI（typecheck、单元测试、OCI 镜像构建、Trivy 扫描）与 plugin-verify 均通过。`57b463b` 与 `be8b6fe`：CI 通过；两次提交不涉及插件路径，plugin-verify 未触发。`55bf14d`（纯文档）：CI 与 plugin-verify 均通过 |
+| CI（PR #44，Node 22） | `35ca1cc`：CI（typecheck、单元测试、OCI 镜像构建、Trivy 扫描）与 plugin-verify 均通过。`57b463b` 与 `be8b6fe`：CI 通过；两次提交不涉及插件路径，plugin-verify 未触发。`55bf14d`、`780acfe`（纯文档）与 `ce650dd`（含 `d2b2f09` 的示例配置修复与版本号 3.0.0）：CI 与 plugin-verify 均通过 |
 
 未验证：Node 20 降级、CI 镜像整体启动（发版后在服务器确认日志出现"情报模块已启动"）、容器负载与 P95、预算模拟、人工标注、试用指标、断线状态。逐项见 [validation-report.md](./validation-report.md)。
+
+## 发版
+
+版本号已在 PR #44 改为 3.0.0（`ce650dd`），合并后在 main 上打 `v3.0.0`，流程与以往一致，见[部署指南](../deploy.md)。现有 `config.json` 没有 `intelligence` 节时使用代码默认值，模块默认开启；开关是全局的，没有账号白名单，发版后对所有账号生效。需要先控制范围时，发版前在 `config.json` 设 `intelligence.enabled=false`，试用范围确定后再打开并重启容器（打开后所有账号可见）。
 
 ## 每阶段如何交接
 

@@ -1,6 +1,6 @@
 # V3.0 个性化情报 · 验证报告
 
-> 代码 `feature/intelligence-v3` @ `57b463b`（PR #44）· 2026-12-24～25 · 本机 Windows、Node 24.15.0、npm 11.16.0；CI 为 Node 22  
+> 代码 `feature/intelligence-v3` @ `ce650dd`（PR #44）· 2026-12-24～25 · 本机 Windows、Node 24.15.0、npm 11.16.0；CI 为 Node 22  
 > 对应 [Phase 5 验收计划](./phase-5-validation.md)。每项结论只对已查版本与范围有效；修复后受影响项已重测，见第 2 节。
 
 ## 结论
@@ -16,7 +16,7 @@
 
 ## 1. 确定性回归（T01～T18）
 
-默认测试不联网。情报四套件：`intelligence-core` 24 项、`intelligence-sync` 27 项、`intelligence-indirect` 14 项、`intelligence-web` 16 项，全部通过；`npm test` 其余套件通过（沙箱外执行，deploy-script 13 项）。
+默认测试不联网。情报四套件：`intelligence-core` 25 项、`intelligence-sync` 27 项、`intelligence-indirect` 14 项、`intelligence-web` 16 项，全部通过；`npm test` 其余套件通过（沙箱外执行，deploy-script 13 项）。
 
 | 编号 | 结果 | 证据（测试文件 · 用例名） |
 |---|---|---|
@@ -62,6 +62,7 @@
 | 档案页"数据范围"同一句限制出现两次（预算用完时 message 与 limits 是同一句） | 真实同步后目检 | `limitsWithoutStatusLine`：状态句里已写明的限制不再作为徽标重复 | web 用例；真实数据复验只出现一次；`57b463b` |
 | "已核验关联 (0)"下面列着 3 条"未核验"关系，并带着由实体 ID 顺序决定的箭头方向 | 同上 | 已核验的关系用箭头；未核验的单独分组、只说明同场出现，不给方向并注明不用于间接提醒；关系卡片里本公司用显示名 | 1280px 与 390px 目检；`57b463b` |
 | Windows 上 `npm test` 约一半概率在清理临时目录时 EPERM，后续套件不再执行 | 本机多次运行 | 删除挂起状态会对已删目录误报 EPERM；清理改为重试后只告警，不让已通过的断言变成失败 | 之后 `npm test` 完整通过；`6e856e6` 及后续提交 |
+| `config.example.json` 的情报参数落后于代码默认值：`max_calls_per_job` 16（默认 40）、`budget_per_hour` 120（默认 600）、缺 `window_days` | 发版前逐键对照示例与默认值：线上复核调参时只改了代码 | 示例改为与默认值逐键一致；新增用例锁定，以后调参不同步示例会直接失败 | core · config.example.json 的 intelligence 节与代码默认值逐键一致…：修复前失败并报出这三处，修复后通过；`d2b2f09` |
 
 修复前后同一脚本、同一公司列表的结果（事件数 / 进情报流数）：
 
@@ -136,7 +137,7 @@
 | 命令 | 结果 |
 |---|---|
 | `npm run typecheck` | 通过 |
-| `npm test` | 全部通过（情报 24 + 27 + 14 + 16）；需在沙箱外执行，`deploy-script` 依赖 Git bash |
+| `npm test` | 全部通过（情报 25 + 27 + 14 + 16）；需在沙箱外执行，`deploy-script` 依赖 Git bash |
 | `npm run build` | 通过，主包 573.80 kB、gzip 165.77 kB |
 | `npx tsx scripts/intelligence/build-review-sheet.ts --url https://kg.yiyiyiwufeng.cn/mcp` | 20 家 596 条，620 次调用，`script_commit=6e856e6`；其后 `1cae4f2` 只改调度退避与限制文案，样本脚本的识别 → 关注 → 同步路径未变 |
 | `npx tsx .tmp-visual/probe-link.ts "京东,贵州茅台"` | 修复后归属复验：linked = nameMatched（26 / 24） |
