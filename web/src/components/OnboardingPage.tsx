@@ -16,13 +16,23 @@ export function OnboardingPage() {
   const [step, setStep] = useState(0);
   const [userId, setUserId] = useState<string | null>(null);
   const [intelligenceOn, setIntelligenceOn] = useState(false);
+  // 等 /me 返回后再渲染步骤：intelligenceOn 会改变步骤数量与文案，
+  // 慢网络下若先渲染，用户已点"下一步"时当前屏会被替换。
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
+    // /me 长时间不返回时按"模块未开启"继续，不让引导页卡住
+    const fallback = window.setTimeout(() => setReady(true), 1500);
     getMe().then((me) => {
       if (!me) return;
       setUserId(me.user.id);
       if (me.intelligence_enabled === true) setIntelligenceOn(true);
-    }).catch(() => { /* 未登录直接访问：按无账号处理 */ });
+    }).catch(() => { /* 未登录直接访问：按无账号处理 */ })
+      .finally(() => {
+        window.clearTimeout(fallback);
+        setReady(true);
+      });
+    return () => window.clearTimeout(fallback);
   }, []);
 
   const finish = useCallback(() => {
@@ -65,7 +75,10 @@ export function OnboardingPage() {
           <li>· "芯片管制对英伟达供应链的影响"</li>
           <li>· "某某公司的上下游集中度风险"</li>
         </ul>
-        <p className="mt-2 text-xs text-gray-400">Agent 会在金融知识图谱上多跳推理，每一步都有据可查。一次探索通常需要 3-10 分钟。从情报页点"深入调查"会先预填草稿，确认发送才开始。</p>
+        <p className="mt-2 text-xs text-gray-400">
+          Agent 会在金融知识图谱上多跳推理，每一步都有据可查。一次探索通常需要 3-10 分钟。
+          {intelligenceOn ? "从情报页点“深入调查”会先预填草稿，确认发送才开始。" : ""}
+        </p>
       </>
     ),
   };
@@ -80,7 +93,7 @@ export function OnboardingPage() {
     desc: (
       <>
         <p>每次发送调查消息消耗 <strong>1 次</strong>额度（跨会话累计）。</p>
-        <p className="mt-2">浏览情报、查看证据、收藏和生成草稿不扣次数。</p>
+        {intelligenceOn && <p className="mt-2">浏览情报、查看证据、收藏和生成草稿不扣次数。</p>}
         <p className="mt-2 text-xs text-gray-400">注：探索过程中锁屏或切后台不影响结果——回来会自动恢复进度，不会丢失。</p>
       </>
     ),
@@ -93,6 +106,8 @@ export function OnboardingPage() {
   const current = steps[step];
   const isLast = step === steps.length - 1;
   const isFollow = current === "follow";
+
+  if (!ready) return <div className="h-dvh bg-gray-50" />;
 
   return (
     <div className="h-dvh flex items-center justify-center bg-gray-50 px-4 py-6">
