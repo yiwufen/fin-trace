@@ -1,6 +1,6 @@
 // 展示用格式化与标签 — 不生成任何后端未提供的事实
 import type {
-  EvidenceResponse, EventRecord, FeedItem, ImpactStatus, IntelligenceKind, RelationRecord, RelationVerification,
+  EvidenceResponse, EventRecord, FeedCoverage, FeedItem, ImpactStatus, IntelligenceKind, RelationRecord, RelationVerification,
   SyncStatus, SyncStatusKind,
 } from "./types";
 
@@ -77,6 +77,14 @@ export function syncStatusPresentation(status: SyncStatusKind | null | undefined
     default:
       return { label: "尚未同步", tone: "gray", hint: "" };
   }
+}
+
+/** 徽标用：同步进行中时优先显示「同步中」（带预期时长），否则按 status */
+export function syncBadgePresentation(status: SyncStatus | null | undefined): StatusPresentation {
+  if (status?.syncing) {
+    return { label: "同步中", tone: "blue", hint: "正在拉取最新事件，通常十几秒；首次建档需要几分钟" };
+  }
+  return syncStatusPresentation(status?.status);
 }
 
 /** 状态徽标之外的补充说明（上次成功时间、覆盖范围、错误信息）；标签由 Badge 呈现，这里不再重复。lastSuccess=false 用于页面已单独展示"最近成功"的场景 */
@@ -237,6 +245,25 @@ export function titleIsSummaryPrefix(title: string | null | undefined, summary: 
 /** 卡片、详情页与草稿里代表这条情报的文字：标题是被截断的摘要时用完整摘要，避免半句话与重复 */
 export function feedHeadline(item: { title: string; summary: string }): string {
   return titleIsSummaryPrefix(item.title, item.summary) ? item.summary : item.title;
+}
+
+/** 卡片与详情页"关注公司"一行：同一事件涉及多家关注公司时全部列出 */
+export function feedCompaniesLabel(item: Pick<FeedItem, "target_entity_name" | "target_entity_names">): string {
+  return (item.target_entity_names ?? [item.target_entity_name]).join("、");
+}
+
+/** 同一事件其余记录的折叠按钮文字；没有其余记录时返回空串 */
+export function relatedSummary(item: Pick<FeedItem, "related">): string {
+  const count = item.related?.length ?? 0;
+  return count === 0 ? "" : `同一事件另有 ${count} 条记录`;
+}
+
+/** 情报首页顶部的覆盖说明：关注数、已更新数、建立档案中数量、最近更新时间 */
+export function coverageLine(coverage: FeedCoverage): string {
+  const parts = [`关注 ${coverage.watchlist_count} 家`, `已更新 ${coverage.ready_count} 家`];
+  if (coverage.initializing_count > 0) parts.push(`${coverage.initializing_count} 家建立档案中`);
+  parts.push(coverage.last_success_at ? `最近更新 ${formatRelative(coverage.last_success_at)}` : "尚未完成首次同步");
+  return parts.join(" · ");
 }
 
 /** 参与方角色：上游用 unknown/空值表示"未标注"，不向用户展示 */

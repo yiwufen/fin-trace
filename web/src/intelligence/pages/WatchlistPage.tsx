@@ -4,13 +4,14 @@ import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { EntityCandidate, EntitySearchResponse, WatchlistEntry, WatchlistResponse } from "../types";
 import {
-  entityTypeLabel, formatRelative, resolutionPresentation, syncStatusLine, syncStatusPresentation,
+  entityTypeLabel, formatRelative, resolutionPresentation, syncBadgePresentation, syncStatusLine,
 } from "../format";
 import { useDebouncedValue, useInterval } from "../hooks";
 import { useMe, useWorkspace } from "../../workspace/context";
 import { Badge, Button, EmptyState, ErrorState, Loading, Toggle, inputClass } from "../components/ui";
 
-type Notice = { tone: "ok" | "error"; text: string } | null;
+/** kind=syncing 的提示在同步结束后自动清除，避免与「已更新」徽标并存 */
+type Notice = { tone: "ok" | "error"; text: string; kind?: "syncing" } | null;
 
 export function WatchlistPage(): ReactNode {
   const { navigate } = useWorkspace();
@@ -34,6 +35,9 @@ export function WatchlistPage(): ReactNode {
       const result = await intelligenceApi.watchlist();
       setWatchlist(result);
       setListError(null);
+      if (!result.items.some((w) => w.sync_status?.syncing)) {
+        setNotice((prev) => (prev?.kind === "syncing" ? null : prev));
+      }
       return result;
     } catch (err) {
       setListError(errorMessage(err, "关注列表加载失败"));
@@ -44,7 +48,9 @@ export function WatchlistPage(): ReactNode {
   useEffect(() => { void loadWatchlist(); }, [loadWatchlist]);
 
   const hasInitializing = !!watchlist?.items.some((w) => !w.sync_status || w.sync_status.status === "initializing");
-  useInterval(() => void loadWatchlist(), hasInitializing ? 10_000 : 60_000);
+  // 同步进行中（用户点过「立即同步」或例行同步正在跑）加密轮询，完成后状态自动切回
+  const hasSyncing = !!watchlist?.items.some((w) => w.sync_status?.syncing);
+  useInterval(() => void loadWatchlist(), hasSyncing ? 5_000 : hasInitializing ? 10_000 : 60_000);
 
   useEffect(() => {
     if (!debounced) { setSearch(null); setSearchError(null); return; }
@@ -92,8 +98,9 @@ export function WatchlistPage(): ReactNode {
     setBusyId(entry.entity_id);
     try {
       await intelligenceApi.requestSync(entry.entity_id);
-      setNotice({ tone: "ok", text: `已为「${entry.canonical_name}」安排同步，稍后刷新状态` });
-      window.setTimeout(() => void loadWatchlist(), 2500);
+      setNotice({ tone: "ok", kind: "syncing", text: `正在同步「${entry.canonical_name}」，完成后自动更新状态` });
+      // 服务端在返回前已领取任务，立即刷新即可看到「同步中」；之后由轮询跟进到完成
+      await loadWatchlist();
     } catch (err) {
       setNotice({ tone: "error", text: errorMessage(err, "同步请求失败") });
     } finally {
@@ -120,6 +127,15 @@ export function WatchlistPage(): ReactNode {
 
   const limit = watchlist?.limit ?? 10;
   const count = watchlist?.count ?? 0;
+  // 可关注的候选排前面，人物、产品等不支持的类型不占第一眼的位置（稳定排序，组内保持上游顺序）
+  const candidates = search ? [...search.candidates].sort((a, b) => Number(!!b.subscribable) - Number(!!a.subscribable)) : [];
+  const subscribableCount = candidates.filter((candidate) => candidate.subscribable).length;
+  // 候选全部是人物、产品等不支持的类型时直接说明原因，不让用户逐个去试；混合结果只提示一次
+  const allBlocked = candidates.length > 0 && subscribableCount === 0;
+  const blockedMessage = allBlocked
+    ? ""
+    : candidates.length > subscribableCount ? `另有 ${candidates.length - subscribableCount} 个候选是人物、产品等类型，暂不支持关注` : "";
+  const searchMessage = allBlocked ? "没有找到可关注的公司：目前只支持关注公司与机构" : (search?.message ?? "");
 
   return (
     <div className="max-w-3xl mx-auto px-4 md:px-6 py-4 md:py-6 space-y-6">
@@ -145,12 +161,15 @@ export function WatchlistPage(): ReactNode {
         {searchError && <p className="text-xs text-red-600 mt-2">{searchError}</p>}
         {search && !searching && (
           <div className="mt-3 space-y-2">
-            {search.message && (
-              <p className={`text-xs ${search.ambiguous || search.degraded ? "text-amber-700 bg-amber-50 rounded-lg px-3 py-2" : "text-gray-500"}`}>{search.message}</p>
+            {searchMessage && (
+              <p className={`text-xs ${search.ambiguous || search.degraded || allBlocked ? "text-amber-700 bg-amber-50 rounded-lg px-3 py-2" : "text-gray-500"}`}>{searchMessage}</p>
             )}
-            {search.candidates.length === 0 ? (
+            {blockedMessage && (
+              <p className="text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-2">{blockedMessage}</p>
+            )}
+            {candidates.length === 0 ? (
               <p className="text-xs text-gray-400 px-1 py-2">未找到匹配的公司，请尝试全称或更准确的简称。</p>
-            ) : search.candidates.map((candidate) => {
+            ) : candidates.map((candidate) => {
               const resolution = resolutionPresentation(candidate.resolution_status);
               return (
                 <div key={candidate.id} className="flex items-start gap-3 rounded-lg border border-gray-200 px-3 py-2.5">
@@ -163,7 +182,7 @@ export function WatchlistPage(): ReactNode {
                     {candidate.aliases.length > 0 && (
                       <p className="text-xs text-gray-400 mt-0.5 truncate">别名：{candidate.aliases.join("、")}</p>
                     )}
-                    {!candidate.subscribable && <p className="text-xs text-gray-400 mt-0.5">{resolution.hint}</p>}
+                    {!candidate.subscribable && <p className="text-xs text-gray-400 mt-0.5">{candidate.blocked_reason ? "暂不支持关注" : resolution.hint}</p>}
                   </div>
                   <Button size="sm" variant="primary" disabled={!candidate.subscribable} loading={busyId === candidate.id} onClick={() => watch(candidate)}>
                     关注
@@ -192,10 +211,10 @@ export function WatchlistPage(): ReactNode {
           <div className="space-y-3">
             {watchlist.items.map((entry) => {
               const status = entry.sync_status;
-              const presentation = syncStatusPresentation(status?.status);
+              const presentation = syncBadgePresentation(status);
               const isBusy = busyId === entry.entity_id;
               const line = syncStatusLine(status);
-              const showLine = !!line || status?.status === "initializing" || status?.status === "empty" || (status?.status === "failed" && !!status.message);
+              const showLine = !!line || !!status?.syncing || status?.status === "initializing" || status?.status === "empty" || (status?.status === "failed" && !!status.message);
               return (
                 <article key={entry.entity_id} className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
                   <div className="flex items-start justify-between gap-3">
@@ -210,7 +229,8 @@ export function WatchlistPage(): ReactNode {
                   {showLine && (
                   <p className="text-xs text-gray-500 mt-2 leading-relaxed">
                     {line}
-                    {status?.status === "initializing" && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
+                    {status?.syncing && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
+                    {status?.status === "initializing" && !status.syncing && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
                     {status?.status === "empty" && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
                     {status?.status === "failed" && status.message && <span className="block text-red-600 mt-0.5">{status.message}</span>}
                   </p>
@@ -227,7 +247,9 @@ export function WatchlistPage(): ReactNode {
                     </label>
                     <div className="ml-auto flex items-center gap-1.5">
                       <Button size="sm" variant="ghost" onClick={() => navigate(`/app/company/${encodeURIComponent(entry.entity_id)}`)}>档案</Button>
-                      <Button size="sm" variant="ghost" loading={isBusy} onClick={() => syncNow(entry)}>立即同步</Button>
+                      <Button size="sm" variant="ghost" loading={isBusy} disabled={!!status?.syncing} onClick={() => syncNow(entry)}>
+                        {status?.syncing ? "同步中…" : "立即同步"}
+                      </Button>
                       <Button size="sm" variant="danger" disabled={isBusy} onClick={() => unwatch(entry)}>取消关注</Button>
                     </div>
                   </div>

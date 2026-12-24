@@ -4,10 +4,10 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import {
-  buildCompanyDraft, buildEventDraft, buildResearchDraft, eventTimeLabel, feedHeadline, formatDateTime, formatEventRelative,
-  sameText, titleIsSummaryPrefix,
+  buildCompanyDraft, buildEventDraft, buildResearchDraft, coverageLine, eventTimeLabel, feedCompaniesLabel, feedHeadline,
+  formatDateTime, formatEventRelative, relatedSummary, sameText, syncBadgePresentation, titleIsSummaryPrefix,
 } from "../../web/src/intelligence/format.ts";
-import type { EventParticipant, EventRecord, FeedItem, IntelligencePathRecord } from "../../web/src/intelligence/types.ts";
+import type { EventParticipant, EventRecord, FeedCoverage, FeedItem, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
 
 const failures: string[] = [];
 let passed = 0;
@@ -79,6 +79,24 @@ await test("天级及更粗精度只显示日期，不把 00:00Z 换算成精确
   assert.equal(eventTimeLabel({ event_time: "2026-12", time_grain: "month" }), "2026-12");
   assert.equal(eventTimeLabel({ event_time: "2026-11-26T00:23:25Z", time_grain: "second" }), formatDateTime("2026-11-26T00:23:25Z"));
   assert.equal(eventTimeLabel({ event_time: null, time_grain: null }), "缺失");
+});
+
+const syncStatus = (overrides: Partial<SyncStatus> = {}): SyncStatus => ({
+  entity_id: "ent_1", status: "ready", last_attempt_at: 1, last_success_at: 1,
+  coverage_from: "2026-11-24", coverage_to: "2026-12-24", limits: [], next_run_at: null, message: "", ...overrides,
+});
+
+await test("同步进行中时徽标显示「同步中」并给出预期时长；结束后回到原状态，显式 false 与缺省一致", () => {
+  const during = syncBadgePresentation(syncStatus({ syncing: true }));
+  assert.equal(during.label, "同步中");
+  assert.equal(during.tone, "blue");
+  assert.match(during.hint, /十几秒/);
+  assert.match(during.hint, /几分钟/, "首次建档更久要说明");
+  assert.equal(syncBadgePresentation(syncStatus({ syncing: true, status: "failed" })).label, "同步中", "重试进行中也显示同步中");
+  assert.equal(syncBadgePresentation(syncStatus({ syncing: false })).label, "已更新");
+  assert.equal(syncBadgePresentation(syncStatus()).label, "已更新");
+  assert.equal(syncBadgePresentation(syncStatus({ status: "initializing" })).label, "建立档案中");
+  assert.equal(syncBadgePresentation(null).label, "尚未同步");
 });
 
 // ─── T14：调查草稿只预填线索，不下结论 ───
@@ -155,6 +173,43 @@ await test("公司档案页的事件草稿与公司草稿同样只给线索", ()
   assert.ok(companyDraft.includes("「宁德时代」"));
   assert.ok(companyDraft.includes("【补充】关注海外产能"));
   assert.ok(companyDraft.includes("反向证据"));
+});
+
+// ─── 同一事件的归并展示：公司名、其余记录、覆盖说明 ───
+
+await test("卡片与详情页的公司名、关联记录说明：多家公司全部列出，没有其余记录时不显示", () => {
+  assert.equal(feedCompaniesLabel(feedItem()), "隆基绿能");
+  const merged = feedItem({
+    target_entity_names: ["隆基绿能", "通威股份"],
+    related: [{
+      id: "item_rel_1", ku_id: "ku_rel_1", target_entity_id: "ent_2", target_entity_name: "通威股份",
+      kind: "direct", title: "通威股份公告", source_name: "公司公告", event_time: "2026-11-26",
+    }],
+  });
+  assert.equal(feedCompaniesLabel(merged), "隆基绿能、通威股份");
+  assert.equal(relatedSummary(merged), "同一事件另有 1 条记录");
+  assert.equal(relatedSummary(feedItem()), "", "没有其余记录时不显示折叠按钮");
+  assert.equal(relatedSummary(feedItem({ related: [] })), "");
+  assert.equal(relatedSummary(feedItem({ related: [merged.related![0], merged.related![0]] })), "同一事件另有 2 条记录");
+});
+
+await test("情报首页的覆盖说明：已更新数含覆盖不完整的公司，只在有公司建档中时提示", () => {
+  const base: FeedCoverage = { watchlist_count: 3, ready_count: 2, initializing_count: 0, last_success_at: Date.now() - 5 * 60_000, limits: [] };
+  const line = coverageLine(base);
+  assert.equal(line, "关注 3 家 · 已更新 2 家 · 最近更新 5 分钟前");
+  assert.equal(
+    coverageLine({ ...base, ready_count: 1, initializing_count: 1 }),
+    "关注 3 家 · 已更新 1 家 · 1 家建立档案中 · 最近更新 5 分钟前",
+  );
+  assert.equal(
+    coverageLine({ ...base, ready_count: 0, initializing_count: 3, last_success_at: null }),
+    "关注 3 家 · 已更新 0 家 · 3 家建立档案中 · 尚未完成首次同步",
+  );
+  assert.equal(
+    coverageLine({ ...base, ready_count: 0, initializing_count: 0, last_success_at: null }),
+    "关注 3 家 · 已更新 0 家 · 尚未完成首次同步",
+    "全部同步失败时不写成建档中",
+  );
 });
 
 // ─── T17：上游没有原文链接时不生成链接 ───

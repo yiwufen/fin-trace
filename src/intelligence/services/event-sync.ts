@@ -4,7 +4,7 @@
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
   getSyncState, listEventsForEntity, listNewEventIdsForEntity,
-  setBaselineForPendingWatches, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
+  lowerWatchBaselinesToSyncStart, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
   nowIso, type ItemUpsert,
 } from "../db/repositories.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
@@ -23,6 +23,8 @@ const BACKFILL_LIMIT = 1000;
  * 连续失败视为 KG 不可用，停止以免每次失败都等满 request_timeout_ms
  */
 const MAX_CONSECUTIVE_WINDOW_FAILURES = 3;
+/** 本批次查询额度用完时的说明；会显示在情报流与关注页，不写内部术语 */
+const BUDGET_LIMITATION = "还有部分日期的事件没查完，稍后自动继续补查";
 
 export interface SyncDeps {
   db: IntelligenceDatabase;
@@ -39,6 +41,8 @@ export interface SyncOutcome {
   truncated: boolean;
   limitations: string[];
   error?: string;
+  /** 建议的下一次运行时间：失败或有未查完的区间时是退避重试，否则是常规周期 */
+  nextRunAt: number;
 }
 
 interface Window {
@@ -89,6 +93,8 @@ class SyncAbort extends Error {}
 interface FetchState {
   calls: number;
   truncated: boolean;
+  /** 本批次查询额度用完时，第一段没查到的区间的起始时间；覆盖边界停在它前一天，下一次同步从这里接着查 */
+  pendingFromMs: number | null;
   limitations: Set<string>;
   gateway: KgGatewayLike;
   timeoutMs: number;
@@ -101,7 +107,8 @@ async function fetchWindow(
 ): Promise<NormalizedUnit[]> {
   if (state.calls >= state.maxCalls) {
     state.truncated = true;
-    state.limitations.add("本批次调用预算耗尽，剩余区间未查询");
+    if (state.pendingFromMs === null || win.startMs < state.pendingFromMs) state.pendingFromMs = win.startMs;
+    state.limitations.add(BUDGET_LIMITATION);
     return [];
   }
   state.calls += 1;
@@ -122,7 +129,7 @@ async function fetchWindow(
 
   if (parsed.invalid > 0) {
     state.truncated = true;
-    state.limitations.add(`${parsed.invalid} 条记录缺少 KU ID，已隔离`);
+    state.limitations.add(`${parsed.invalid} 条记录缺少编号，未收录`);
   }
 
   const units = parsed.units;
@@ -139,7 +146,7 @@ async function fetchWindow(
       rightUnits = await fetchWindow(entity, right, state, depth + 1);
     } catch (err) {
       if (!(err instanceof SyncAbort)) throw err;
-      state.limitations.add(`区间 ${right.start} 至 ${right.end} 查询失败：${err.message}`);
+      state.limitations.add(`${right.start} 至 ${right.end} 的事件查询失败，稍后补查`);
       state.truncated = true;
     }
     return [...leftUnits, ...rightUnits];
@@ -254,23 +261,22 @@ export async function syncDirectEntity(
   let startMs = endMs - lookbackDays * DAY_MS;
 
   const limitations = new Set<string>();
+  // 上次覆盖到的日期早于常规回看范围（停机、额度用完留下缺口）时从那里接着查；补查是正常过程，不作为限制提示
   if (!isInitial && previous?.coverage_to) {
     const coverageMs = Date.parse(previous.coverage_to);
-    if (!Number.isNaN(coverageMs) && coverageMs < startMs) {
-      startMs = coverageMs;
-      limitations.add(`从上次覆盖日期 ${previous.coverage_to} 开始补查`);
-    }
+    if (!Number.isNaN(coverageMs) && coverageMs < startMs) startMs = coverageMs;
   }
   const maxCatchupMs = config.sync.initial_lookback_days * DAY_MS;
   if (endMs - startMs > maxCatchupMs) {
     startMs = endMs - maxCatchupMs;
-    limitations.add("停机缺口超过回查上限，更早区间未补齐");
+    limitations.add(`停机时间较长，只补回了近 ${config.sync.initial_lookback_days} 天的事件`);
   }
 
   const windows = buildWindows(startMs, endMs, config.sync.window_days);
   const state: FetchState = {
     calls: 0,
     truncated: false,
+    pendingFromMs: null,
     limitations,
     gateway: deps.gateway,
     timeoutMs: config.sync.request_timeout_ms,
@@ -287,6 +293,8 @@ export async function syncDirectEntity(
       const units = await fetchWindow(entity, win, state);
       collected.push(...units);
       consecutiveFailures = 0;
+      // 本批次额度已用完：后面的窗口都不会再发请求，提前结束
+      if (state.pendingFromMs !== null) break;
     } catch (err) {
       failed = true;
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -318,12 +326,16 @@ export async function syncDirectEntity(
       ? "partial"
       : units.length === 0 ? "empty" : "ready";
 
-  const coverageTo = failed ? previous?.coverage_to ?? null : dateStr(endMs);
+  // 有未查完的区间时覆盖边界停在它前一天：下一次例行同步发现边界早于回查起点，会从边界接着查，缺口不会被跳过
+  const coverageTo = failed
+    ? previous?.coverage_to ?? null
+    : state.pendingFromMs !== null ? dateStr(state.pendingFromMs - DAY_MS) : dateStr(endMs);
   const coverageFrom = failed
     ? previous?.coverage_from ?? null
     : previousCoverageFrom(previous, dateStr(startMs));
 
-  const nextRunAt = failed
+  // 有未查完的区间时按退避重试（默认 5 分钟），不等下一个常规周期
+  const nextRunAt = failed || state.pendingFromMs !== null
     ? now + config.scheduler.backoff_base_ms
     : now + config.sync.direct_interval_hours * 3_600_000;
 
@@ -338,6 +350,8 @@ export async function syncDirectEntity(
     next_run_at: nextRunAt,
     message: failed
       ? units.length > 0 ? "部分日期查询失败，其余已更新，稍后补查" : "更新失败，保留上次数据"
+      : state.pendingFromMs !== null
+        ? "还有部分日期的事件没查完，稍后自动继续补查"
       : state.truncated
         ? "部分区间可能未覆盖"
         : units.length === 0
@@ -345,9 +359,9 @@ export async function syncDirectEntity(
           : "已更新到最新覆盖区间",
   }, now);
 
-  if (isInitial && !failed) {
-    setBaselineForPendingWatches(deps.db, entity.id, nowIso(now), nowIso(now));
-  }
+  // 本次同步已入库的情报对等待结果的人是新情报：个人基线不晚于本次同步的开始时间。
+  // 失败的尝试也执行：它已写入的部分在下一次重试成功后不应变成"已读"
+  lowerWatchBaselinesToSyncStart(deps.db, entity.id, now);
 
   return {
     status,
@@ -357,6 +371,7 @@ export async function syncDirectEntity(
     truncated: state.truncated,
     limitations: [...limitations],
     error: errorMessage,
+    nextRunAt,
   };
 }
 

@@ -9,8 +9,11 @@ import {
 import { participantMatchesEntity, resolveParticipant } from "../../src/intelligence/kg/entity-resolver.js";
 import { addWatch } from "../../src/intelligence/services/watchlist.js";
 import { syncDirectEntity } from "../../src/intelligence/services/event-sync.js";
+import { entitySyncStatus, getUnreadCount } from "../../src/intelligence/services/feed.js";
 import { normalizeKgPayload } from "../../src/intelligence/kg/normalize.js";
-import { claimJob, ensureJob, failJobWithBackoff, pendingJobCount } from "../../src/intelligence/db/repositories.js";
+import {
+  claimJob, ensureJob, failJobWithBackoff, isDirectSyncActive, listActiveDirectSyncEntityIds, pendingJobCount, pullPendingJobForward,
+} from "../../src/intelligence/db/repositories.js";
 import { IntelligenceScheduler, scheduleAfterSyncResult } from "../../src/intelligence/jobs/scheduler.js";
 import type { KgGatewayLike, KgCallOutcome } from "../../src/intelligence/kg/gateway.js";
 import type { McpToolName, ToolResult } from "../../src/agent/state.js";
@@ -256,7 +259,8 @@ await test("疑似截断：单日触顶直接标记 partial，多日窗口触顶
   assert.equal(outcome.truncated, true);
   assert.ok(outcome.calls > 10, `触顶后应拆窗，实际调用 ${outcome.calls}`);
   assert.ok(outcome.calls <= wide.sync.max_calls_per_job, `调用次数应受预算限制，实际 ${outcome.calls}`);
-  assert.ok(outcome.limitations.some((l) => l.includes("上限") || l.includes("预算")));
+  assert.ok(outcome.limitations.some((l) => l.includes("上限") || l.includes("没查完")));
+  assert.ok(!outcome.limitations.some((l) => /预算|额度|调用次数/.test(l)), "限制原因直接给用户看，不写内部术语");
 });
 
 await test("查询失败保留旧数据且不推进覆盖边界", async () => {
@@ -314,6 +318,66 @@ await test("连续 3 个区间查询失败视为图谱不可用：停止本批�
   downDb.close();
 });
 
+/** 每个窗口返回一条本公司事件，KU ID 按窗口日期生成（重试时同一天不会产生重复记录） */
+class DailyGateway implements KgGatewayLike {
+  calls: Array<{ tool: McpToolName; args: ToolInput }> = [];
+  constructor(private readonly mention: string, private readonly kgId: string) {}
+  async call(tool: McpToolName, args: ToolInput, _timeout: number): Promise<KgCallOutcome> {
+    this.calls.push({ tool, args });
+    const range = typeof args.time_range === "string" ? args.time_range : "";
+    const day = range.slice(0, 10);
+    const unit = ku(`ku_day_${day}`, `${this.mention}事件 ${day}`, [{ mention: this.mention, entity_id: this.kgId }], { time: day });
+    return { result: success([unit]), attempts: 1, durationMs: 1, timedOut: false };
+  }
+  async close(): Promise<void> {}
+}
+
+await test("查询额度用完：覆盖边界停在缺口前一天，尽快重试并从边界接上补齐缺口", async () => {
+  const budgetDb = await openIntelligenceDatabase(":memory:");
+  const budgetEntity = ensureEntity(budgetDb, { kg_entity_id: "kg_budget", canonical_name: "额度公司" }, now);
+  const cfg = { ...config, limits: { ...config.limits, watchlist_per_user: 10 } };
+  addWatch(budgetDb, "user_budget", budgetEntity.id, cfg, now);
+  const limited = { ...cfg, sync: { ...cfg.sync, max_calls_per_job: 5 } };
+
+  // 首次同步：31 个按天窗口只查得了前 5 天（11-24 至 11-28），最近的日期没查
+  const firstGateway = new DailyGateway("额度公司", "kg_budget");
+  const first = await syncDirectEntity({ db: budgetDb, gateway: firstGateway, config: limited, now: () => now }, budgetEntity, { initial: true });
+  assert.equal(first.calls, 5, "额度用完即停止发请求");
+  assert.equal(first.status, "partial");
+  assert.equal(first.error, undefined, "额度用完不是查询失败");
+  const state = getSyncState(budgetDb, budgetEntity.id);
+  assert.equal(state?.coverage_to, "2026-11-28", "覆盖边界停在缺口前一天，不写成今天");
+  assert.equal(first.nextRunAt, now + cfg.scheduler.backoff_base_ms, "按退避时间尽快重试，不等 6 小时");
+  assert.ok(first.limitations.some((l) => l.includes("没查完")), "限制原因说明还有日期没查完");
+  assert.equal(countEventsForEntity(budgetDb, budgetEntity.id), 5);
+  assert.equal(getUnreadCount(budgetDb, "user_budget"), 5, "等待首次结果的用户把这批情报计为未读");
+
+  // 首次同步完成后才关注的人：已有档案，历史情报不算未读
+  addWatch(budgetDb, "user_late", budgetEntity.id, cfg, now + 2000);
+  assert.equal(getUnreadCount(budgetDb, "user_late"), 0);
+
+  // 重试：从边界 11-28 接着查到当天，缺口补齐
+  const retryAt = now + cfg.scheduler.backoff_base_ms;
+  const retryGateway = new DailyGateway("额度公司", "kg_budget");
+  const second = await syncDirectEntity({
+    db: budgetDb, gateway: retryGateway, config: { ...limited, sync: { ...limited.sync, max_calls_per_job: 40 } }, now: () => retryAt,
+  }, budgetEntity);
+  const ranges = retryGateway.calls.map((c) => String((c.args as { time_range?: string }).time_range));
+  assert.equal(ranges[0], "2026-11-28:2026-11-28", "从上次覆盖到的日期接上");
+  assert.equal(ranges[ranges.length - 1], "2026-12-24:2026-12-24", "一直查到当天");
+  assert.equal(second.status, "ready", "缺口补齐后回到已更新");
+  assert.equal(second.error, undefined);
+  const after = getSyncState(budgetDb, budgetEntity.id);
+  assert.equal(after?.coverage_to, "2026-12-24");
+  assert.deepEqual(JSON.parse(after?.limits ?? "null"), [], "缺口补齐后不再提示");
+  assert.equal(second.nextRunAt, retryAt + cfg.sync.direct_interval_hours * 3_600_000, "补齐后回到常规周期");
+  assert.equal(countEventsForEntity(budgetDb, budgetEntity.id), 31, "30 天回查加当天共 31 天，一天不漏");
+  assert.equal(getUnreadCount(budgetDb, "user_budget"), 31, "重试补上的日期对等待的用户同样是新情报");
+  // 重试从 11-28 接上，与首次同步重叠一天：那一条对后来关注的人是历史情报，其余 26 天是新情报
+  assert.equal(getUnreadCount(budgetDb, "user_late"), 26, "后来关注的人只把关注之后同步到的情报计为未读");
+  budgetDb.close();
+});
+
 await test("首次同步完成补齐待定基线", async () => {
   const pending = ensureEntity(db, { kg_entity_id: "kg_base", canonical_name: "基线公司" }, now);
   const cfg = { ...config, limits: { ...config.limits, watchlist_per_user: 10 } };
@@ -359,6 +423,85 @@ await test("任务领取、租约与退避", async () => {
   assert.ok(renewed >= renewBefore + DEFAULT_INTELLIGENCE_CONFIG.scheduler.lease_ms, "续租应推进租约");
   jobDb.close();
 });
+await test("立即同步：把排在以后的待执行任务提前到现在；对账与退避不被提前", async () => {
+  const manualDb = await openIntelligenceDatabase(":memory:");
+  const entity = ensureEntity(manualDb, { kg_entity_id: "kg_manual", canonical_name: "手动同步公司" }, now);
+  // 例行任务排在 6 小时后：用户点「立即同步」应立刻可执行，而不是提示已安排却等到原定时间
+  // requestSync 用真实时钟，这一段按真实时钟断言
+  const t = Date.now();
+  ensureJob(manualDb, entity.id, "direct", t + 6 * 3_600_000, t);
+  const scheduler = new IntelligenceScheduler(manualDb, DEFAULT_INTELLIGENCE_CONFIG, { listActiveUserIds: () => new Set() });
+  await scheduler.stop(); // 不启动定时器；stop 后 tick 直接返回，这里只验证 requestSync 对任务表的改动
+  const before = Date.now();
+  scheduler.requestSync(entity.id);
+  const after = Date.now();
+  const pulled = manualDb.get<{ status: string; run_after: number }>(
+    "SELECT status, run_after FROM sync_jobs WHERE entity_id = ? AND type = 'direct'", entity.id,
+  );
+  assert.equal(pulled?.status, "pending");
+  assert.ok(pulled! && pulled.run_after >= before && pulled.run_after <= after, `待执行任务被提前到现在（${pulled?.run_after}）`);
+  assert.ok(pulled! && pulled.run_after < t + 6 * 3_600_000, "早于原定时间");
+  // 对账按原定时间再调 ensureJob 不会把任务推回去，也不会重复建任务
+  ensureJob(manualDb, entity.id, "direct", t + 6 * 3_600_000, t);
+  assert.equal(
+    manualDb.get<{ run_after: number }>("SELECT run_after FROM sync_jobs WHERE entity_id = ? AND type = 'direct'", entity.id)?.run_after,
+    pulled?.run_after, "不会被更晚的时间推迟",
+  );
+  assert.equal(pendingJobCount(manualDb), 1);
+  // 失败退避期间对账不提前重试：退避节奏由 failJobWithBackoff 决定
+  const claimed = claimJob(manualDb, after, 60_000, "worker_manual");
+  assert.ok(claimed);
+  failJobWithBackoff(manualDb, claimed!, "网络错误", 1000, 3, after);
+  const backoffAt = manualDb.get<{ run_after: number }>("SELECT run_after FROM sync_jobs WHERE id = ?", claimed!.id)?.run_after ?? 0;
+  assert.ok(backoffAt > after, "退避后重试");
+  ensureJob(manualDb, entity.id, "direct", after, after);
+  assert.equal(
+    manualDb.get<{ run_after: number }>("SELECT run_after FROM sync_jobs WHERE id = ?", claimed!.id)?.run_after,
+    backoffAt, "对账不改变退避时间",
+  );
+  // 运行中的任务不受手动触发影响，也不会多出一个可领取的任务
+  assert.equal(claimJob(manualDb, backoffAt, 60_000, "worker_manual_2")?.id, claimed!.id);
+  assert.equal(pullPendingJobForward(manualDb, entity.id, "direct", backoffAt + 5000, backoffAt + 5000), 0);
+  const running = manualDb.get<{ status: string; run_after: number }>("SELECT status, run_after FROM sync_jobs WHERE id = ?", claimed!.id);
+  assert.equal(running?.status, "running");
+  assert.equal(running?.run_after, backoffAt);
+  assert.equal(claimJob(manualDb, backoffAt + 6000, 60_000, "worker_manual_3"), null);
+  manualDb.close();
+});
+await test("同步中状态：执行中与到期待领取的直接任务标记 syncing；例行排期、关联任务与已结束的记录不算", async () => {
+  const syncDb = await openIntelligenceDatabase(":memory:");
+  const t = Date.now();
+  const entity = ensureEntity(syncDb, { kg_entity_id: "kg_syncing", canonical_name: "同步中公司" }, now);
+  assert.equal(addWatch(syncDb, "user_syncing", entity.id, DEFAULT_INTELLIGENCE_CONFIG, t).ok, true);
+  // 刚关注：初始任务已到期、等待调度器领取 → 对用户来说同步已在进行
+  assert.equal(isDirectSyncActive(syncDb, entity.id), true, "到期待领取");
+  assert.deepEqual([...listActiveDirectSyncEntityIds(syncDb)], [entity.id]);
+  assert.equal(listWatches(syncDb, "user_syncing")[0].sync_status, null, "尚无同步状态行时不编造状态");
+  const claimed = claimJob(syncDb, Date.now(), 60_000, "worker_syncing");
+  assert.ok(claimed);
+  assert.equal(isDirectSyncActive(syncDb, entity.id), true, "运行中");
+  upsertSyncState(syncDb, { entity_id: entity.id, status: "ready", last_success_at: t, coverage_from: "2026-11-24", coverage_to: "2026-12-24" }, t);
+  const during = listWatches(syncDb, "user_syncing")[0].sync_status;
+  assert.equal(during?.status, "ready");
+  assert.equal(during?.syncing, true, "关注列表带出 syncing");
+  assert.equal(entitySyncStatus(syncDb, entity.id)?.syncing, true, "档案接口带出 syncing");
+  // 完成后排到 6 小时后：例行任务不算同步中，字段不出现（旧客户端与既有测试不受影响）
+  scheduleAfterSyncResult(syncDb, claimed!, { status: "done" }, DEFAULT_INTELLIGENCE_CONFIG, Date.now());
+  assert.equal(isDirectSyncActive(syncDb, entity.id), false, "例行任务排在以后");
+  assert.deepEqual([...listActiveDirectSyncEntityIds(syncDb)], []);
+  assert.equal(listWatches(syncDb, "user_syncing")[0].sync_status?.syncing, undefined, "仅在 true 时出现");
+  assert.equal(entitySyncStatus(syncDb, entity.id)?.syncing, undefined);
+  // 关联（间接）任务运行中不算：用户看到的「同步中」指直接事件同步
+  ensureJob(syncDb, entity.id, "relation", Date.now(), Date.now());
+  assert.equal(claimJob(syncDb, Date.now(), 60_000, "worker_relation")?.type, "relation");
+  assert.equal(isDirectSyncActive(syncDb, entity.id), false);
+  assert.deepEqual([...listActiveDirectSyncEntityIds(syncDb)], []);
+  // 「立即同步」把例行任务提前到现在；调度器正忙或额度用尽时任务停在待领取，仍显示同步中而不是回到旧状态
+  assert.equal(pullPendingJobForward(syncDb, entity.id, "direct", Date.now(), Date.now()), 1);
+  assert.equal(listWatches(syncDb, "user_syncing")[0].sync_status?.syncing, true, "到期待领取也算同步中");
+  assert.equal(listWatches(syncDb, "nobody").length, 0);
+  syncDb.close();
+});
 await test("调度：有区间查询失败的 partial 按失败退避重试，成功后按正常周期", async () => {
   const planDb = await openIntelligenceDatabase(":memory:");
   const planEntity = ensureEntity(planDb, { kg_entity_id: "kg_plan", canonical_name: "排程公司" }, now);
@@ -381,6 +524,26 @@ await test("调度：有区间查询失败的 partial 按失败退避重试，�
   assert.equal(row?.status, "done");
   const next = planDb.get<{ run_after: number }>("SELECT run_after FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", planEntity.id);
   assert.equal(next?.run_after, retryAt + config.sync.direct_interval_hours * 3_600_000, "成功后按正常周期排队");
+  planDb.close();
+});
+
+await test("调度：查询额度用完的结果按同步服务给出的时间尽快重试", async () => {
+  const planDb = await openIntelligenceDatabase(":memory:");
+  const planEntity = ensureEntity(planDb, { kg_entity_id: "kg_plan2", canonical_name: "排程公司二" }, now);
+  ensureJob(planDb, planEntity.id, "direct", now - 1000, now);
+  const job = claimJob(planDb, now, 60_000, "worker_plan2");
+  assert.ok(job);
+  scheduleAfterSyncResult(planDb, job!, { status: "done", nextRunAt: now + 300_000 }, config, now);
+  const row = planDb.get<{ status: string; run_after: number; attempts: number }>(
+    "SELECT status, run_after, attempts FROM sync_jobs WHERE id = ?", job!.id,
+  );
+  assert.equal(row?.status, "done", "额度用完不算失败，不计入退避次数");
+  assert.equal(row?.attempts, 0);
+  assert.equal(row?.run_after, now + 300_000, "任务记录与同步服务给出的下次运行时间一致");
+  const next = planDb.get<{ run_after: number }>("SELECT run_after FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", planEntity.id);
+  assert.equal(next?.run_after, now + 300_000);
+  assert.equal(claimJob(planDb, now + 299_999, 60_000, "worker_plan2b"), null, "重试时间未到不可领取");
+  assert.ok(claimJob(planDb, now + 300_000, 60_000, "worker_plan2c"), "到点即可领取");
   planDb.close();
 });
 

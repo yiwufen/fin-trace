@@ -1,11 +1,12 @@
 // 关注服务 — 写关注与登记初始化任务在同一事务内完成
-// 用户 ID 只来自服务端认证结果；实体必须已核验才允许订阅
+// 用户 ID 只来自服务端认证结果；实体必须已核验、且是公司或机构才允许订阅
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
   cancelUnwatchedPendingJobs, countWatches, ensureJob, getEntity, getSyncState,
   insertWatch, listWatches, updateWatchSettings, deleteWatch, countWatchers,
 } from "../db/repositories.js";
+import { isOrganizationType } from "../kg/entity-resolver.js";
 import type { WatchSettings, WatchlistEntry } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 
@@ -52,6 +53,9 @@ export function addWatch(
   if (entity.resolution_status !== "verified" || !entity.kg_entity_id) {
     return { ok: false, code: "not_subscribable", message: "该公司身份尚未核验，请选择带明确身份的候选" };
   }
+  if (!isOrganizationType(entity.entity_type)) {
+    return { ok: false, code: "not_subscribable", message: "仅支持关注公司与机构，人物、产品、概念等暂不支持关注" };
+  }
 
   return db.transaction(() => {
     // 先判重复，再判额度：重复关注不能被额度上限拒绝
@@ -70,7 +74,9 @@ export function addWatch(
     }
 
     const state = getSyncState(db, entityId);
-    const cached = state && (state.status === "ready" || state.status === "empty");
+    // 同步成功过的公司（含覆盖不完整的）都已有档案可看，关注时即建立个人基线，历史情报不算未读；
+    // 与同步服务判断"首次同步"的依据一致
+    const cached = !!state?.last_success_at;
     // 已有缓存时以关注时间建立个人基线；初始化中的档案在首次同步完成后统一补基线
     const baselineAt = cached ? new Date(now).toISOString() : null;
     insertWatch(db, userId, entityId, { ...DEFAULT_SETTINGS }, now, baselineAt);
@@ -107,7 +113,7 @@ export function watchSummary(db: IntelligenceDatabase, userId: string) {
   const rows = listWatches(db, userId);
   return {
     count: rows.length,
-    ready: rows.filter((r) => r.sync_status?.status === "ready" || r.sync_status?.status === "empty").length,
+    ready: rows.filter((r) => ["ready", "empty", "partial"].includes(r.sync_status?.status ?? "")).length,
     initializing: rows.filter((r) => !r.sync_status || r.sync_status.status === "initializing").length,
   };
 }

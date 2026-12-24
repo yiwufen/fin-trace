@@ -7,6 +7,8 @@ export interface Migration {
   version: number;
   name: string;
   sql: string;
+  /** SQL 之外的数据回填：需要与写入路径共用同一套解析逻辑时使用，与 sql 在同一事务内执行 */
+  backfill?: (db: IntelligenceDatabase) => void;
 }
 
 export const MIGRATIONS: Migration[] = [
@@ -178,7 +180,39 @@ ALTER TABLE events ADD COLUMN time_grain TEXT;
 ALTER TABLE events ADD COLUMN confidence REAL;
 `,
   },
+  {
+    version: 5,
+    name: "feed-order-and-unread-baseline",
+    // sort_at：事件发生时间的毫秒值（缺失时查询用 first_seen_at），情报流与公司档案统一按它倒序
+    // baseline_ms：个人基线的毫秒值。原先按秒比较，会把首次建档时同一秒内生成的情报误判成基线之后
+    sql: `
+ALTER TABLE events ADD COLUMN sort_at INTEGER;
+CREATE INDEX idx_events_sort ON events(sort_at DESC);
+ALTER TABLE watchlists ADD COLUMN baseline_ms INTEGER;
+`,
+    // 已有数据在 JS 里回填，与 upsertEvent / insertWatch 用同一套时间解析，不依赖 SQLite 对日期字符串的理解
+    backfill: backfillSortAndBaseline,
+  },
 ];
+
+function backfillSortAndBaseline(db: IntelligenceDatabase): void {
+  const updateEvent = db.prepare("UPDATE events SET sort_at = ? WHERE ku_id = ?");
+  for (const row of db.all<{ ku_id: string; event_time: string | null }>("SELECT ku_id, event_time FROM events")) {
+    // 与 upsertEvent 一致：只认能解析的事件时间，解析不了时留空，查询回退到 first_seen_at
+    const parsed = row.event_time ? Date.parse(row.event_time) : Number.NaN;
+    updateEvent.run(Number.isFinite(parsed) ? parsed : null, row.ku_id);
+  }
+  const updateWatch = db.prepare(
+    "UPDATE watchlists SET baseline_ms = ? WHERE user_id = ? AND entity_id = ? AND baseline_at IS NOT NULL AND baseline_ms IS NULL",
+  );
+  for (const row of db.all<{ user_id: string; entity_id: string; baseline_at: string | null }>(
+    "SELECT user_id, entity_id, baseline_at FROM watchlists",
+  )) {
+    if (!row.baseline_at) continue;
+    const parsed = Date.parse(row.baseline_at);
+    if (Number.isFinite(parsed)) updateWatch.run(parsed, row.user_id, row.entity_id);
+  }
+}
 
 export function runMigrations(db: IntelligenceDatabase): void {
   db.exec(`
@@ -194,6 +228,7 @@ export function runMigrations(db: IntelligenceDatabase): void {
     if (migration.version <= current) continue;
     db.transaction(() => {
       db.exec(migration.sql);
+      migration.backfill?.(db);
       db.exec(`PRAGMA user_version = ${migration.version}`);
     });
     current = migration.version;

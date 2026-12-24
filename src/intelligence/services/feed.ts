@@ -4,27 +4,29 @@
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
   countUnread, getEntity, getEventsByKuIds, getItemVisibleToUser, getRelation,
-  listPaths, listWatches, markItemRead, queryFeed, querySaved, setItemSaved,
-  type FeedItemRow,
+  isDirectSyncActive, listPaths, listSiblingRows, listWatches, markAllItemsRead, markItemRead, queryFeed, querySaved, setItemSaved,
+  type FeedCursor, type FeedItemRow,
 } from "../db/repositories.js";
 import type {
-  EventRecord, EvidenceResponse, FeedItem, FeedResponse, IntelligenceKind, IntelligenceItemRecord,
+  EventRecord, EvidenceResponse, FeedItem, FeedRelatedItem, FeedResponse, IntelligenceKind, IntelligenceItemRecord,
   RelationRecord, SyncStatus,
 } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 
+/** 游标记录本页最后一条记录的三个排序键：事件时间、入库时间、id */
 function encodeCursor(row: FeedItemRow): string {
-  return Buffer.from(`${row.created_at}:${row.id}`).toString("base64url");
+  return Buffer.from(`${row.sort_at}:${row.created_at}:${row.id}`).toString("base64url");
 }
 
-function decodeCursor(cursor: string | null): { created_at: number; id: string } | null {
+function decodeCursor(cursor: string | null): FeedCursor | null {
   if (!cursor) return null;
   try {
     const decoded = Buffer.from(cursor, "base64url").toString("utf-8");
-    const [createdAt, id] = decoded.split(":");
-    const parsed = Number(createdAt);
-    if (!Number.isFinite(parsed) || !id || !/^item_/.test(id)) return null;
-    return { created_at: parsed, id };
+    const [sortAt, createdAt, id] = decoded.split(":");
+    const parsedSortAt = Number(sortAt);
+    const parsedCreatedAt = Number(createdAt);
+    if (!Number.isFinite(parsedSortAt) || !Number.isFinite(parsedCreatedAt) || !id || !/^item_/.test(id)) return null;
+    return { sortAt: parsedSortAt, createdAt: parsedCreatedAt, id };
   } catch {
     return null;
   }
@@ -102,9 +104,12 @@ export function getFeed(
   const cursor = decodeCursor(input.cursor);
   if (input.cursor && !cursor) return { error: "分页游标无效" };
   const limit = Math.min(Math.max(input.limit, 1), 50);
-  const rows = queryFeed(db, { userId, kind: input.kind, unreadOnly: input.unreadOnly, limit: limit + 1, cursor });
-  const hasMore = rows.length > limit;
-  const page = hasMore ? rows.slice(0, limit) : rows;
+  // 同一事件的多条记录合并成一张卡片：多取一段记录，保证按卡片计满一页，且游标落在整组记录之后
+  const windowSize = limit * 6 + 1;
+  const rows = queryFeed(db, { userId, kind: input.kind, unreadOnly: input.unreadOnly, limit: windowSize, cursor });
+  const { groups, cut } = groupFeedRows(rows, limit);
+  const hasMore = cut < rows.length - 1 || rows.length === windowSize;
+  const page = rows.slice(0, cut + 1);
   const watches = listWatches(db, userId);
   const lastSuccess = watches.reduce<number | null>((max, w) => {
     const value = w.sync_status?.last_success_at ?? null;
@@ -119,16 +124,91 @@ export function getFeed(
 
   return {
     response: {
-      items: attachParticipants(db, page),
+      items: buildFeedItems(db, groups),
       next_cursor: hasMore && page.length > 0 ? encodeCursor(page[page.length - 1]) : null,
       coverage: {
         watchlist_count: watches.length,
-        ready_count: watches.filter((w) => w.sync_status?.status === "ready" || w.sync_status?.status === "empty").length,
+        ready_count: watches.filter((w) => ["ready", "empty", "partial"].includes(w.sync_status?.status ?? "")).length,
+        initializing_count: watches.filter((w) => !w.sync_status || w.sync_status.status === "initializing").length,
         last_success_at: lastSuccess,
         limits: [...limits],
       },
     },
   };
+}
+
+function feedGroupKey(row: FeedItemRow): string {
+  return row.cluster_id ? `cluster:${row.cluster_id}` : `ku:${row.ku_id}`;
+}
+
+/**
+ * 把同一事件的记录归成一组：上游 cluster_id 相同，或（没有聚类时）每条记录自成一组。组内保持列表顺序。
+ * 最多取 limit 组；返回本页覆盖到的最后一条记录下标 cut，游标落在它之后，下一页从后续记录继续。
+ * 某组的记录若排在 cut 之后，这部分留到下一页，不会丢记录
+ */
+function groupFeedRows(rows: FeedItemRow[], limit: number): { groups: FeedItemRow[][]; cut: number } {
+  const groups: FeedItemRow[][] = [];
+  const byKey = new Map<string, FeedItemRow[]>();
+  let cut = rows.length - 1;
+  for (const [index, row] of rows.entries()) {
+    const key = feedGroupKey(row);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.push(row);
+      continue;
+    }
+    if (byKey.size >= limit) {
+      cut = index - 1;
+      break;
+    }
+    const group = [row];
+    byKey.set(key, group);
+    groups.push(group);
+  }
+  return { groups, cut };
+}
+
+function toRelatedItem(row: FeedItemRow): FeedRelatedItem {
+  return {
+    id: row.id,
+    ku_id: row.ku_id,
+    target_entity_id: row.target_entity_id,
+    target_entity_name: row.target_entity_name,
+    kind: row.kind as IntelligenceKind,
+    title: row.title,
+    source_name: row.source_name,
+    event_time: row.event_time,
+  };
+}
+
+/** 在卡片上补齐同一事件的其余记录与涉及的全部关注公司（含本条的公司；只有一家时不写 target_entity_names） */
+function attachRelated(item: FeedItem, rows: FeedItemRow[]): FeedItem {
+  const related = rows.filter((row) => row.id !== item.id).map(toRelatedItem);
+  if (related.length === 0) return item;
+  const names = [...new Set([item.target_entity_name, ...related.map((r) => r.target_entity_name)])];
+  if (names.length > 1) item.target_entity_names = names;
+  item.related = related;
+  return item;
+}
+
+/**
+ * 每组生成一张卡片：代表条目取摘要最长的一条（上游重复收录时它通常信息最全），其余记录放入 related。
+ * 摘要等长时依次按事件时间最新、首次发现最新、KU ID 决胜：item ID 是随机 UUID，用它决胜会让同一事件每次加载显示不同标题
+ */
+function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][]): FeedItem[] {
+  const representatives = groups.map((rows) => [...rows].sort(
+    (a, b) => b.summary.length - a.summary.length
+      || b.sort_at - a.sort_at
+      || b.first_seen_at - a.first_seen_at
+      || (a.ku_id < b.ku_id ? -1 : 1),
+  )[0]);
+  return attachParticipants(db, representatives).map((item, index) => {
+    const rows = groups[index];
+    const readTimes = rows.flatMap((row) => (row.read_at === null ? [] : [row.read_at]));
+    // 组内只要有一条没读过，卡片就按未读显示
+    item.read_at = readTimes.length === rows.length ? Math.min(...readTimes) : null;
+    return attachRelated(item, rows);
+  });
 }
 
 function timeGrainLabel(grain: string): string {
@@ -153,7 +233,8 @@ export function getEvidence(
 ): { evidence: EvidenceResponse } | { error: string; status: number } {
   const row = getItemVisibleToUser(db, userId, itemId);
   if (!row) return { error: "情报不存在或无权查看", status: 404 };
-  const item = attachParticipants(db, [row])[0];
+  // 详情页与情报流卡片的归并结果一致：同一事件的其余记录一并列出，从任一条进入都能看到全貌
+  const item = attachRelated(attachParticipants(db, [row])[0], listSiblingRows(db, userId, itemId));
   const paths = item.paths;
   const relation = paths[0]?.relation_id ? getRelation(db, paths[0].relation_id) : null;
   const target = getEntity(db, row.target_entity_id);
@@ -189,6 +270,11 @@ export function getEvidence(
       limitations,
     },
   };
+}
+
+/** 把当前关注范围内的全部未读情报标为已读，返回处理的条数 */
+export function markAllRead(db: IntelligenceDatabase, userId: string, now = Date.now()): number {
+  return markAllItemsRead(db, userId, now);
 }
 
 export function markRead(db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now()): boolean {
@@ -238,6 +324,7 @@ export function entitySyncStatus(db: IntelligenceDatabase, entityId: string): Sy
   return {
     entity_id: row.entity_id,
     status: row.status as SyncStatus["status"],
+    ...(isDirectSyncActive(db, entityId) ? { syncing: true } : {}),
     last_attempt_at: row.last_attempt_at,
     last_success_at: row.last_success_at,
     coverage_from: row.coverage_from,

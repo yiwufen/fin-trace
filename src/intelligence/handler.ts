@@ -9,7 +9,7 @@ import {
 } from "./db/repositories.js";
 import { addWatch, listWatchlist, patchWatchSettings, removeWatch } from "./services/watchlist.js";
 import {
-  entitySyncStatus, getEvidence, getFeed, getItemDetail, getSaved, getUnreadCount, markRead, setSaved,
+  entitySyncStatus, getEvidence, getFeed, getItemDetail, getSaved, getUnreadCount, markAllRead, markRead, setSaved,
 } from "./services/feed.js";
 import { searchEntities } from "./kg/entity-resolver.js";
 import type { IntelligenceKind } from "./types.js";
@@ -168,6 +168,12 @@ export async function handleIntelligenceRequest(
   }
   if (path === "/api/account/feed/unread-count" && method === "GET") {
     send(res, 200, { count: getUnreadCount(db, userId) });
+    return true;
+  }
+  if (path === "/api/account/feed/read-all" && method === "POST") {
+    // 固定路径放在 /feed/:id 之前，否则会被当成 itemId
+    const marked = markAllRead(db, userId);
+    send(res, 200, { ok: true, marked, count: getUnreadCount(db, userId) });
     return true;
   }
   if (path === "/api/account/saved" && method === "GET") {

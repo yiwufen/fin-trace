@@ -2,14 +2,15 @@
 // 运行: npx tsx tests/unit/intelligence-core.test.ts
 
 import { strict as assert } from "node:assert";
-import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
+import { openIntelligenceDatabase, type IntelligenceDatabase } from "../../src/intelligence/db/database.js";
+import type { EntityRecord } from "../../src/intelligence/types.js";
 import {
   ensureEntity, getEntity, listWatches, upsertEvent, upsertEventParticipant,
-  upsertIntelligenceItem, setBaselineForPendingWatches, upsertSyncState, getSyncState,
+  upsertIntelligenceItem, lowerWatchBaselinesToSyncStart, upsertSyncState, getSyncState,
   listEventsForEntity,
 } from "../../src/intelligence/db/repositories.js";
 import { addWatch, listWatchlist, removeWatch } from "../../src/intelligence/services/watchlist.js";
-import { getFeed, getUnreadCount, markRead, setSaved, getSaved, getEvidence } from "../../src/intelligence/services/feed.js";
+import { getFeed, getUnreadCount, markAllRead, markRead, setSaved, getSaved, getEvidence } from "../../src/intelligence/services/feed.js";
 import { DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
 import { clearEntitySearchCache, searchEntities } from "../../src/intelligence/kg/entity-resolver.js";
 import type { KgGatewayLike, KgCallOutcome } from "../../src/intelligence/kg/gateway.js";
@@ -52,9 +53,9 @@ const iso = new Date(now).toISOString();
 
 await test("迁移版本与表结构", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 4);
+  assert.equal(row?.user_version, 5);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
-  for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence"]) {
+  for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
   }
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
@@ -120,19 +121,57 @@ await test("已有缓存时关注建立个人基线", () => {
   assert.ok(watch?.baseline_at, "缓存已就绪时应写入基线");
 });
 
-await test("初始化完成后补齐待定基线", () => {
+await test("同步完成后个人基线不晚于同步开始时间：等待期间的情报计为未读，之后的同步不抬高基线", () => {
   const pendingEntity = ensureEntity(db, { kg_entity_id: "kg_pending", canonical_name: "待初始化公司" }, now);
   const config = { ...DEFAULT_INTELLIGENCE_CONFIG, limits: { ...DEFAULT_INTELLIGENCE_CONFIG.limits, watchlist_per_user: 10 } };
   addWatch(db, "user_d", pendingEntity.id, config, now);
   const before = listWatches(db, "user_d").find((w) => w.entity_id === pendingEntity.id);
-  assert.equal(before?.baseline_at, null);
-  const changed = setBaselineForPendingWatches(db, pendingEntity.id, new Date(now + 1000).toISOString(), new Date(now + 5000).toISOString());
-  assert.equal(changed, 1);
+  assert.equal(before?.baseline_at, null, "公司还没有档案时不建基线");
+  // 同步开始（now+1000）之后、结束之前才点关注的人，同样在等这批结果
+  addWatch(db, "user_d2", pendingEntity.id, config, now + 2000);
+  const changed = lowerWatchBaselinesToSyncStart(db, pendingEntity.id, now + 1000);
+  assert.equal(changed, 2, "两位关注者的基线都落到同步开始时间");
   const after = listWatches(db, "user_d").find((w) => w.entity_id === pendingEntity.id);
-  assert.ok(after?.baseline_at);
+  assert.equal(after?.baseline_at, new Date(now + 1000).toISOString());
+
+  // 同步在开始时间同一毫秒写入一条情报：对两人都是未读（按毫秒比较，不能因为截断到秒而丢掉）
+  upsertEvent(db, {
+    ku_id: "ku_pending_1", event_type: "sanction", summary: "待初始化公司受到处罚",
+    description: "待初始化公司受到处罚", event_time: "2026-12-20", published_at: null,
+    cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now + 1000);
+  upsertIntelligenceItem(db, {
+    target_entity_id: pendingEntity.id, event_id: "ku_pending_1", kind: "direct",
+    title: "待初始化公司受到处罚", summary: "待初始化公司受到处罚",
+    relevance_reason: "事件参与方包含「待初始化公司」", impact_status: "unknown",
+  }, now + 1000);
+  assert.equal(getUnreadCount(db, "user_d"), 1);
+  assert.equal(getUnreadCount(db, "user_d2"), 1, "同步进行期间才关注的人也把这批结果视为未读");
+
+  const later = lowerWatchBaselinesToSyncStart(db, pendingEntity.id, now + 100_000);
+  assert.equal(later, 0, "基线已不晚于同步开始时间时不改动");
+  assert.equal(listWatches(db, "user_d").find((w) => w.entity_id === pendingEntity.id)?.baseline_at, new Date(now + 1000).toISOString());
 });
 
-await test("同一事件涉及两家关注公司：读过一条后另一条也计为已读，收藏不受影响", async () => {
+await test("已建档案的公司：后来关注的人不把历史情报当未读", () => {
+  const cached = ensureEntity(db, { kg_entity_id: "kg_cached", canonical_name: "已缓存公司" }, now);
+  upsertEvent(db, {
+    ku_id: "ku_cached_1", event_type: "dividend", summary: "已缓存公司公告分红",
+    description: "已缓存公司公告分红", event_time: "2026-12-18", published_at: null,
+    cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertIntelligenceItem(db, {
+    target_entity_id: cached.id, event_id: "ku_cached_1", kind: "direct",
+    title: "已缓存公司公告分红", summary: "已缓存公司公告分红",
+    relevance_reason: "事件参与方包含「已缓存公司」", impact_status: "unknown",
+  }, now);
+  upsertSyncState(db, { entity_id: cached.id, status: "partial", last_success_at: now, limits: [] }, now);
+  const config = { ...DEFAULT_INTELLIGENCE_CONFIG, limits: { ...DEFAULT_INTELLIGENCE_CONFIG.limits, watchlist_per_user: 10 } };
+  assert.equal(addWatch(db, "user_cached", cached.id, config, now + 60_000).ok, true);
+  assert.equal(getUnreadCount(db, "user_cached"), 0, "覆盖不完整但已有档案：历史情报不计未读");
+});
+
+await test("同一事件涉及两家关注公司：合并成一张卡片，读过即整组已读，收藏不受影响", async () => {
   const shareDb = await openIntelligenceDatabase(":memory:");
   const a = ensureEntity(shareDb, { kg_entity_id: "kg_share_a", canonical_name: "共享甲公司" }, now);
   const b = ensureEntity(shareDb, { kg_entity_id: "kg_share_b", canonical_name: "共享乙公司" }, now);
@@ -151,16 +190,31 @@ await test("同一事件涉及两家关注公司：读过一条后另一条也�
   const itemB = upsertIntelligenceItem(shareDb, { ...base, target_entity_id: b.id, relevance_reason: "事件参与方包含「共享乙公司」" }, now + 3000);
   const feed = getFeed(shareDb, "user_share", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
   assert.ok("response" in feed);
-  assert.equal(feed.response.items.length, 2, "两家公司各一条情报（卡片合并是待办）");
-  assert.equal(getUnreadCount(shareDb, "user_share"), 2);
-  assert.equal(setSaved(shareDb, "user_share", itemB.id, true, now + 4000), true);
-  assert.equal(markRead(shareDb, "user_share", itemA.id, now + 5000), true);
-  assert.equal(getUnreadCount(shareDb, "user_share"), 0, "读过一条后另一条不再计为未读");
-  const stateB = shareDb.get<{ read_at: number | null; saved_at: number | null }>(
-    "SELECT read_at, saved_at FROM user_item_states WHERE user_id = ? AND item_id = ?", "user_share", itemB.id,
+  assert.equal(feed.response.items.length, 1, "两家公司的情报合并成一张卡片");
+  const card = feed.response.items[0];
+  assert.equal(card.related?.length, 1, "另一条记录放在关联记录里");
+  assert.deepEqual([...(card.target_entity_names ?? [])].sort(), ["共享乙公司", "共享甲公司"], "卡片列出涉及的全部关注公司");
+  assert.equal(card.read_at, null);
+  assert.equal(getUnreadCount(shareDb, "user_share"), 1, "未读数按事件计");
+
+  // 详情页与卡片的归并一致：从任一条进入都能看到同一事件的其余记录
+  const detail = getEvidence(shareDb, "user_share", card.id, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in detail);
+  assert.deepEqual(detail.evidence.item.related?.map((r) => r.id), card.related?.map((r) => r.id));
+  const otherId = card.related![0].id;
+  const otherDetail = getEvidence(shareDb, "user_share", otherId, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in otherDetail);
+  assert.deepEqual(otherDetail.evidence.item.related?.map((r) => r.id), [card.id]);
+
+  const savedId = otherId;
+  assert.equal(setSaved(shareDb, "user_share", savedId, true, now + 4000), true);
+  assert.equal(markRead(shareDb, "user_share", card.id, now + 5000), true);
+  assert.equal(getUnreadCount(shareDb, "user_share"), 0, "读过卡片后整组不再计为未读");
+  const stateOther = shareDb.get<{ read_at: number | null; saved_at: number | null }>(
+    "SELECT read_at, saved_at FROM user_item_states WHERE user_id = ? AND item_id = ?", "user_share", savedId,
   );
-  assert.equal(stateB?.read_at, now + 5000, "兄弟条目写入同一已读时间");
-  assert.equal(stateB?.saved_at, now + 4000, "同步已读不改动收藏状态");
+  assert.equal(stateOther?.read_at, now + 5000, "兄弟条目写入同一已读时间");
+  assert.equal(stateOther?.saved_at, now + 4000, "同步已读不改动收藏状态");
   const saved = getSaved(shareDb, "user_share", null, 20);
   assert.ok(!("error" in saved));
   assert.equal(saved.items.length, 1, "收藏不被同步到兄弟条目");
@@ -379,6 +433,157 @@ await test("搜索：没有精确匹配时给出相近提示", async () => {
   const result = await searchEntities(searchCtx(new LookupGateway([company("ent_catl", "宁德时代", ["CATL"])])), "宁德", now);
   assert.equal(result.ambiguous, false);
   assert.ok(result.message.includes("相近"), "无精确匹配应提示用户确认");
+});
+
+// ─── 情报流：按事件时间排序、同一事件归并、全部已读、覆盖统计 ───
+
+/** 建一个只有一家关注公司的库，返回写入一条直接情报的函数（入库时间与事件时间可以不同） */
+async function feedDbWithWatch(prefix: string): Promise<{ db: IntelligenceDatabase; entity: EntityRecord; insert: (kuId: string, eventTime: string | null, createdAt: number, clusterId?: string | null) => string }> {
+  const feedDb = await openIntelligenceDatabase(":memory:");
+  const watched = ensureEntity(feedDb, { kg_entity_id: `kg_${prefix}`, canonical_name: `${prefix}公司` }, now);
+  assert.equal(addWatch(feedDb, `user_${prefix}`, watched.id, DEFAULT_INTELLIGENCE_CONFIG, now).ok, true);
+  const insert = (kuId: string, eventTime: string | null, createdAt: number, clusterId: string | null = null): string => {
+    upsertEvent(feedDb, {
+      ku_id: kuId, event_type: "rating_change", summary: `${prefix}事件 ${kuId}`, description: `${prefix}事件 ${kuId}`,
+      event_time: eventTime, published_at: null, cluster_id: clusterId, source_name: null, source_url: null, payload: null,
+    }, createdAt);
+    return upsertIntelligenceItem(feedDb, {
+      target_entity_id: watched.id, event_id: kuId, kind: "direct",
+      title: `${prefix}事件 ${kuId}`, summary: `${prefix}事件 ${kuId}`,
+      relevance_reason: `事件参与方包含「${prefix}公司」`, impact_status: "unknown",
+    }, createdAt).id;
+  };
+  return { db: feedDb, entity: watched, insert };
+}
+
+await test("情报流按事件发生时间倒序：晚入库的旧事件不排到前面，时间无法解析时按首次发现时间", async () => {
+  const { db: orderDb, insert } = await feedDbWithWatch("排序");
+  // 入库顺序与发生顺序相反：最早发生的事件最后入库
+  insert("ku_order_new", "2026-12-20T02:00:00Z", now);
+  insert("ku_order_mid", "2026-12-10", now + 1000);
+  insert("ku_order_old_late", "2026-11-01", now + 2000);
+  // 上游给不出可解析的时间：按首次发现时间排，不丢
+  insert("ku_order_unknown", "上游未给出时间", now + 3000);
+  const feed = getFeed(orderDb, "user_排序", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in feed);
+  assert.deepEqual(feed.response.items.map((i) => i.event_id), ["ku_order_unknown", "ku_order_new", "ku_order_mid", "ku_order_old_late"]);
+  const unknown = feed.response.items[0];
+  assert.equal(unknown.event.event_time, "上游未给出时间", "原始时间原样保留");
+  assert.ok("evidence" in getEvidence(orderDb, "user_排序", unknown.id, DEFAULT_INTELLIGENCE_CONFIG), "时间无法解析的情报仍可查看证据");
+  orderDb.close();
+});
+
+await test("同一事件的多条记录合并成一张卡片：翻页不丢记录、不重复，未读按事件计", async () => {
+  const { db: clusterDb, insert } = await feedDbWithWatch("聚类");
+  // 12-20 三条同一事件；12-19 两条同一事件（其中一条的时间写成 12-18，仍按聚类归并）；12-17 一条独立事件
+  const ids = [
+    insert("ku_c1", "2026-12-20", now, "clu_a"), insert("ku_c2", "2026-12-20", now, "clu_a"), insert("ku_c3", "2026-12-20", now, "clu_a"),
+    insert("ku_c4", "2026-12-19", now, "clu_b"), insert("ku_c5", "2026-12-18", now, "clu_b"),
+    insert("ku_c6", "2026-12-17", now),
+  ];
+  const query = (cursor: string | null) => {
+    const result = getFeed(clusterDb, "user_聚类", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor, limit: 2 });
+    assert.ok("response" in result);
+    return result.response;
+  };
+  const page1 = query(null);
+  assert.equal(page1.items.length, 2, "每页最多两张卡片");
+  // 代表条目取摘要最长的一条；摘要等长时按事件时间最新、KU ID 决胜，不依赖随机的 item ID
+  assert.equal(page1.items[0].related?.length, 2, "同一聚类的三条记录并进一张卡片");
+  assert.deepEqual([page1.items[0].event_id, ...page1.items[0].related!.map((r) => r.ku_id)].sort(), ["ku_c1", "ku_c2", "ku_c3"]);
+  assert.equal(page1.items[0].event_id, "ku_c1", "摘要与时间都相同时按 KU ID 取代表");
+  assert.equal(page1.items[1].event_id, "ku_c4", "摘要等长时取事件时间最新的记录作代表");
+  assert.deepEqual(page1.items[1].related?.map((r) => r.ku_id), ["ku_c5"], "聚类相同但时间不同的记录也并进同一张卡片");
+  assert.ok(page1.next_cursor, "还有剩余记录");
+  const page2 = query(page1.next_cursor);
+  assert.deepEqual(page2.items.map((i) => i.event_id), ["ku_c6"]);
+  assert.equal(page2.next_cursor, null, "最后一页不再给游标");
+  const seen = [page1.items[0].id, ...page1.items[0].related!.map((r) => r.id), page1.items[1].id, ...page1.items[1].related!.map((r) => r.id), ...page2.items.map((i) => i.id)];
+  assert.deepEqual([...seen].sort(), [...ids].sort(), "两页合起来恰好是全部 6 条记录");
+  assert.equal(new Set(seen).size, seen.length, "跨页不重复");
+  assert.equal(getUnreadCount(clusterDb, "user_聚类"), 3, "未读数按事件计：3 个事件");
+
+  // 只看未读时按卡片计满一页；读过卡片里任一条记录，整张卡片算已读
+  markRead(clusterDb, "user_聚类", page1.items[0].related![0].id, now + 1000);
+  assert.equal(getUnreadCount(clusterDb, "user_聚类"), 2);
+  const unread = getFeed(clusterDb, "user_聚类", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: true, cursor: null, limit: 1 });
+  assert.ok("response" in unread);
+  assert.equal(unread.response.items.length, 1, "未读筛选下仍按卡片计满一页");
+  assert.equal(unread.response.items[0].event_id, "ku_c4");
+  clusterDb.close();
+});
+
+await test("全部已读：只处理本人的未读，收藏状态保留，其他账号不受影响", async () => {
+  const { db: readDb, insert } = await feedDbWithWatch("已读");
+  const first = insert("ku_read_1", "2026-12-20", now);
+  const second = insert("ku_read_2", "2026-12-19", now);
+  assert.equal(getUnreadCount(readDb, "user_已读"), 2);
+  assert.equal(setSaved(readDb, "user_已读", first, true, now + 1000), true);
+  assert.equal(markAllRead(readDb, "user_已读", now + 2000), 2);
+  assert.equal(getUnreadCount(readDb, "user_已读"), 0);
+  const states = readDb.all<{ item_id: string; read_at: number | null; saved_at: number | null }>(
+    "SELECT item_id, read_at, saved_at FROM user_item_states WHERE user_id = ? ORDER BY item_id", "user_已读",
+  );
+  assert.deepEqual(states.map((s) => s.read_at), [now + 2000, now + 2000]);
+  assert.deepEqual(states.filter((s) => s.saved_at !== null).map((s) => s.item_id), [first], "全部已读不改动收藏");
+  assert.equal(markAllRead(readDb, "user_已读", now + 3000), 0, "没有未读时不写入");
+  assert.equal(getUnreadCount(readDb, "user_已读"), 0);
+  const other = getFeed(readDb, "user_其他", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in other);
+  assert.equal(other.response.items.length, 0, "未关注的人看不到，也不能被标记");
+  assert.ok(second);
+  readDb.close();
+});
+
+await test("覆盖统计：有数据但未完全覆盖的公司计入已更新，尚未同步的计入建立档案中", async () => {
+  const covDb = await openIntelligenceDatabase(":memory:");
+  const watched = ensureEntity(covDb, { kg_entity_id: "kg_cov", canonical_name: "覆盖公司" }, now);
+  addWatch(covDb, "user_cov", watched.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  const query = () => {
+    const result = getFeed(covDb, "user_cov", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+    assert.ok("response" in result);
+    return result.response.coverage;
+  };
+  assert.deepEqual([query().watchlist_count, query().ready_count, query().initializing_count], [1, 0, 1]);
+  upsertSyncState(covDb, {
+    entity_id: watched.id, status: "partial", last_success_at: now,
+    limits: ["还有部分日期的事件没查完，稍后自动继续补查"],
+  }, now);
+  const coverage = query();
+  assert.deepEqual([coverage.ready_count, coverage.initializing_count], [1, 0], "覆盖不完整但已有数据：计入已更新");
+  assert.deepEqual(coverage.limits, ["还有部分日期的事件没查完，稍后自动继续补查"]);
+  assert.equal(coverage.last_success_at, now);
+  covDb.close();
+});
+
+await test("人物与产品不能关注，公司与机构可以；搜索候选给出不能关注的原因", async () => {
+  const person = ensureEntity(db, { kg_entity_id: "kg_person", canonical_name: "某人物", entity_type: "Person" }, now);
+  const blocked = addWatch(db, "user_type", person.id, DEFAULT_INTELLIGENCE_CONFIG, now);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "not_subscribable");
+  assert.ok(blocked.message?.includes("公司与机构"), "拒绝原因对用户可读");
+  const product = ensureEntity(db, { kg_entity_id: "kg_product", canonical_name: "某产品", entity_type: "product" }, now);
+  assert.equal(addWatch(db, "user_type", product.id, DEFAULT_INTELLIGENCE_CONFIG, now).ok, false);
+  const untyped = ensureEntity(db, { kg_entity_id: "kg_untyped", canonical_name: "未标类型的机构" }, now);
+  assert.equal(addWatch(db, "user_type", untyped.id, DEFAULT_INTELLIGENCE_CONFIG, now).ok, true, "上游没有标注类型时不拦截");
+  const organization = ensureEntity(db, { kg_entity_id: "kg_org", canonical_name: "某基金会", entity_type: "Organization" }, now);
+  assert.equal(addWatch(db, "user_type", organization.id, DEFAULT_INTELLIGENCE_CONFIG, now).ok, true);
+
+  clearEntitySearchCache();
+  const gateway = new LookupGateway([
+    { entity_id: "kg_person", canonical_name: "某人物", entity_type: "Person", aliases: [] },
+    company("ent_institute", "某研究院", []),
+    { entity_id: "kg_fund", canonical_name: "某基金会二号", entity_type: "Organization", aliases: [] },
+  ]);
+  const result = await searchEntities(searchCtx(gateway), "某基金会二号", now);
+  const candidate = result.candidates.find((c) => c.name === "某基金会二号");
+  assert.equal(candidate?.subscribable, true);
+  const personResult = await searchEntities(searchCtx(new LookupGateway([
+    { entity_id: "kg_person", canonical_name: "某人物", entity_type: "Person", aliases: [] },
+  ])), "某人物", now);
+  const personCandidate = personResult.candidates.find((c) => c.name === "某人物");
+  assert.equal(personCandidate?.subscribable, false);
+  assert.ok(personCandidate?.blocked_reason?.includes("公司与机构"));
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

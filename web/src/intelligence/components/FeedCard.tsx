@@ -1,11 +1,51 @@
-// 情报卡片 — 顺序：标题 → 关注公司 → 关联依据 → 时间与线索来源 → 操作
+// 情报卡片 — 顺序：标题 → 关注公司 → 关联依据 → 时间与线索来源 → 同一事件的其余记录 → 操作
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button } from "./ui";
 import {
-    feedHeadline, formatEventRelative, impactPresentation, kindPresentation, relationTypeLabel, sameText,
-    verificationPresentation,
+    feedCompaniesLabel, feedHeadline, formatEventRelative, impactPresentation, kindPresentation, relationTypeLabel,
+    relatedSummary, sameText, verificationPresentation,
 } from "../format";
-import type { FeedItem } from "../types";
+import type { FeedItem, FeedRelatedItem } from "../types";
+
+/**
+ * 同一事件的其余记录：默认折叠成一行说明，展开后每条可单独查看证据。
+ * 情报流卡片与证据详情页共用，保证两处的归并结果一致
+ */
+export function RelatedRecords({ related, onOpen }: { related: FeedRelatedItem[] | undefined; onOpen: (id: string) => void }): ReactNode {
+    const [open, setOpen] = useState(false);
+    if (!related || related.length === 0) return null;
+    return (
+        <div className="mt-2">
+            <button
+                type="button"
+                onClick={() => setOpen((v) => !v)}
+                aria-expanded={open}
+                className="inline-flex items-center gap-1 text-xs text-gray-500 hover:text-blue-700 transition-colors"
+            >
+                <svg className={`w-3 h-3 transition-transform ${open ? "rotate-90" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                </svg>
+                {relatedSummary({ related })}
+            </button>
+            {open && (
+                <ul className="mt-2 space-y-2 border-l border-gray-200 pl-3">
+                    {related.map((record) => (
+                        <li key={record.id}>
+                            <button type="button" onClick={() => onOpen(record.id)} className="text-left text-xs text-gray-700 hover:text-blue-700 leading-relaxed">
+                                {record.title}
+                            </button>
+                            <p className="text-[11px] text-gray-400 mt-0.5">
+                                {record.target_entity_name} · KU {record.ku_id}
+                                {record.source_name ? ` · ${record.source_name}` : ""}
+                            </p>
+                        </li>
+                    ))}
+                </ul>
+            )}
+        </div>
+    );
+}
 
 export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy, saveBusy, compact }: {
   item: FeedItem;
@@ -55,7 +95,7 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
         </h3>
       </button>
       <p className="text-xs text-gray-500 mt-1.5">
-        关注公司 <button type="button" onClick={() => onOpen(item.id)} className="font-medium text-gray-700 hover:text-blue-700">{item.target_entity_name}</button>
+        关注公司 <button type="button" onClick={() => onOpen(item.id)} className="font-medium text-gray-700 hover:text-blue-700">{feedCompaniesLabel(item)}</button>
       </p>
       {!compact && !sameText(item.summary, headline) && <p className="text-sm text-gray-700 mt-2 leading-relaxed">{item.summary}</p>}
       <p className="text-xs text-gray-500 mt-2 leading-relaxed">
@@ -74,6 +114,7 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
           ? <span>有原文链接{item.event.source_name ? ` · ${item.event.source_name}` : ""}</span>
           : <span>{item.event.source_name ? `来源：${item.event.source_name} · 无原文链接` : "上游未提供原文链接"}</span>}
       </div>
+      <RelatedRecords related={item.related} onOpen={onOpen} />
 
       <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-gray-100">
         <Button size="sm" onClick={() => onOpen(item.id)}>查看证据</Button>

@@ -90,6 +90,9 @@ export const intelligenceApi = {
 
   markRead: (itemId: string) => request<{ ok: boolean }>(`/feed/${encode(itemId)}/read`, { method: "POST" }),
 
+  /** 把当前关注范围内的全部未读情报标为已读，返回处理的条数与剩余未读数 */
+  markAllRead: () => request<{ ok: boolean; marked: number; count: number }>("/feed/read-all", { method: "POST" }),
+
   setSaved: (itemId: string, saved: boolean) =>
     request<{ ok: boolean; saved: boolean }>(`/feed/${encode(itemId)}/save`, { method: saved ? "PUT" : "DELETE" }),
 

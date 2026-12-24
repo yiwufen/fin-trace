@@ -20,6 +20,8 @@ export interface EntityCandidate {
   resolution_status: EntityResolutionStatus;
   kg_entity_id: string | null;
   subscribable: boolean;
+  /** 不能关注时的用户可读原因；可关注时省略 */
+  blocked_reason?: string;
 }
 
 export interface WatchlistEntry {
@@ -50,6 +52,8 @@ export type SyncStatusKind =
 export interface SyncStatus {
   entity_id: string;
   status: SyncStatusKind;
+  /** 直接同步任务正在执行或已到期待领取（从点「立即同步」到完成之间）；仅在 true 时出现，旧客户端可忽略 */
+  syncing?: boolean;
   last_attempt_at: number | null;
   last_success_at: number | null;
   coverage_from: string | null;
@@ -133,8 +137,24 @@ export interface RelationRecord {
   last_sync_at: number | null;
 }
 
+/** 同一事件被上游收录成多条记录（同一 cluster_id）或涉及多家关注公司时，卡片合并展示，其余记录放在这里 */
+export interface FeedRelatedItem {
+  id: string;
+  ku_id: string;
+  target_entity_id: string;
+  target_entity_name: string;
+  kind: IntelligenceKind;
+  title: string;
+  source_name: string | null;
+  event_time: string | null;
+}
+
 export interface FeedItem extends IntelligenceItemRecord {
   event: EventRecord;
+  /** 这张卡片涉及的全部关注公司（含代表条目的公司）；只有一家时省略 */
+  target_entity_names?: string[];
+  /** 同一事件的其余记录；没有时省略 */
+  related?: FeedRelatedItem[];
 }
 
 export interface FeedResponse {
@@ -142,7 +162,10 @@ export interface FeedResponse {
   next_cursor: string | null;
   coverage: {
     watchlist_count: number;
+    /** 已完成同步的公司数：已更新、确认无记录或有数据但未完全覆盖 */
     ready_count: number;
+    /** 尚在建立档案的公司数 */
+    initializing_count: number;
     last_success_at: number | null;
     limits: string[];
   };

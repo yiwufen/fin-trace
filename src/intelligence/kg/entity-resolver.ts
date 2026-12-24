@@ -39,7 +39,20 @@ export function clearEntitySearchCache(): void {
   searchCache.clear();
 }
 
+/** 不支持关注的主体类型：人物、产品、行业与概念、事件、地点、政策等。上游没有标注类型时不拦截 */
+const NON_ORGANIZATION_TYPE = /person|people|individual|product|industry|sector|concept|theme|event|location|place|region|country|city|policy|regulation/i;
+
+/** 情报同步按公司档案查询事件，只有公司与机构可以关注 */
+export function isOrganizationType(type: string | null | undefined): boolean {
+  if (!type) return true;
+  return !NON_ORGANIZATION_TYPE.test(type.trim());
+}
+
+export const NON_ORGANIZATION_REASON = "仅支持关注公司与机构，人物、产品、概念等暂不支持";
+
 function toCandidate(entity: EntityRecord, aliases: string[]): EntityCandidate {
+  const identified = entity.resolution_status === "verified" && !!entity.kg_entity_id;
+  const organization = isOrganizationType(entity.entity_type);
   return {
     id: entity.id,
     name: entity.canonical_name,
@@ -47,7 +60,9 @@ function toCandidate(entity: EntityRecord, aliases: string[]): EntityCandidate {
     aliases: aliases.filter((a) => a !== entity.canonical_name),
     resolution_status: entity.resolution_status,
     kg_entity_id: entity.kg_entity_id,
-    subscribable: entity.resolution_status === "verified" && !!entity.kg_entity_id,
+    subscribable: identified && organization,
+    // 身份明确但类型不支持时单独说明原因；身份未核验的原因由 resolution_status 表达
+    ...(identified && !organization ? { blocked_reason: NON_ORGANIZATION_REASON } : {}),
   };
 }
 

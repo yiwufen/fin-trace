@@ -6,11 +6,14 @@ import type { EntityDetail, EventRecord, RelationRecord } from "../types";
 import {
   buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, formatDate,
   formatRelative, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
-      eventTimeLabel, eventTypeLabel, participantLabel, syncStatusPresentation, verificationPresentation,
+      eventTimeLabel, eventTypeLabel, participantLabel, syncBadgePresentation, verificationPresentation,
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
 import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle } from "../components/ui";
+
+const SYNC_NOTICE = "正在同步，完成后自动更新状态";
+const WATCH_NOTICE = "已关注，正在建立档案";
 
 export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
@@ -51,14 +54,21 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
   }, [load]);
 
   const initializing = !detail?.sync_status || detail.sync_status.status === "initializing";
+  const syncing = !!detail?.sync_status?.syncing;
+  // 建档中每 8 秒、同步中每 5 秒查一次状态；结束后整页刷新，带出新事件与覆盖区间
   useInterval(async () => {
-    if (!initializing) return;
+    if (!initializing && !syncing) return;
     try {
       const status = await intelligenceApi.entityStatus(entityId);
       setDetail((prev) => prev ? { ...prev, sync_status: status.status } : prev);
-      if (status.status && status.status.status !== "initializing") void load();
+      const settled = !!status.status && status.status.status !== "initializing" && !status.status.syncing;
+      if (settled) {
+        // 进行中的提示随状态一起收尾，避免「正在同步」与「已更新」并存
+        setNotice((prev) => (prev === SYNC_NOTICE || prev === WATCH_NOTICE ? null : prev));
+        void load();
+      }
     } catch { /* 静默 */ }
-  }, initializing ? 8_000 : null);
+  }, syncing ? 5_000 : initializing ? 8_000 : null);
 
   const toggleWatch = useCallback(async () => {
     if (!detail) return;
@@ -71,7 +81,7 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
         setNotice("已取消关注");
       } else {
         await intelligenceApi.watch(entityId);
-        setNotice("已关注，正在建立档案");
+        setNotice(WATCH_NOTICE);
       }
       await load();
     } catch (err) {
@@ -85,8 +95,9 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
     setBusy("sync");
     try {
       await intelligenceApi.requestSync(entityId);
-      setNotice("已安排同步，稍后自动刷新状态");
-      window.setTimeout(() => void load(), 3000);
+      setNotice(SYNC_NOTICE);
+      // 服务端在返回前已领取任务，刷新后徽标即为「同步中」；轮询跟进到完成后整页更新
+      await load();
     } catch (err) {
       setNotice(errorMessage(err, "同步请求失败"));
     } finally {
@@ -107,7 +118,7 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
 
   const entity = detail.entity;
   const status = detail.sync_status;
-  const presentation = syncStatusPresentation(status?.status);
+  const presentation = syncBadgePresentation(status);
   const resolution = resolutionPresentation(entity.resolution_status);
   const verifiedRelations = relations.filter((r) => r.verification_status === "explicit");
 
@@ -131,7 +142,11 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
             <Button variant={detail.watching ? "secondary" : "primary"} loading={busy === "watch"} onClick={toggleWatch}>
               {detail.watching ? "取消关注" : "关注此公司"}
             </Button>
-            {detail.watching && <Button variant="secondary" loading={busy === "sync"} onClick={syncNow}>立即同步</Button>}
+            {detail.watching && (
+              <Button variant="secondary" loading={busy === "sync"} disabled={!!status?.syncing} onClick={syncNow}>
+                {status?.syncing ? "同步中…" : "立即同步"}
+              </Button>
+            )}
           </div>
         </div>
         {notice && <p className="text-xs text-gray-500 mt-3">{notice}</p>}

@@ -4,11 +4,12 @@ import type { ReactNode } from "react";
 import { IntelligenceApiError, intelligenceApi, errorMessage } from "../api";
 import type { EvidenceResponse, FeedItem } from "../types";
 import {
-  buildResearchDraft, feedHeadline, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
+  buildResearchDraft, feedCompaniesLabel, feedHeadline, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
       eventTimeLabel, eventTypeLabel, participantRoleLabel, sameText, verificationPresentation,
 } from "../format";
 import { notifyUnreadChanged } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
+import { RelatedRecords } from "../components/FeedCard";
 import { Badge, Button, ErrorState, Loading, SectionTitle } from "../components/ui";
 
 /** 时间精度说明：上游按上下文推断时明确告知，避免用户把推断日期当精确时间 */
@@ -110,8 +111,9 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
     valid_from: null, valid_to: null, reviewed_at: null, evidence_ku_ids: path.evidence_ku_ids, updated_at: item.created_at, last_sync_at: null,
   } : null);
 
+  // 移动端底部留白：末尾的操作栏是 sticky，留白不够时最后一张卡片滚到底仍会被它盖住
   return (
-    <div className="max-w-3xl mx-auto px-4 md:px-6 py-4 md:py-6 space-y-5">
+    <div className="max-w-3xl mx-auto px-4 md:px-6 pt-4 pb-24 md:py-6 space-y-5">
       <button type="button" onClick={() => navigate("/app")} className="hidden md:inline-flex items-center gap-1 text-xs text-gray-500 hover:text-gray-700">
         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
         返回情报
@@ -126,13 +128,14 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
         <p className="text-sm text-gray-500 mt-1.5">
           关注公司{" "}
           <button type="button" onClick={() => navigate(`/app/company/${encodeURIComponent(target.id)}`)} className="font-medium text-gray-800 hover:text-blue-700">
-            {target.canonical_name}
+            {feedCompaniesLabel(item)}
           </button>
         </p>
         <p className="text-xs text-gray-400 mt-2">
           {formatDateTime(item.created_at)} 进入情报 · KU {event.ku_id}
           {event.source_doc_id && <span> · 上游文档 {event.source_doc_id}</span>}
         </p>
+        <RelatedRecords related={item.related} onOpen={(id) => navigate(`/app/intelligence/${encodeURIComponent(id)}`)} />
       </section>
 
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">

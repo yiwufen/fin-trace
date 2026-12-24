@@ -10,6 +10,8 @@ import { syncRelations } from "../services/relation.js";
 export interface JobExecutionResult {
   status: "done" | "failed";
   error?: string;
+  /** 同步服务给出的下次运行时间：有未查完的区间时是尽快重试，否则是常规周期；没有时由调度器按周期计算 */
+  nextRunAt?: number;
 }
 
 export async function runSyncJob(
@@ -26,12 +28,12 @@ export async function runSyncJob(
   try {
     const deps = { db, gateway, config, now: () => now };
     if (job.type === "relation") {
-      const result = await syncRelations(deps, entity, now);
-      return { status: result.limitations.some((l) => l.includes("失败")) ? "done" : "done" };
+      await syncRelations(deps, entity, now);
+      return { status: "done" };
     }
     const state = getSyncState(db, entity.id);
     const outcome = await syncDirectEntity(deps, entity, { initial: !state?.last_success_at });
-    return { status: outcome.status === "failed" ? "failed" : "done", error: outcome.error };
+    return { status: outcome.status === "failed" ? "failed" : "done", error: outcome.error, nextRunAt: outcome.nextRunAt };
   } finally {
     await gateway.close();
   }

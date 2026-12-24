@@ -3,9 +3,9 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { FeedItem, FeedResponse, IntelligenceKind } from "../types";
-import { buildResearchDraft, formatRelative, syncStatusPresentation } from "../format";
+import { buildResearchDraft, coverageLine, syncStatusPresentation } from "../format";
 import { useMe, useWorkspace } from "../../workspace/context";
-import { useInterval } from "../hooks";
+import { notifyUnreadChanged, useInterval } from "../hooks";
 import { FeedCard } from "../components/FeedCard";
 import { Button, EmptyState, ErrorState, Loading, Badge } from "../components/ui";
 
@@ -24,6 +24,7 @@ export function FeedPage(): ReactNode {
   const [reloadKey, setReloadKey] = useState(0);
   const [researchId, setResearchId] = useState<string | null>(null);
   const [saveBusyId, setSaveBusyId] = useState<string | null>(null);
+  const [markingAll, setMarkingAll] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -98,8 +99,30 @@ export function FeedPage(): ReactNode {
     }
   }, []);
 
+  // 全部已读：服务端处理当前关注范围内的全部未读（含还没加载的页）。只看未读时列表会清空，改为重新加载；
+  // 否则就地更新，保持用户的阅读位置
+  const hasUnread = data?.items.some((item) => item.read_at === null) ?? false;
+  const markAll = useCallback(async () => {
+    setMarkingAll(true);
+    try {
+      await intelligenceApi.markAllRead();
+      if (unreadOnly) {
+        void load();
+      } else {
+        const markedAt = Date.now();
+        setData((prev) => prev ? { ...prev, items: prev.items.map((item) => ({ ...item, read_at: item.read_at ?? markedAt })) } : prev);
+      }
+      notifyUnreadChanged();
+    } catch (err) {
+      setError(errorMessage(err, "标记已读失败"));
+    } finally {
+      setMarkingAll(false);
+    }
+  }, [unreadOnly, load]);
+
   const coverage = data?.coverage;
   const hasWatchlist = (coverage?.watchlist_count ?? 0) > 0;
+  const initializing = coverage?.initializing_count ?? 0;
   const nothingReady = hasWatchlist && (coverage?.ready_count ?? 0) === 0;
 
   return (
@@ -107,21 +130,15 @@ export function FeedPage(): ReactNode {
       {/* 覆盖状态 */}
       {coverage && (
         <section className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-            <span className="text-gray-800 font-medium">关注 {coverage.watchlist_count} 家</span>
-            <span className="text-gray-500">已就绪 {coverage.ready_count} 家</span>
-            <span className="text-gray-500">
-              {coverage.last_success_at ? `最近更新 ${formatRelative(coverage.last_success_at)}` : "尚未完成首次同步"}
-            </span>
-          </div>
+          <p className="text-sm text-gray-700 leading-relaxed">{coverageLine(coverage)}</p>
           {coverage.limits.length > 0 && (
             <div className="flex flex-wrap gap-1.5 mt-2">
               {coverage.limits.map((limit) => <Badge key={limit} tone="amber">{limit}</Badge>)}
             </div>
           )}
-          {nothingReady && (
+          {initializing > 0 && (
             <p className="text-xs text-gray-500 mt-2 leading-relaxed">
-              {syncStatusPresentation("initializing").hint}。完成后新事件会出现在这里。
+              {syncStatusPresentation("initializing").hint}，完成后新事件会出现在这里。
             </p>
           )}
         </section>
@@ -143,10 +160,23 @@ export function FeedPage(): ReactNode {
             {label}
           </button>
         ))}
-        <label className="ml-auto flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
-          <input type="checkbox" checked={unreadOnly} onChange={(e) => setUnreadOnly(e.target.checked)} className="rounded border-gray-300" />
-          只看未读
-        </label>
+        <div className="ml-auto flex items-center gap-3">
+          <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+            <input type="checkbox" checked={unreadOnly} onChange={(e) => setUnreadOnly(e.target.checked)} className="rounded border-gray-300" />
+            只看未读
+          </label>
+          {hasUnread && (
+            <button
+              type="button"
+              onClick={() => void markAll()}
+              disabled={markingAll}
+              title="把所有关注公司的未读情报标为已读"
+              className="text-xs text-gray-500 hover:text-blue-700 disabled:opacity-50 whitespace-nowrap"
+            >
+              {markingAll ? "处理中…" : "全部已读"}
+            </button>
+          )}
+        </div>
       </div>
 
       {error && <ErrorState message={error} onRetry={() => setReloadKey((k) => k + 1)} />}
@@ -160,8 +190,14 @@ export function FeedPage(): ReactNode {
         />
       ) : data && data.items.length === 0 ? (
         <EmptyState
-          title={nothingReady ? "正在建立公司档案" : (unreadOnly ? "没有未读情报" : "当前筛选下暂无情报")}
-          description={nothingReady ? "首次同步需要几分钟，你可以先去关注页查看进度。" : "未检索到记录不代表没有风险；可以调整筛选或稍后再来看。"}
+          title={nothingReady
+            ? (initializing > 0 ? "正在建立公司档案" : "暂时拿不到公司档案")
+            : (unreadOnly ? "没有未读情报" : "当前筛选下暂无情报")}
+          description={nothingReady
+            ? (initializing > 0
+              ? "首次同步需要几分钟，你可以先去关注页查看进度。"
+              : "最近一次同步没有成功，稍后会自动重试；可以到关注页查看各公司的状态。")
+            : (unreadOnly ? "所有情报都已读过。" : "未检索到记录不代表没有风险；可以调整筛选或稍后再来看。")}
           action={nothingReady ? <Button variant="secondary" onClick={() => navigate("/app/watchlist")}>查看同步进度</Button> : undefined}
         />
       ) : data ? (

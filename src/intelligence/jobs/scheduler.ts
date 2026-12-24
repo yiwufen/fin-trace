@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  cancelPendingJobs, claimJob, completeJob, ensureJob, failJobWithBackoff, getSyncState, renewLease,
+  cancelPendingJobs, claimJob, completeJob, ensureJob, failJobWithBackoff, getSyncState, pullPendingJobForward, renewLease,
 } from "../db/repositories.js";
 import { KgBudget } from "../kg/gateway.js";
 import type { IntelligenceConfig } from "../config.js";
@@ -20,7 +20,8 @@ const MAX_BACKOFF_MS = 6 * 3_600_000;
 
 /**
  * 按同步结果安排下一次运行。任务失败，或结果为 partial 但有区间查询失败（error 非空）时退避重试，
- * 尽快补上缺口；其余结果（含单纯触顶的 partial）按正常周期。退避次数用完后任务标记 failed，由对账重新排队
+ * 尽快补上缺口；其余结果按同步服务给出的时间（本批次查询额度用完时是尽快重试），没有时按正常周期。
+ * 退避次数用完后任务标记 failed，由对账重新排队
  */
 export function scheduleAfterSyncResult(
   db: IntelligenceDatabase, job: { id: string; entity_id: string; type: string; attempts: number },
@@ -34,7 +35,7 @@ export function scheduleAfterSyncResult(
   const intervalHours = job.type === "relation"
     ? config.sync.indirect_interval_hours
     : config.sync.direct_interval_hours;
-  const nextRun = now + intervalHours * 3_600_000;
+  const nextRun = result.nextRunAt ?? now + intervalHours * 3_600_000;
   completeJob(db, job.id, "done", nextRun, null);
   ensureJob(db, job.entity_id, job.type, nextRun, now);
 }
@@ -181,10 +182,12 @@ export class IntelligenceScheduler {
     }
   }
 
-  /** 手动触发某实体的直接同步（用户点击重试） */
+  /** 手动触发某实体的直接同步（用户点击重试或立即同步） */
   requestSync(entityId: string): void {
     const now = Date.now();
     ensureJob(this.db, entityId, "direct", now, now);
+    // 例行任务可能排在几小时后：只补缺不提前的话，按钮提示“已安排同步”却要等到原定时间才跑
+    pullPendingJobForward(this.db, entityId, "direct", now, now);
     void this.tick();
   }
 
