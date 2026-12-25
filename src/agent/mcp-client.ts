@@ -57,18 +57,21 @@ export class KgMcpClient {
   private transport: StreamableHTTPClientTransport | SSEClientTransport | null = null;
   private connected = false;
   private serverConfig?: McpServerConfig;
+  private callerId: string;
   private _state: McpClientState = {
     degraded: false,
     consecutiveErrors: 0,
   };
 
   // serverConfig：注入的服务端配置（嵌入式宿主用）；不传则 connect() 时读 config.json
-  constructor(serverConfig?: McpServerConfig) {
+  // callerId：透传给上游 X-Caller-Id 供指标观测与后续多租户限流区分调用来源
+  constructor(serverConfig?: McpServerConfig, callerId = "fin-trace-agent") {
     this.client = new Client({
       name: "fin-trace",
       version: "1.0.0",
     });
     this.serverConfig = serverConfig;
+    this.callerId = callerId;
   }
 
   // ─── 连接管理 ───
@@ -79,9 +82,13 @@ export class KgMcpClient {
     const transportType = kg.transport ?? "streamable-http";
     const apiKey = kg.api_key;
 
-    const requestInit: RequestInit = apiKey
-      ? { headers: { Authorization: `Bearer ${apiKey}` } }
-      : {};
+    const headers: Record<string, string> = {
+      "X-Caller-Id": this.callerId,
+    };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const requestInit: RequestInit = { headers };
 
     if (transportType === "sse") {
       this.transport = new SSEClientTransport(url, { requestInit });

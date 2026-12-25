@@ -52,7 +52,7 @@ export class IntelligenceKgGateway {
     if (this.client) return this.client;
     if (!this.connecting) {
       this.connecting = (async () => {
-        const client = new KgMcpClient(this.clientConfig);
+        const client = new KgMcpClient(this.clientConfig, "fin-trace-intelligence");
         await client.connect();
         this.client = client;
       })().finally(() => {
