@@ -133,8 +133,12 @@ function runDeploy(scenario: Scenario) {
       ...commits,
     };
   } finally {
-    // Windows 下句柄/杀毒扫描可能短暂占用临时目录，按 Node 语义对 EPERM 线性退避重试
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // Windows 下句柄/杀毒扫描可能短暂占用临时目录，按 Node 语义对 EPERM 线性退避重试；清理失败只告警
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (err) {
+      if (existsSync(dir)) console.error(`警告：临时目录未能清理，可手动删除 ${dir}：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 

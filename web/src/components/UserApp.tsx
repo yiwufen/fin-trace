@@ -1,11 +1,11 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
   StepEvent, ToolStartEvent, ExplorationSummary,
 } from "../types";
 import {
   getMe, accountLogout,
-  listUserSessions, createUserSession, getUserSessionMessages, deleteUserSessionApi,
+  listUserSessions, createUserSession, getUserSessionMessages, deleteUserSessionApi, renameUserSession,
   getUserSessionStatus, sendUserChat, createUserSSEConnection,
   type AccountUser, type UserSessionSummary,
 } from "../api";
@@ -23,7 +23,21 @@ import { ChatView } from "./ChatView";
  *   - 配额用完显示"联系管理员"
  *   - 顶栏显示用户邮箱 + 登出按钮
  */
-export function UserApp() {
+/** 供工作空间调用的命令：从情报生成调查草稿（新建会话、预填输入框、不自动发送） */
+export interface UserAppHandle {
+  startResearch: (draft: string, title?: string) => Promise<void>;
+}
+
+interface Props {
+  /** 深链 /app/research/:id 指定的会话 */
+  requestedSessionId?: string | null;
+  /** 活跃会话变化（仅聊天路由下由外壳同步地址栏） */
+  onSessionChange?: (sessionId: string) => void;
+  /** 情报工作空间开启时，在会话栏与移动端顶栏提供"返回情报"入口 */
+  workspaceBack?: { label: string; onClick: () => void };
+}
+
+export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ requestedSessionId, onSessionChange, workspaceBack }: Props, ref) {
   const [user, setUser] = useState<AccountUser | null>(null);
   const [sessions, setSessions] = useState<UserSessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -40,6 +54,9 @@ export function UserApp() {
   const [viewProcessing, setViewProcessing] = useState(false);
   const [viewSegments, setViewSegments] = useState<TurnSegment[]>([]);
   const [reconnectingBanner, setReconnectingBanner] = useState(false);
+  // 来自情报页的调查草稿：只预填输入框，确认发送才扣次数
+  const [externalDraft, setExternalDraft] = useState("");
+  const consumeExternalDraft = useCallback(() => setExternalDraft(""), []);
 
   interface SessionData {
     messages: ChatMessage[];
@@ -352,6 +369,7 @@ export function UserApp() {
     activeIdRef.current = sessionId;
     setActiveSessionId(sessionId);
     setSidebarOpen(false);
+    onSessionChange?.(sessionId);
 
     let data = sessionsRef.current.get(sessionId);
     if (!data) {
@@ -383,9 +401,43 @@ export function UserApp() {
       }
     }
     syncView(sessionId);
-  }, [connectSSE, syncView, finishTurn]);
+  }, [connectSSE, syncView, finishTurn, onSessionChange]);
 
   // ─── 会话操作 ───
+  // ─── 情报 → 调查草稿（T14：新建会话、只预填、不自动发送、不扣次） ───
+  useImperativeHandle(ref, () => ({
+    async startResearch(draft: string, title?: string) {
+      // 当前会话仍为空且未在运行时复用它（改标题、换草稿），避免连续点"深入调查"堆出一串空会话
+      const currentId = activeIdRef.current;
+      const current = currentId ? sessionsRef.current.get(currentId) : undefined;
+      // 只信 sessionsRef（init/switch 时由服务端加载）：这里若读 sessions state 会拿到挂载时的空数组（闭包过期）
+      const reusable = !!currentId && !!current && !current.isProcessing && current.messages.length === 0;
+      if (currentId && reusable) {
+        if (title) {
+          try {
+            await renameUserSession(currentId, title);
+            setSessions((prev) => prev.map((s) => (s.id === currentId ? { ...s, title } : s)));
+          } catch { /* 改名失败不影响草稿填充 */ }
+        }
+        setExternalDraft(draft);
+        return;
+      }
+      const s = await createUserSession(title);
+      sessionsRef.current.set(s.id, createSessionData());
+      setSessions((prev) => [...prev, {
+        id: s.id, title: s.title, created_at: s.created_at, updated_at: s.created_at, message_count: 0,
+      }]);
+      setExternalDraft(draft);
+      await switchToSession(s.id);
+    },
+  }), [switchToSession]);
+
+  // ─── 深链：/app/research/:id ───
+  useEffect(() => {
+    if (!loaded || !requestedSessionId) return;
+    if (activeIdRef.current === requestedSessionId) return;
+    void switchToSession(requestedSessionId);
+  }, [loaded, requestedSessionId, switchToSession]);
   const [creatingSession, setCreatingSession] = useState(false);
   const handleCreateSession = useCallback(async () => {
     setCreatingSession(true);
@@ -459,6 +511,16 @@ export function UserApp() {
       {/* 左侧会话列表 */}
       <aside className={`fixed md:relative z-40 inset-y-0 left-0 w-64 border-r border-gray-200 bg-white flex flex-col shrink-0 transition-transform duration-300 ease-in-out ${sidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}>
         <div className="p-3 border-b border-gray-200 space-y-2">
+          {workspaceBack && (
+            <button
+              type="button"
+              onClick={workspaceBack.onClick}
+              className="flex items-center gap-1 text-xs text-gray-500 hover:text-blue-700 transition-colors"
+            >
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
+              {workspaceBack.label}
+            </button>
+          )}
           <div className="flex items-center justify-between">
             <span className="font-medium text-sm text-gray-700 truncate">{user?.display_name ?? "用户"}</span>
             <button
@@ -535,8 +597,19 @@ export function UserApp() {
           <span className="ml-2 text-sm font-medium text-gray-700 truncate">
             {user?.display_name ?? "Graph Explorer"}
           </span>
+          {workspaceBack && (
+            <button
+              type="button"
+              onClick={workspaceBack.onClick}
+              className="ml-auto text-xs text-blue-700 hover:text-blue-900 shrink-0"
+            >
+              {workspaceBack.label}
+            </button>
+          )}
         </div>
         <ChatView
+          // 按会话重挂载：输入框草稿、工作台弹层不跨会话残留
+          key={activeSessionId ?? "none"}
           sessionId={activeSessionId ?? ""}
           messages={viewMessages}
           isProcessing={viewProcessing}
@@ -544,6 +617,8 @@ export function UserApp() {
           onSend={exhausted ? () => {} : handleSend}
           onStop={handleStop}
           reconnecting={reconnectingBanner}
+          draft={externalDraft}
+          onDraftConsumed={consumeExternalDraft}
         />
         {reconnectingBanner && (
           <div className="border-t border-amber-200 bg-amber-50 px-4 py-2 shrink-0">
@@ -573,7 +648,7 @@ export function UserApp() {
       </main>
     </div>
   );
-}
+});
 
 function formatTime(iso: string): string {
   const d = new Date(iso);

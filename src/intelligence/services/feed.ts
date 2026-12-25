@@ -1,0 +1,365 @@
+// 情报流服务 — 统一授权检查、稳定分页、证据组装
+// 列表、详情、证据、计数和写操作都走同一个可见性判断，前端隐藏按钮不能替代服务端校验
+
+import type { IntelligenceDatabase } from "../db/database.js";
+import {
+  countUnread, getEntity, getEventsByKuIds, getItemVisibleToUser, getRelation,
+  isDirectSyncActive, listPaths, listSiblingRows, listWatches, markAllItemsRead, markItemRead, queryFeed, querySaved, setItemSaved,
+  type FeedCursor, type FeedItemRow,
+} from "../db/repositories.js";
+import type {
+  EventRecord, EvidenceResponse, FeedItem, FeedRelatedItem, FeedResponse, IntelligenceKind, IntelligenceItemRecord,
+  RelationRecord, SyncStatus,
+} from "../types.js";
+import type { IntelligenceConfig } from "../config.js";
+
+/** 游标记录本页最后一条记录的三个排序键：事件时间、入库时间、id */
+function encodeCursor(row: FeedItemRow): string {
+  return Buffer.from(`${row.sort_at}:${row.created_at}:${row.id}`).toString("base64url");
+}
+
+function decodeCursor(cursor: string | null): FeedCursor | null {
+  if (!cursor) return null;
+  try {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf-8");
+    const [sortAt, createdAt, id] = decoded.split(":");
+    const parsedSortAt = Number(sortAt);
+    const parsedCreatedAt = Number(createdAt);
+    if (!Number.isFinite(parsedSortAt) || !Number.isFinite(parsedCreatedAt) || !id || !/^item_/.test(id)) return null;
+    return { sortAt: parsedSortAt, createdAt: parsedCreatedAt, id };
+  } catch {
+    return null;
+  }
+}
+
+function decodeSavedCursor(cursor: string | null): { saved_at: number; id: string } | null {
+  if (!cursor) return null;
+  try {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf-8");
+    const [savedAt, id] = decoded.split(":");
+    const parsed = Number(savedAt);
+    if (!Number.isFinite(parsed) || !id || !/^item_/.test(id)) return null;
+    return { saved_at: parsed, id };
+  } catch {
+    return null;
+  }
+}
+
+/** 关联依据入库时写的是档案名；用户关注时命中的名称不同则在展示时替换，其余实体的名称不动 */
+export function reasonForUser(reason: string, canonicalName: string, shownName: string): string {
+  return shownName === canonicalName ? reason : reason.split(`「${canonicalName}」`).join(`「${shownName}」`);
+}
+
+/** 优先使用完整事件记录（含原文证据句与时间精度）；缺失时回落到联表字段 */
+function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: EventRecord | null): FeedItem {
+  const event: FeedItem["event"] = eventRecord ?? {
+    ku_id: row.ku_id,
+    event_type: row.event_type,
+    summary: row.event_summary,
+    description: row.event_description,
+    event_time: row.event_time,
+    published_at: row.published_at,
+    first_seen_at: row.first_seen_at,
+    cluster_id: row.cluster_id,
+    source_name: row.source_name,
+    source_url: row.source_url,
+    source_doc_id: null,
+    evidence_texts: [],
+    time_resolution: null,
+    time_grain: null,
+    confidence: null,
+    participants: [],
+  };
+  return {
+    id: row.id,
+    target_entity_id: row.target_entity_id,
+    target_entity_name: row.target_entity_name,
+    event_id: row.event_id,
+    kind: row.kind as IntelligenceKind,
+    title: row.title,
+    summary: row.summary,
+    relevance_reason: reasonForUser(row.relevance_reason, row.target_canonical_name, row.target_entity_name),
+    impact_status: row.impact_status as FeedItem["impact_status"],
+    created_at: row.created_at,
+    read_at: row.read_at,
+    saved_at: row.saved_at,
+    paths,
+    event,
+  };
+}
+
+/** 补齐参与方与完整事件记录；列表、详情、证据共用同一组装逻辑 */
+function attachParticipants(db: IntelligenceDatabase, rows: FeedItemRow[]): FeedItem[] {
+  const events = getEventsByKuIds(db, rows.map((r) => r.ku_id));
+  const eventMap = new Map(events.map((e) => [e.ku_id, e]));
+  const pathMap = listPaths(db, rows.map((r) => r.id));
+  return rows.map((row) => toFeedItem(row, pathMap.get(row.id) ?? [], eventMap.get(row.ku_id) ?? null));
+}
+
+export interface FeedQueryInput {
+  kind: IntelligenceKind | null;
+  unreadOnly: boolean;
+  cursor: string | null;
+  limit: number;
+}
+
+export function getFeed(
+  db: IntelligenceDatabase, userId: string, config: IntelligenceConfig, input: FeedQueryInput,
+): { response: FeedResponse } | { error: string } {
+  const cursor = decodeCursor(input.cursor);
+  if (input.cursor && !cursor) return { error: "分页游标无效" };
+  const limit = Math.min(Math.max(input.limit, 1), 50);
+  // 同一事件的多条记录合并成一张卡片：多取一段记录，保证按卡片计满一页，且游标落在整组记录之后
+  const windowSize = limit * 6 + 1;
+  const rows = queryFeed(db, { userId, kind: input.kind, unreadOnly: input.unreadOnly, limit: windowSize, cursor });
+  const { groups, cut } = groupFeedRows(rows, limit);
+  const hasMore = cut < rows.length - 1 || rows.length === windowSize;
+  const page = rows.slice(0, cut + 1);
+  const watches = listWatches(db, userId);
+  const lastSuccess = watches.reduce<number | null>((max, w) => {
+    const value = w.sync_status?.last_success_at ?? null;
+    if (value == null) return max;
+    return max == null ? value : Math.max(max, value);
+  }, null);
+  const limits = new Set<string>();
+  for (const watch of watches) {
+    for (const limitReason of watch.sync_status?.limits ?? []) limits.add(limitReason);
+  }
+  if (!config.indirect_enabled) limits.add("间接关联提醒已关闭");
+
+  return {
+    response: {
+      items: buildFeedItems(db, groups),
+      next_cursor: hasMore && page.length > 0 ? encodeCursor(page[page.length - 1]) : null,
+      coverage: {
+        watchlist_count: watches.length,
+        ready_count: watches.filter((w) => ["ready", "empty", "partial"].includes(w.sync_status?.status ?? "")).length,
+        initializing_count: watches.filter((w) => !w.sync_status || w.sync_status.status === "initializing").length,
+        last_success_at: lastSuccess,
+        limits: [...limits],
+      },
+    },
+  };
+}
+
+function feedGroupKey(row: FeedItemRow): string {
+  return row.cluster_id ? `cluster:${row.cluster_id}` : `ku:${row.ku_id}`;
+}
+
+/**
+ * 把同一事件的记录归成一组：上游 cluster_id 相同，或（没有聚类时）每条记录自成一组。组内保持列表顺序。
+ * 最多取 limit 组；返回本页覆盖到的最后一条记录下标 cut，游标落在它之后，下一页从后续记录继续。
+ * 某组的记录若排在 cut 之后，这部分留到下一页，不会丢记录
+ */
+function groupFeedRows(rows: FeedItemRow[], limit: number): { groups: FeedItemRow[][]; cut: number } {
+  const groups: FeedItemRow[][] = [];
+  const byKey = new Map<string, FeedItemRow[]>();
+  let cut = rows.length - 1;
+  for (const [index, row] of rows.entries()) {
+    const key = feedGroupKey(row);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.push(row);
+      continue;
+    }
+    if (byKey.size >= limit) {
+      cut = index - 1;
+      break;
+    }
+    const group = [row];
+    byKey.set(key, group);
+    groups.push(group);
+  }
+  return { groups, cut };
+}
+
+function toRelatedItem(row: FeedItemRow): FeedRelatedItem {
+  return {
+    id: row.id,
+    ku_id: row.ku_id,
+    target_entity_id: row.target_entity_id,
+    target_entity_name: row.target_entity_name,
+    kind: row.kind as IntelligenceKind,
+    title: row.title,
+    source_name: row.source_name,
+    event_time: row.event_time,
+  };
+}
+
+/** 在卡片上补齐同一事件的其余记录与涉及的全部关注公司（含本条的公司；只有一家时不写 target_entity_names） */
+function attachRelated(item: FeedItem, rows: FeedItemRow[]): FeedItem {
+  const related = rows.filter((row) => row.id !== item.id).map(toRelatedItem);
+  if (related.length === 0) return item;
+  const names = [...new Set([item.target_entity_name, ...related.map((r) => r.target_entity_name)])];
+  if (names.length > 1) item.target_entity_names = names;
+  item.related = related;
+  return item;
+}
+
+/**
+ * 每组生成一张卡片：代表条目取摘要最长的一条（上游重复收录时它通常信息最全），其余记录放入 related。
+ * 摘要等长时依次按事件时间最新、首次发现最新、KU ID 决胜：item ID 是随机 UUID，用它决胜会让同一事件每次加载显示不同标题
+ */
+function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][]): FeedItem[] {
+  const representatives = groups.map((rows) => [...rows].sort(
+    (a, b) => b.summary.length - a.summary.length
+      || b.sort_at - a.sort_at
+      || b.first_seen_at - a.first_seen_at
+      || (a.ku_id < b.ku_id ? -1 : 1),
+  )[0]);
+  return attachParticipants(db, representatives).map((item, index) => {
+    const rows = groups[index];
+    const readTimes = rows.flatMap((row) => (row.read_at === null ? [] : [row.read_at]));
+    // 组内只要有一条没读过，卡片就按未读显示
+    item.read_at = readTimes.length === rows.length ? Math.min(...readTimes) : null;
+    return attachRelated(item, rows);
+  });
+}
+
+function timeGrainLabel(grain: string): string {
+  const labels: Record<string, string> = { day: "天", hour: "小时", minute: "分钟", month: "月", year: "年" };
+  return labels[grain] ?? grain;
+}
+
+export function getUnreadCount(db: IntelligenceDatabase, userId: string): number {
+  return countUnread(db, userId);
+}
+
+export function getItemDetail(
+  db: IntelligenceDatabase, userId: string, itemId: string,
+): { item: FeedItem } | { error: string; status: number } {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return { error: "情报不存在或无权查看", status: 404 };
+  return { item: attachParticipants(db, [row])[0] };
+}
+
+export function getEvidence(
+  db: IntelligenceDatabase, userId: string, itemId: string, config: IntelligenceConfig,
+): { evidence: EvidenceResponse } | { error: string; status: number } {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return { error: "情报不存在或无权查看", status: 404 };
+  // 详情页与情报流卡片的归并结果一致：同一事件的其余记录一并列出，从任一条进入都能看到全貌
+  const item = attachRelated(attachParticipants(db, [row])[0], listSiblingRows(db, userId, itemId));
+  const paths = item.paths;
+  const relation = paths[0]?.relation_id ? getRelation(db, paths[0].relation_id) : null;
+  const target = getEntity(db, row.target_entity_id);
+  const limitations: string[] = [];
+  if (!row.source_url) {
+    limitations.push(item.event.source_name
+      ? `上游未提供原文链接，来源为「${item.event.source_name}」，当前只能核对知识图谱记录`
+      : "上游未提供原文链接，当前仅能核对知识图谱记录");
+  }
+  if (!row.event_time) {
+    limitations.push("事件时间缺失，列表按首次观测时间排序");
+  } else if (item.event.time_resolution && item.event.time_resolution !== "exact") {
+    limitations.push(`事件时间由上游根据上下文推断${item.event.time_grain ? `，精度到${timeGrainLabel(item.event.time_grain)}` : ""}`);
+  }
+  if (row.kind === "indirect") limitations.push("这是关联线索，不是已证实的直接影响");
+  if (item.event.participants.length === 0) limitations.push("事件参与方信息缺失");
+  if (!config.indirect_enabled && row.kind === "indirect") limitations.push("间接提醒已关闭，仅保留历史记录");
+
+  return {
+    evidence: {
+      item,
+      event: item.event,
+      target_name: row.target_entity_name,
+      target: target ?? {
+        id: row.target_entity_id,
+        kg_entity_id: null,
+        canonical_name: row.target_entity_name,
+        entity_type: null,
+        resolution_status: "verified",
+        created_at: new Date(row.created_at).toISOString(),
+        updated_at: new Date(row.created_at).toISOString(),
+      },
+      relation,
+      limitations,
+    },
+  };
+}
+
+/** 把当前关注范围内的全部未读情报标为已读，返回处理的条数 */
+export function markAllRead(db: IntelligenceDatabase, userId: string, now = Date.now()): number {
+  return markAllItemsRead(db, userId, now);
+}
+
+export function markRead(db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now()): boolean {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return false;
+  markItemRead(db, userId, itemId, now);
+  return true;
+}
+
+export function setSaved(
+  db: IntelligenceDatabase, userId: string, itemId: string, saved: boolean, now = Date.now(),
+): boolean {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return false;
+  setItemSaved(db, userId, itemId, saved, now);
+  return true;
+}
+
+export function getSaved(
+  db: IntelligenceDatabase, userId: string, cursor: string | null, limit: number,
+): { items: FeedItem[]; next_cursor: string | null } | { error: string } {
+  const decoded = decodeSavedCursor(cursor);
+  if (cursor && !decoded) return { error: "分页游标无效" };
+  const capped = Math.min(Math.max(limit, 1), 50);
+  const rows = querySaved(db, userId, capped + 1, decoded);
+  const hasMore = rows.length > capped;
+  const page = hasMore ? rows.slice(0, capped) : rows;
+  return {
+    items: attachParticipants(db, page),
+    next_cursor: hasMore && page.length > 0 ? Buffer.from(`${page[page.length - 1].saved_at}:${page[page.length - 1].id}`).toString("base64url") : null,
+  };
+}
+
+export function entitySyncStatus(db: IntelligenceDatabase, entityId: string): SyncStatus | null {
+  const row = db.get<{
+    entity_id: string; status: string; last_attempt_at: number | null; last_success_at: number | null;
+    coverage_from: string | null; coverage_to: string | null; limits: string; next_run_at: number | null; message: string;
+  }>("SELECT * FROM sync_states WHERE entity_id = ?", entityId);
+  if (!row) return null;
+  let limits: string[] = [];
+  try {
+    const parsed = JSON.parse(row.limits ?? "[]") as unknown;
+    if (Array.isArray(parsed)) limits = parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    limits = [];
+  }
+  return {
+    entity_id: row.entity_id,
+    status: row.status as SyncStatus["status"],
+    ...(isDirectSyncActive(db, entityId) ? { syncing: true } : {}),
+    last_attempt_at: row.last_attempt_at,
+    last_success_at: row.last_success_at,
+    coverage_from: row.coverage_from,
+    coverage_to: row.coverage_to,
+    limits,
+    next_run_at: row.next_run_at,
+    message: row.message,
+  };
+}
+
+export function itemRecordFromFeed(item: FeedItem): IntelligenceItemRecord {
+  return {
+    id: item.id,
+    target_entity_id: item.target_entity_id,
+    target_entity_name: item.target_entity_name,
+    event_id: item.event_id,
+    kind: item.kind,
+    title: item.title,
+    summary: item.summary,
+    relevance_reason: item.relevance_reason,
+    impact_status: item.impact_status,
+    created_at: item.created_at,
+    read_at: item.read_at,
+    saved_at: item.saved_at,
+    paths: item.paths,
+  };
+}
+
+export function relationForItem(db: IntelligenceDatabase, item: FeedItem): RelationRecord | null {
+  const relationId = item.paths[0]?.relation_id;
+  return relationId ? getRelation(db, relationId) : null;
+}

@@ -6,7 +6,7 @@
 // 测试隔离：会话存储路径为 process.cwd()/data/sessions，
 // 测试在临时目录中执行（process.chdir），不污染真实 data/。
 
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IncomingMessage } from "node:http";
@@ -136,8 +136,13 @@ async function main(): Promise<void> {
     if (failed > 0) process.exitCode = 1;
   } finally {
     process.chdir(origCwd);
-    // Windows 下句柄/杀毒扫描可能短暂占用临时目录，按 Node 语义对 EPERM 线性退避重试
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // Windows 下句柄/杀毒扫描可能短暂占用临时目录，按 Node 语义对 EPERM 线性退避重试；
+    // 清理失败只告警，不让已通过的断言变成失败（目录通常随后自行删除）
+    try {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (err) {
+      if (existsSync(tmp)) console.error(`警告：临时目录未能清理，可手动删除 ${tmp}：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 

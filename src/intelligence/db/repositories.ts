@@ -1,0 +1,1110 @@
+// 仓储层 — 所有 SQL 集中在此，服务层不拼 SQL
+// 约定：时间戳用 epoch 毫秒（INTEGER），事件时间用 ISO 字符串（保留原始语义）
+
+import { randomUUID } from "node:crypto";
+import type { IntelligenceDatabase, SqlParam } from "../db/database.js";
+import type {
+  EntityRecord, EventParticipant, EventRecord, IntelligenceKind, ImpactStatus,
+  IntelligencePathRecord, RelationRecord, SyncStatus, SyncStatusKind, WatchSettings,
+} from "../types.js";
+
+interface EntityRow {
+  id: string; kg_entity_id: string | null; canonical_name: string; entity_type: string | null;
+  resolution_status: string; created_at: string; updated_at: string;
+}
+interface AliasRow { entity_id: string; alias: string; normalized_alias: string }
+interface WatchRow {
+  user_id: string; entity_id: string; created_at: string; baseline_at: string | null; baseline_ms: number | null;
+  settings: string; display_name: string | null;
+}
+interface WatchJoinRow extends WatchRow {
+  canonical_name: string; entity_type: string | null; resolution_status: string;
+  sync_status: string | null; last_attempt_at: number | null; last_success_at: number | null;
+  coverage_from: string | null; coverage_to: string | null; limits: string | null;
+  next_run_at: number | null; message: string | null;
+}
+interface JobRow {
+  id: string; entity_id: string; type: string; status: string; attempts: number;
+  run_after: number; lease_until: number | null; leased_by: string | null;
+  last_error: string | null; created_at: number; updated_at: number;
+}
+interface SyncStateRow {
+  entity_id: string; status: string; last_attempt_at: number | null; last_success_at: number | null;
+  coverage_from: string | null; coverage_to: string | null; limits: string; next_run_at: number | null;
+  message: string; updated_at: number;
+}
+interface EventRow {
+  ku_id: string; event_type: string; summary: string; description: string; event_time: string | null;
+  published_at: string | null; first_seen_at: number; updated_at: number; cluster_id: string | null;
+  source_name: string | null; source_url: string | null; payload: string | null;
+  source_doc_id: string | null; evidence_texts: string | null;
+  time_resolution: string | null; time_grain: string | null; confidence: number | null;
+  sort_at: number | null;
+}
+interface EventEntityRow {
+  ku_id: string; entity_id: string | null; mention: string; kg_entity_id: string | null;
+  entity_type: string | null; role: string; resolved: number;
+}
+interface ItemRow {
+  id: string; target_entity_id: string; event_id: string; kind: string; title: string; summary: string;
+  relevance_reason: string; impact_status: string; created_at: number; updated_at: number;
+}
+interface RelationRow {
+  id: string; from_id: string; to_id: string; type: string; verification_status: string;
+  valid_from: string | null; valid_to: string | null; reviewed_at: number | null; updated_at: number;
+  last_sync_at: number | null;
+}
+interface UserStateRow { user_id: string; item_id: string; read_at: number | null; saved_at: number | null }
+
+export function nowIso(now = Date.now()): string {
+  return new Date(now).toISOString();
+}
+
+export function normalizeName(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/[\s\u3000]+/g, "").replace(/[·•・]/g, "");
+}
+
+/** 解析 JSON 字符串数组列；非法内容回落空数组 */
+function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseSettings(raw: string | null | undefined): WatchSettings {
+  const fallback: WatchSettings = { notify_direct: true, notify_indirect: false };
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as Partial<WatchSettings>;
+    return {
+      notify_direct: typeof parsed.notify_direct === "boolean" ? parsed.notify_direct : true,
+      notify_indirect: typeof parsed.notify_indirect === "boolean" ? parsed.notify_indirect : false,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function toEntityRecord(row: EntityRow): EntityRecord {
+  return {
+    id: row.id,
+    kg_entity_id: row.kg_entity_id,
+    canonical_name: row.canonical_name,
+    entity_type: row.entity_type,
+    resolution_status: row.resolution_status as EntityRecord["resolution_status"],
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function toEventRecord(row: EventRow, participants: EventEntityRow[]): EventRecord {
+  return {
+    ku_id: row.ku_id,
+    event_type: row.event_type,
+    summary: row.summary,
+    description: row.description,
+    event_time: row.event_time,
+    published_at: row.published_at,
+    first_seen_at: row.first_seen_at,
+    cluster_id: row.cluster_id,
+    source_name: row.source_name,
+    source_url: row.source_url,
+    source_doc_id: row.source_doc_id ?? null,
+    evidence_texts: parseJsonStringArray(row.evidence_texts),
+    time_resolution: row.time_resolution ?? null,
+    time_grain: row.time_grain ?? null,
+    confidence: typeof row.confidence === "number" ? row.confidence : null,
+    participants: participants.map((p) => ({
+      mention: p.mention,
+      entity_id: p.entity_id,
+      kg_entity_id: p.kg_entity_id,
+      entity_type: p.entity_type,
+      role: p.role,
+      resolved: p.resolved === 1,
+    })),
+  };
+}
+
+export interface EntityInput {
+  kg_entity_id?: string | null;
+  canonical_name: string;
+  entity_type?: string | null;
+  aliases?: string[];
+  resolution_status?: EntityRecord["resolution_status"];
+}
+
+/** 新建或复用实体。kg_entity_id 是唯一合并依据，名称相同不足以合并 */
+export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now = Date.now()): EntityRecord {
+  return db.transaction(() => {
+    const iso = nowIso(now);
+    const status = input.resolution_status ?? "verified";
+    const existing = input.kg_entity_id
+      ? db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", input.kg_entity_id)
+      : undefined;
+    // 名称相同不足以合并两个实体；没有 KG ID 时创建独立的未核验记录
+
+    let row: EntityRow;
+    if (existing) {
+      db.run(
+        "UPDATE entities SET kg_entity_id = COALESCE(?, kg_entity_id), canonical_name = ?, entity_type = COALESCE(?, entity_type), resolution_status = ?, updated_at = ? WHERE id = ?",
+        input.kg_entity_id ?? null, input.canonical_name || existing.canonical_name,
+        input.entity_type ?? null, status, iso, existing.id,
+      );
+      row = existing;
+    } else {
+      const id = `ent_${randomUUID()}`;
+      db.run(
+        "INSERT INTO entities (id, kg_entity_id, canonical_name, entity_type, resolution_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        id, input.kg_entity_id ?? null, input.canonical_name, input.entity_type ?? null, status, iso, iso,
+      );
+      const inserted = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", id);
+      if (!inserted) throw new Error("实体写入失败");
+      row = inserted;
+    }
+
+    const known = new Set(
+      db.all<{ normalized_alias: string }>("SELECT normalized_alias FROM entity_aliases WHERE entity_id = ?", row.id)
+        .map((r) => r.normalized_alias),
+    );
+    const aliases = new Set<string>([row.canonical_name, ...(input.aliases ?? [])].filter(Boolean));
+    let aliasesAdded = false;
+    for (const alias of aliases) {
+      const normalized = normalizeName(alias);
+      if (!normalized) continue;
+      db.run(
+        "INSERT INTO entity_aliases (entity_id, alias, normalized_alias) VALUES (?, ?, ?) ON CONFLICT(entity_id, normalized_alias) DO UPDATE SET alias = excluded.alias",
+        row.id, alias, normalized,
+      );
+      if (!known.has(normalized)) aliasesAdded = true;
+    }
+
+    // 实体新建或别名扩充后，把此前无法归属的事件参与方重新归属（事件可能先于实体入库）
+    if (!existing || aliasesAdded) relinkEventParticipants(db, row.id);
+
+    return toEntityRecord(db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.id)!);
+  });
+}
+
+export function getEntity(db: IntelligenceDatabase, id: string): EntityRecord | null {
+  const row = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", id);
+  return row ? toEntityRecord(row) : null;
+}
+
+export function getEntityByKgId(db: IntelligenceDatabase, kgEntityId: string): EntityRecord | null {
+  const row = db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", kgEntityId);
+  return row ? toEntityRecord(row) : null;
+}
+
+export function getEntityAliases(db: IntelligenceDatabase, entityId: string): string[] {
+  return db.all<AliasRow>("SELECT alias FROM entity_aliases WHERE entity_id = ?", entityId).map((r) => r.alias);
+}
+
+export function searchEntitiesLocal(db: IntelligenceDatabase, query: string, limit: number): EntityRecord[] {
+  const normalized = normalizeName(query);
+  if (!normalized) return [];
+  const rows = db.all<EntityRow>(
+    `SELECT DISTINCT e.* FROM entities e
+     LEFT JOIN entity_aliases a ON a.entity_id = e.id
+     WHERE a.normalized_alias = ?
+        OR a.normalized_alias LIKE ?
+        OR e.canonical_name LIKE ?
+     ORDER BY CASE WHEN a.normalized_alias = ? THEN 0 ELSE 1 END, e.canonical_name
+     LIMIT ?`,
+    normalized, `${normalized}%`, `%${query}%`, normalized, limit,
+  );
+  return rows.map(toEntityRecord);
+}
+
+export function findEntityByKgId(db: IntelligenceDatabase, kgEntityId: string): EntityRecord | null {
+  const row = db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", kgEntityId);
+  return row ? toEntityRecord(row) : null;
+}
+
+/** 名称与档案名（canonical）或别名（alias）完全一致（忽略大小写、空白与间隔号）的实体；最多取 2 个用于判断是否唯一 */
+function findEntitiesByName(db: IntelligenceDatabase, name: string, scope: "canonical" | "alias"): EntityRecord[] {
+  const normalized = normalizeName(name);
+  if (!normalized) return [];
+  const rows = db.all<EntityRow>(
+    scope === "canonical"
+      ? `SELECT e.* FROM entities e JOIN entity_aliases a ON a.entity_id = e.id
+         WHERE a.normalized_alias = ? AND a.alias = e.canonical_name
+         ORDER BY e.canonical_name
+         LIMIT 2`
+      : `SELECT e.* FROM entities e JOIN entity_aliases a ON a.entity_id = e.id
+         WHERE a.normalized_alias = ? AND a.alias <> e.canonical_name
+         ORDER BY e.canonical_name
+         LIMIT 2`,
+    normalized,
+  );
+  return rows.map(toEntityRecord);
+}
+
+/**
+ * 事件参与方归属到本地实体的唯一规则，写入事件、回链与情报流判断共用：
+ * 1. 名称与某个实体的档案名完全一致且唯一 → 该实体；
+ * 2. 否则与某个实体的别名完全一致且唯一 → 该实体；
+ * 3. 否则 KG ID 命中本地实体 → 该实体（线上参与方常写"腾讯控股"，档案别名里没有它，只能靠 ID）；
+ * 4. 其余不归属。
+ * 名称能唯一对上时以名称为准，即使 ID 指向别的节点：线上实测部分事件参与方写"京东"却挂着京东云节点的 ID。
+ * 不做前缀或包含匹配（"京东"不归到"京东云"），同名实体多于一个时无法判断，不归属。
+ */
+export function findEntityForParticipant(
+  db: IntelligenceDatabase, participant: { mention: string; kg_entity_id?: string | null },
+): EntityRecord | null {
+  const canonical = findEntitiesByName(db, participant.mention, "canonical");
+  if (canonical.length === 1) return canonical[0];
+  if (canonical.length === 0) {
+    const byAlias = findEntitiesByName(db, participant.mention, "alias");
+    if (byAlias.length === 1) return byAlias[0];
+  }
+  if (participant.kg_entity_id) {
+    const byKgId = findEntityByKgId(db, participant.kg_entity_id);
+    if (byKgId) return byKgId;
+  }
+  return null;
+}
+
+/**
+ * 把尚未归属到任何实体的事件参与方重新归属。实体可能晚于事件入库（别的公司同步时先带来了提到它的事件），
+ * 新建实体或补充别名后调用，已缓存事件才会出现在该公司档案里。传入 entityId 时只处理可能与该实体对应的参与方。
+ * 返回归属的行数。
+ */
+export function relinkEventParticipants(db: IntelligenceDatabase, entityId?: string): number {
+  interface Group { mention: string; kg_entity_id: string | null }
+  const groups = entityId
+    ? db.all<Group>(
+      `SELECT DISTINCT ee.mention, ee.kg_entity_id FROM event_entities ee
+       WHERE ee.entity_id IS NULL
+         AND (ee.kg_entity_id = (SELECT kg_entity_id FROM entities WHERE id = ?)
+              OR ee.mention IN (SELECT alias FROM entity_aliases WHERE entity_id = ?))`,
+      entityId, entityId,
+    )
+    : db.all<Group>("SELECT DISTINCT mention, kg_entity_id FROM event_entities WHERE entity_id IS NULL");
+  let linked = 0;
+  for (const group of groups) {
+    const target = findEntityForParticipant(db, group);
+    if (!target || (entityId && target.id !== entityId)) continue;
+    const result = db.prepare(
+      `UPDATE event_entities SET entity_id = ?, resolved = 1
+       WHERE entity_id IS NULL AND mention = ? AND kg_entity_id IS ?`,
+    ).run(target.id, group.mention, group.kg_entity_id);
+    linked += Number(result.changes);
+  }
+  return linked;
+}
+export function countWatches(db: IntelligenceDatabase, userId: string): number {
+  const row = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM watchlists WHERE user_id = ?", userId);
+  return row?.n ?? 0;
+}
+
+export function getWatch(db: IntelligenceDatabase, userId: string, entityId: string): WatchRow | null {
+  return db.get<WatchRow>("SELECT * FROM watchlists WHERE user_id = ? AND entity_id = ?", userId, entityId) ?? null;
+}
+
+export function insertWatch(
+  db: IntelligenceDatabase, userId: string, entityId: string, settings: WatchSettings,
+  now = Date.now(), baselineAt: string | null = null, displayName: string | null = null,
+): void {
+  db.run(
+    "INSERT OR IGNORE INTO watchlists (user_id, entity_id, created_at, baseline_at, baseline_ms, settings, display_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    userId, entityId, nowIso(now), baselineAt, baselineAt ? Date.parse(baselineAt) : null, JSON.stringify(settings), displayName,
+  );
+}
+
+export function deleteWatch(db: IntelligenceDatabase, userId: string, entityId: string): boolean {
+  const result = db.prepare("DELETE FROM watchlists WHERE user_id = ? AND entity_id = ?").run(userId, entityId);
+  return Number(result.changes) > 0;
+}
+
+export function updateWatchSettings(
+  db: IntelligenceDatabase, userId: string, entityId: string, settings: WatchSettings,
+): boolean {
+  const result = db.prepare("UPDATE watchlists SET settings = ? WHERE user_id = ? AND entity_id = ?")
+    .run(JSON.stringify(settings), userId, entityId);
+  return Number(result.changes) > 0;
+}
+
+export function countWatchers(db: IntelligenceDatabase, entityId: string): number {
+  const row = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM watchlists WHERE entity_id = ?", entityId);
+  return row?.n ?? 0;
+}
+
+export function listWatcherIds(db: IntelligenceDatabase, entityId: string): string[] {
+  return db.all<{ user_id: string }>("SELECT user_id FROM watchlists WHERE entity_id = ?", entityId)
+    .map((r) => r.user_id);
+}
+
+/**
+ * 同步结束后，把这家公司名下晚于本次同步开始时间的个人基线下压到同步开始时间（尚未建立基线的关注一并建立）。
+ * 本次同步写入的情报对等待结果的用户是新情报，应当计为未读：包括首次建档、重试前失败的那次已入库的部分，
+ * 以及同步进行期间才点关注的人。已有更早基线的关注不受影响。返回更新的行数
+ */
+export function lowerWatchBaselinesToSyncStart(db: IntelligenceDatabase, entityId: string, syncStartMs: number): number {
+  const result = db.prepare(
+    "UPDATE watchlists SET baseline_at = ?, baseline_ms = ? WHERE entity_id = ? AND (baseline_ms IS NULL OR baseline_ms > ?)",
+  ).run(nowIso(syncStartMs), syncStartMs, entityId, syncStartMs);
+  return Number(result.changes);
+}
+
+function toSyncStatus(row: WatchJoinRow | null | undefined, syncing = false): SyncStatus | null {
+  if (!row || !row.sync_status) return null;
+  let limits: string[] = [];
+  try {
+    const parsed = JSON.parse(row.limits ?? "[]") as unknown;
+    if (Array.isArray(parsed)) limits = parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    limits = [];
+  }
+  return {
+    entity_id: row.entity_id,
+    status: row.sync_status as SyncStatusKind,
+    ...(syncing ? { syncing: true } : {}),
+    last_attempt_at: row.last_attempt_at,
+    last_success_at: row.last_success_at,
+    coverage_from: row.coverage_from,
+    coverage_to: row.coverage_to,
+    limits,
+    next_run_at: row.next_run_at,
+    message: row.message ?? "",
+  };
+}
+
+export interface WatchlistRow {
+  entity_id: string; canonical_name: string; entity_type: string | null;
+  resolution_status: EntityRecord["resolution_status"];
+  created_at: string; baseline_at: string | null; settings: WatchSettings; display_name: string | null; sync_status: SyncStatus | null;
+}
+
+export function listWatches(db: IntelligenceDatabase, userId: string): WatchlistRow[] {
+  const rows = db.all<WatchJoinRow>(
+    `SELECT w.user_id, w.entity_id, w.created_at, w.baseline_at, w.settings, w.display_name,
+            e.canonical_name, e.entity_type, e.resolution_status,
+            s.status AS sync_status, s.last_attempt_at, s.last_success_at,
+            s.coverage_from, s.coverage_to, s.limits, s.next_run_at, s.message
+     FROM watchlists w
+     JOIN entities e ON e.id = w.entity_id
+     LEFT JOIN sync_states s ON s.entity_id = w.entity_id
+     WHERE w.user_id = ?
+     ORDER BY w.created_at DESC`,
+    userId,
+  );
+  const active = listActiveDirectSyncEntityIds(db);
+  return rows.map((row) => ({
+    entity_id: row.entity_id,
+    canonical_name: row.canonical_name,
+    display_name: row.display_name,
+    entity_type: row.entity_type,
+    resolution_status: row.resolution_status as EntityRecord["resolution_status"],
+    created_at: row.created_at,
+    baseline_at: row.baseline_at,
+    settings: parseSettings(row.settings),
+    sync_status: toSyncStatus(row, active.has(row.entity_id)),
+  }));
+}
+
+/**
+ * 有直接同步任务正在执行、或已到期待领取（调度器正忙或本小时调用额度用尽时会在待领取状态停留）的实体。
+ * 排在以后的例行任务与 done/failed 记录不算。只用于向用户展示「同步中」，不改变任务本身
+ */
+export function listActiveDirectSyncEntityIds(db: IntelligenceDatabase, now = Date.now()): Set<string> {
+  const rows = db.all<{ entity_id: string }>(
+    `SELECT DISTINCT entity_id FROM sync_jobs
+     WHERE type = 'direct' AND (status = 'running' OR (status = 'pending' AND run_after <= ?))`,
+    now,
+  );
+  return new Set(rows.map((row) => row.entity_id));
+}
+
+export function isDirectSyncActive(db: IntelligenceDatabase, entityId: string, now = Date.now()): boolean {
+  return db.get<{ entity_id: string }>(
+    `SELECT entity_id FROM sync_jobs
+     WHERE entity_id = ? AND type = 'direct' AND (status = 'running' OR (status = 'pending' AND run_after <= ?))
+     LIMIT 1`,
+    entityId, now,
+  ) !== undefined;
+}
+
+export function activeWatchCount(db: IntelligenceDatabase): number {
+  const row = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM watchlists");
+  return row?.n ?? 0;
+}
+
+export function ensureJob(
+  db: IntelligenceDatabase, entityId: string, type: string, runAfter: number, now = Date.now(),
+): void {
+  db.run(
+    `INSERT INTO sync_jobs (id, entity_id, type, status, attempts, run_after, created_at, updated_at)
+     VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)
+     ON CONFLICT(entity_id, type) WHERE status IN ('pending', 'running') DO NOTHING`,
+    `job_${randomUUID()}`, entityId, type, runAfter, now, now,
+  );
+}
+
+/**
+ * 把已排期的待执行任务提前到 runAfter，只提前不推迟；运行中的任务不受影响。
+ * 供用户手动触发使用。对账与退避重试仍走 ensureJob，不会被意外提前
+ */
+export function pullPendingJobForward(
+  db: IntelligenceDatabase, entityId: string, type: string, runAfter: number, now = Date.now(),
+): number {
+  const result = db.prepare(
+    "UPDATE sync_jobs SET run_after = ?, updated_at = ? WHERE entity_id = ? AND type = ? AND status = 'pending' AND run_after > ?",
+  ).run(runAfter, now, entityId, type, runAfter);
+  return Number(result.changes);
+}
+
+export function claimJob(
+  db: IntelligenceDatabase, now: number, leaseMs: number, workerId: string,
+): JobRow | null {
+  return db.transaction(() => {
+    const job = db.get<JobRow>(
+      `SELECT * FROM sync_jobs
+       WHERE (status = 'pending' AND run_after <= ?)
+          OR (status = 'running' AND lease_until IS NOT NULL AND lease_until < ?)
+       ORDER BY run_after ASC
+       LIMIT 1`,
+      now, now,
+    );
+    if (!job) return null;
+    db.run(
+      "UPDATE sync_jobs SET status = 'running', lease_until = ?, leased_by = ?, updated_at = ? WHERE id = ?",
+      now + leaseMs, workerId, now, job.id,
+    );
+    return { ...job, status: "running", lease_until: now + leaseMs, leased_by: workerId };
+  });
+}
+
+export function renewLease(db: IntelligenceDatabase, jobId: string, leaseUntil: number): void {
+  db.run("UPDATE sync_jobs SET lease_until = ? WHERE id = ? AND status = 'running'", leaseUntil, jobId);
+}
+
+export function completeJob(
+  db: IntelligenceDatabase, jobId: string, status: "done" | "pending" | "failed", runAfter: number | null, error: string | null,
+): void {
+  db.run(
+    "UPDATE sync_jobs SET status = ?, run_after = ?, lease_until = NULL, leased_by = NULL, last_error = ?, updated_at = ? WHERE id = ?",
+    status, runAfter ?? Date.now(), error, Date.now(), jobId,
+  );
+}
+
+export function failJobWithBackoff(
+  db: IntelligenceDatabase, job: { id: string; attempts: number }, error: string, backoffMs: number, maxAttempts: number, now: number,
+): void {
+  const attempts = job.attempts + 1;
+  if (attempts >= maxAttempts) {
+    db.run(
+      "UPDATE sync_jobs SET status = 'failed', attempts = ?, last_error = ?, lease_until = NULL, leased_by = NULL, updated_at = ? WHERE id = ?",
+      attempts, error, now, job.id,
+    );
+    return;
+  }
+  db.run(
+    "UPDATE sync_jobs SET status = 'pending', attempts = ?, run_after = ?, last_error = ?, lease_until = NULL, leased_by = NULL, updated_at = ? WHERE id = ?",
+    attempts, now + backoffMs, error, now, job.id,
+  );
+}
+
+export function cancelUnwatchedPendingJobs(db: IntelligenceDatabase, entityId: string): void {
+  const watchers = countWatchers(db, entityId);
+  if (watchers > 0) return;
+  db.run("DELETE FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", entityId);
+}
+
+/** 取消某实体全部待执行任务（运行中的让本轮结束）；用于只剩禁用账号关注的公司 */
+export function cancelPendingJobs(db: IntelligenceDatabase, entityId: string): void {
+  db.run("DELETE FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", entityId);
+}
+
+export function pendingJobCount(db: IntelligenceDatabase): number {
+  const row = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM sync_jobs WHERE status IN ('pending', 'running')");
+  return row?.n ?? 0;
+}
+
+export function getSyncState(db: IntelligenceDatabase, entityId: string): SyncStateRow | null {
+  return db.get<SyncStateRow>("SELECT * FROM sync_states WHERE entity_id = ?", entityId) ?? null;
+}
+
+export function upsertSyncState(
+  db: IntelligenceDatabase,
+  state: {
+    entity_id: string; status: SyncStatusKind; last_attempt_at?: number | null;
+    last_success_at?: number | null; coverage_from?: string | null; coverage_to?: string | null;
+    limits?: string[]; next_run_at?: number | null; message?: string;
+  },
+  now = Date.now(),
+): void {
+  db.run(
+    `INSERT INTO sync_states
+       (entity_id, status, last_attempt_at, last_success_at, coverage_from, coverage_to, limits, next_run_at, message, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(entity_id) DO UPDATE SET
+       status = excluded.status,
+       last_attempt_at = excluded.last_attempt_at,
+       last_success_at = excluded.last_success_at,
+       coverage_from = excluded.coverage_from,
+       coverage_to = excluded.coverage_to,
+       limits = excluded.limits,
+       next_run_at = excluded.next_run_at,
+       message = excluded.message,
+       updated_at = excluded.updated_at`,
+    state.entity_id, state.status, state.last_attempt_at ?? null, state.last_success_at ?? null,
+    state.coverage_from ?? null, state.coverage_to ?? null,
+    JSON.stringify(state.limits ?? []), state.next_run_at ?? null, state.message ?? "", now,
+  );
+}
+
+export interface EventUpsert {
+  ku_id: string; event_type: string; summary: string; description: string;
+  event_time: string | null; published_at: string | null; cluster_id: string | null;
+  source_name: string | null; source_url: string | null; payload: string | null;
+  source_doc_id?: string | null; evidence_texts?: string[] | null;
+  time_resolution?: string | null; time_grain?: string | null; confidence?: number | null;
+}
+
+export function upsertEvent(db: IntelligenceDatabase, event: EventUpsert, now = Date.now()): boolean {
+  const evidenceTexts = Array.isArray(event.evidence_texts) && event.evidence_texts.length > 0
+    ? JSON.stringify(event.evidence_texts)
+    : null;
+  // 排序用的毫秒值只认能解析的时间；解析不了时留空，查询回退到 first_seen_at
+  const parsedTime = event.event_time ? Date.parse(event.event_time) : Number.NaN;
+  const sortAt = Number.isFinite(parsedTime) ? parsedTime : null;
+  const result = db.prepare(
+    `INSERT INTO events
+       (ku_id, event_type, summary, description, event_time, published_at, first_seen_at, updated_at, cluster_id,
+        source_name, source_url, payload, source_doc_id, evidence_texts, time_resolution, time_grain, confidence, sort_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(ku_id) DO UPDATE SET
+       event_type = excluded.event_type,
+       summary = excluded.summary,
+       description = excluded.description,
+       event_time = COALESCE(excluded.event_time, events.event_time),
+       sort_at = COALESCE(excluded.sort_at, events.sort_at),
+       published_at = COALESCE(excluded.published_at, events.published_at),
+       updated_at = excluded.updated_at,
+       cluster_id = COALESCE(excluded.cluster_id, events.cluster_id),
+       source_name = COALESCE(excluded.source_name, events.source_name),
+       source_url = COALESCE(excluded.source_url, events.source_url),
+       payload = COALESCE(excluded.payload, events.payload),
+       source_doc_id = COALESCE(excluded.source_doc_id, events.source_doc_id),
+       evidence_texts = COALESCE(excluded.evidence_texts, events.evidence_texts),
+       time_resolution = COALESCE(excluded.time_resolution, events.time_resolution),
+       time_grain = COALESCE(excluded.time_grain, events.time_grain),
+       confidence = COALESCE(excluded.confidence, events.confidence)`,
+  ).run(
+    event.ku_id, event.event_type, event.summary, event.description, event.event_time, event.published_at,
+    now, now, event.cluster_id, event.source_name, event.source_url, event.payload,
+    event.source_doc_id ?? null, evidenceTexts, event.time_resolution ?? null, event.time_grain ?? null,
+    event.confidence ?? null, sortAt,
+  );
+  return Number(result.changes) > 0;
+}
+
+export function upsertEventParticipant(
+  db: IntelligenceDatabase,
+  kuId: string,
+  participant: { mention: string; entity_id?: string | null; kg_entity_id?: string | null; entity_type?: string | null; role?: string; resolved?: boolean },
+): void {
+  db.run(
+    `INSERT INTO event_entities (ku_id, entity_id, mention, kg_entity_id, entity_type, role, resolved)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(ku_id, mention, role) DO UPDATE SET
+       entity_id = COALESCE(excluded.entity_id, event_entities.entity_id),
+       kg_entity_id = COALESCE(excluded.kg_entity_id, event_entities.kg_entity_id),
+       entity_type = COALESCE(excluded.entity_type, event_entities.entity_type),
+       resolved = MAX(excluded.resolved, event_entities.resolved)`,
+    kuId, participant.entity_id ?? null, participant.mention, participant.kg_entity_id ?? null,
+    participant.entity_type ?? null, participant.role || "unknown", participant.resolved ? 1 : 0,
+  );
+}
+
+export function getEvent(db: IntelligenceDatabase, kuId: string): EventRecord | null {
+  const row = db.get<EventRow>("SELECT * FROM events WHERE ku_id = ?", kuId);
+  if (!row) return null;
+  const participants = db.all<EventEntityRow>("SELECT * FROM event_entities WHERE ku_id = ?", kuId);
+  return toEventRecord(row, participants);
+}
+
+export function getEventsByKuIds(db: IntelligenceDatabase, kuIds: string[]): EventRecord[] {
+  if (kuIds.length === 0) return [];
+  const placeholders = kuIds.map(() => "?").join(",");
+  const rows = db.all<EventRow>(`SELECT * FROM events WHERE ku_id IN (${placeholders})`, ...kuIds);
+  const participants = db.all<EventEntityRow>(
+    `SELECT * FROM event_entities WHERE ku_id IN (${placeholders})`, ...kuIds,
+  );
+  const byEvent = new Map<string, EventEntityRow[]>();
+  for (const p of participants) {
+    const list = byEvent.get(p.ku_id) ?? [];
+    list.push(p);
+    byEvent.set(p.ku_id, list);
+  }
+  // IN 查询不保证返回顺序；按调用方传入的 kuIds 顺序回填（如"事件时间倒序"），避免退化成主键顺序
+  const byKu = new Map(rows.map((row) => [row.ku_id, row] as const));
+  return kuIds.flatMap((ku) => {
+    const row = byKu.get(ku);
+    return row ? [toEventRecord(row, byEvent.get(ku) ?? [])] : [];
+  });
+}
+
+export function listEventsForEntity(db: IntelligenceDatabase, entityId: string, limit: number): EventRecord[] {
+  const rows = db.all<EventRow>(
+    `SELECT e.* FROM events e
+     JOIN event_entities ee ON ee.ku_id = e.ku_id
+     WHERE ee.entity_id = ?
+     ORDER BY COALESCE(e.sort_at, e.first_seen_at) DESC, e.ku_id DESC
+     LIMIT ?`,
+    entityId, limit,
+  );
+  return getEventsByKuIds(db, rows.map((r) => r.ku_id));
+}
+
+export function listNewEventIdsForEntity(db: IntelligenceDatabase, entityId: string, sinceMs: number): string[] {
+  return db.all<{ ku_id: string }>(
+    `SELECT DISTINCT e.ku_id FROM events e
+     JOIN event_entities ee ON ee.ku_id = e.ku_id
+     WHERE ee.entity_id = ? AND e.first_seen_at > ?
+     ORDER BY e.first_seen_at ASC`,
+    entityId, sinceMs,
+  ).map((r) => r.ku_id);
+}
+
+export function countEventsForEntity(db: IntelligenceDatabase, entityId: string): number {
+  const row = db.get<{ n: number }>(
+    "SELECT COUNT(DISTINCT e.ku_id) AS n FROM events e JOIN event_entities ee ON ee.ku_id = e.ku_id WHERE ee.entity_id = ?",
+    entityId,
+  );
+  return row?.n ?? 0;
+}
+export interface ItemUpsert {
+  target_entity_id: string; event_id: string; kind: IntelligenceKind; title: string;
+  summary: string; relevance_reason: string; impact_status?: ImpactStatus;
+}
+
+export function upsertIntelligenceItem(db: IntelligenceDatabase, item: ItemUpsert, now = Date.now()): { id: string; created: boolean } {
+  return db.transaction(() => {
+    const existing = db.get<ItemRow>(
+      "SELECT * FROM intelligence_items WHERE target_entity_id = ? AND event_id = ? AND kind = ?",
+      item.target_entity_id, item.event_id, item.kind,
+    );
+    if (existing) return { id: existing.id, created: false };
+    const id = `item_${randomUUID()}`;
+    db.run(
+      `INSERT INTO intelligence_items
+         (id, target_entity_id, event_id, kind, title, summary, relevance_reason, impact_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, item.target_entity_id, item.event_id, item.kind, item.title, item.summary,
+      item.relevance_reason, item.impact_status ?? "unknown", now, now,
+    );
+    return { id, created: true };
+  });
+}
+
+export function attachPath(
+  db: IntelligenceDatabase, itemId: string, relationId: string | null, position: number,
+): void {
+  db.run(
+    "INSERT OR IGNORE INTO intelligence_paths (item_id, relation_id, position) VALUES (?, ?, ?)",
+    itemId, relationId, position,
+  );
+}
+
+export function getItemRow(db: IntelligenceDatabase, itemId: string): ItemRow | null {
+  return db.get<ItemRow>("SELECT * FROM intelligence_items WHERE id = ?", itemId) ?? null;
+}
+
+/** 情报流排序键：事件发生时间（毫秒），上游没有给出可解析的时间时用首次发现时间 */
+const FEED_SORT_AT = "COALESCE(ev.sort_at, ev.first_seen_at)";
+/** 同一事件的归并键：上游聚类 ID；没有聚类时每条记录自成一组 */
+const FEED_GROUP_KEY = "COALESCE(ev.cluster_id, 'ku:' || ev.ku_id)";
+/**
+ * 未读：本人没读过，且没有个人基线，或情报在基线之后生成（含首次建档的回查结果，用户正是等着这批结果）。
+ * 基线用毫秒比较：strftime('%s') 只到秒，会把同一秒内生成的情报误判到基线另一侧
+ */
+const FEED_UNREAD = "(st.read_at IS NULL AND (w.baseline_ms IS NULL OR i.created_at >= w.baseline_ms))";
+
+export interface FeedCursor {
+  sortAt: number;
+  createdAt: number;
+  id: string;
+}
+
+export interface FeedQuery {
+  userId: string; kind: IntelligenceKind | null; unreadOnly: boolean; limit: number;
+  cursor: FeedCursor | null;
+}
+
+export interface FeedItemRow extends ItemRow {
+  /** 用户看到的公司名：关注时命中的显示名，没有则用档案名 */
+  target_entity_name: string;
+  target_canonical_name: string;
+  read_at: number | null; saved_at: number | null;
+  ku_id: string; event_type: string; event_summary: string; event_description: string;
+  event_time: string | null; published_at: string | null; first_seen_at: number;
+  cluster_id: string | null; source_name: string | null; source_url: string | null;
+  /** 事件发生时间的毫秒值（缺失时为首次发现时间），排序与游标都用它 */
+  sort_at: number;
+}
+
+/** 按事件发生时间倒序；同一毫秒批量入库的情报再按入库时间和 id 稳定排序 */
+export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[] {
+  const params: SqlParam[] = [q.userId, q.userId];
+  const where: string[] = [];
+  if (q.kind) {
+    where.push("i.kind = ?");
+    params.push(q.kind);
+  }
+  if (q.unreadOnly) where.push(FEED_UNREAD);
+  if (q.cursor) {
+    where.push(`(${FEED_SORT_AT} < ? OR (${FEED_SORT_AT} = ? AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))))`);
+    params.push(q.cursor.sortAt, q.cursor.sortAt, q.cursor.createdAt, q.cursor.createdAt, q.cursor.id);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  params.push(q.limit);
+
+  return db.all<FeedItemRow>(
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
+            ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
+            ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
+            ${FEED_SORT_AT} AS sort_at
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN entities e ON e.id = i.target_entity_id
+     JOIN events ev ON ev.ku_id = i.event_id
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     ${whereSql}
+     ORDER BY sort_at DESC, i.created_at DESC, i.id DESC
+     LIMIT ?`,
+    ...params,
+  );
+}
+
+export function querySaved(db: IntelligenceDatabase, userId: string, limit: number, cursor: { saved_at: number; id: string } | null): FeedItemRow[] {
+  const params: SqlParam[] = [userId, userId, userId];
+  let where = "st.saved_at IS NOT NULL AND w.user_id = ?";
+  if (cursor) {
+    where += " AND (st.saved_at < ? OR (st.saved_at = ? AND i.id < ?))";
+    params.push(cursor.saved_at, cursor.saved_at, cursor.id);
+  }
+  params.push(limit);
+  return db.all<FeedItemRow>(
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
+            ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
+            ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
+            ${FEED_SORT_AT} AS sort_at
+     FROM intelligence_items i
+     JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN entities e ON e.id = i.target_entity_id
+     JOIN events ev ON ev.ku_id = i.event_id
+     WHERE ${where}
+     ORDER BY st.saved_at DESC, i.id DESC
+     LIMIT ?`,
+    ...params,
+  );
+}
+
+export function getItemVisibleToUser(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow | null {
+  return db.get<FeedItemRow>(
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
+            ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
+            ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
+            ${FEED_SORT_AT} AS sort_at
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN entities e ON e.id = i.target_entity_id
+     JOIN events ev ON ev.ku_id = i.event_id
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     WHERE i.id = ?`,
+    userId, userId, itemId,
+  ) ?? null;
+}
+
+/** 某条情报所在事件的其余记录：同一事件 ID，或上游聚类 ID 相同；只返回该用户关注范围内的记录，按事件时间倒序 */
+export function listSiblingRows(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow[] {
+  return db.all<FeedItemRow>(
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            st.read_at, st.saved_at,
+            ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
+            ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
+            ${FEED_SORT_AT} AS sort_at
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN entities e ON e.id = i.target_entity_id
+     JOIN events ev ON ev.ku_id = i.event_id
+     JOIN events origin ON origin.ku_id = (SELECT event_id FROM intelligence_items WHERE id = ?)
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     WHERE i.id != ?
+       AND (i.event_id = origin.ku_id OR (origin.cluster_id IS NOT NULL AND ev.cluster_id = origin.cluster_id))
+     ORDER BY sort_at DESC, i.created_at DESC, i.id DESC`,
+    userId, itemId, userId, itemId,
+  );
+}
+
+export function listPaths(db: IntelligenceDatabase, itemIds: string[]): Map<string, IntelligencePathRecord[]> {
+  const map = new Map<string, IntelligencePathRecord[]>();
+  if (itemIds.length === 0) return map;
+  const placeholders = itemIds.map(() => "?").join(",");
+  const rows = db.all<{
+    item_id: string; relation_id: string | null; position: number;
+    from_id: string; to_id: string; type: string; verification_status: string;
+    from_name: string; to_name: string;
+  }>(
+    `SELECT p.item_id, p.relation_id, p.position, r.from_id, r.to_id, r.type, r.verification_status,
+            ef.canonical_name AS from_name, et.canonical_name AS to_name
+     FROM intelligence_paths p
+     JOIN relations r ON r.id = p.relation_id
+     JOIN entities ef ON ef.id = r.from_id
+     JOIN entities et ON et.id = r.to_id
+     WHERE p.item_id IN (${placeholders})
+     ORDER BY p.item_id, p.position`,
+    ...itemIds,
+  );
+  for (const row of rows) {
+    const list = map.get(row.item_id) ?? [];
+    list.push({
+      relation_id: row.relation_id, from_entity_id: row.from_id, from_entity_name: row.from_name,
+      to_entity_id: row.to_id, to_entity_name: row.to_name, relation_type: row.type,
+      verification_status: row.verification_status, evidence_ku_ids: [],
+    });
+    map.set(row.item_id, list);
+  }
+  for (const paths of map.values()) {
+    for (const path of paths) {
+      if (!path.relation_id) continue;
+      path.evidence_ku_ids = db.all<{ ku_id: string }>(
+        "SELECT ku_id FROM relation_evidence WHERE relation_id = ?", path.relation_id,
+      ).map((e) => e.ku_id);
+    }
+  }
+  return map;
+}
+
+/** 未读数按"事件"计：同一事件的多条记录只算一条，与情报流卡片的归并方式一致 */
+export function countUnread(db: IntelligenceDatabase, userId: string): number {
+  const row = db.get<{ n: number }>(
+    `SELECT COUNT(DISTINCT ${FEED_GROUP_KEY}) AS n
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN events ev ON ev.ku_id = i.event_id
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     WHERE ${FEED_UNREAD}`,
+    userId, userId,
+  );
+  return row?.n ?? 0;
+}
+
+export function listUnreadItemIds(db: IntelligenceDatabase, userId: string): string[] {
+  return db.all<{ id: string }>(
+    `SELECT i.id FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     WHERE ${FEED_UNREAD}`,
+    userId, userId,
+  ).map((r) => r.id);
+}
+
+/** 把当前关注范围内的全部未读情报标为已读；只写 read_at，不动收藏状态。返回处理的条数 */
+export function markAllItemsRead(db: IntelligenceDatabase, userId: string, now = Date.now()): number {
+  const ids = listUnreadItemIds(db, userId);
+  if (ids.length === 0) return 0;
+  const upsert = db.prepare(
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at) VALUES (?, ?, ?, NULL)
+     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
+  );
+  return db.transaction(() => {
+    for (const id of ids) upsert.run(userId, id, now);
+    return ids.length;
+  });
+}
+
+export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now()): void {
+  db.run(
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at) VALUES (?, ?, ?, NULL)
+     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
+    userId, itemId, now,
+  );
+  // 同一事件会为每家关注公司各生成一条情报，上游还会把同一件事收录成多条记录（同一 cluster_id）：
+  // 情报流把它们合并成一张卡片，读过卡片即整组已读，避免未读数虚高。只写 read_at，不动已有的收藏状态
+  db.run(
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at)
+     SELECT ?, sibling.id, ?, NULL
+     FROM intelligence_items sibling
+     JOIN intelligence_items origin ON origin.id = ?
+     JOIN events origin_event ON origin_event.ku_id = origin.event_id
+     JOIN events sibling_event ON sibling_event.ku_id = sibling.event_id
+     JOIN watchlists w ON w.entity_id = sibling.target_entity_id AND w.user_id = ?
+     WHERE sibling.id != ?
+       AND (sibling.event_id = origin.event_id
+            OR (origin_event.cluster_id IS NOT NULL AND sibling_event.cluster_id = origin_event.cluster_id))
+     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
+    userId, now, itemId, userId, itemId,
+  );
+}
+
+export function setItemSaved(db: IntelligenceDatabase, userId: string, itemId: string, saved: boolean, now = Date.now()): void {
+  if (saved) {
+    db.run(
+      `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at) VALUES (?, ?, NULL, ?)
+       ON CONFLICT(user_id, item_id) DO UPDATE SET saved_at = excluded.saved_at`,
+      userId, itemId, now,
+    );
+  } else {
+    db.run(
+      "UPDATE user_item_states SET saved_at = NULL WHERE user_id = ? AND item_id = ?",
+      userId, itemId,
+    );
+  }
+}
+
+export interface RelationUpsert {
+  from_id: string; to_id: string; type: string;
+  verification_status: RelationRecord["verification_status"];
+  valid_from?: string | null; valid_to?: string | null;
+}
+
+export function upsertRelation(db: IntelligenceDatabase, relation: RelationUpsert, now = Date.now()): string {
+  return db.transaction(() => {
+    const existing = db.get<RelationRow>(
+      "SELECT * FROM relations WHERE from_id = ? AND to_id = ? AND type = ?",
+      relation.from_id, relation.to_id, relation.type,
+    );
+    if (existing) {
+      db.run(
+        "UPDATE relations SET verification_status = ?, valid_from = COALESCE(?, valid_from), valid_to = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
+        relation.verification_status, relation.valid_from ?? null, relation.valid_to ?? null,
+        relation.verification_status === "explicit" ? now : existing.reviewed_at, now, existing.id,
+      );
+      return existing.id;
+    }
+    const id = `rel_${randomUUID()}`;
+    db.run(
+      `INSERT INTO relations (id, from_id, to_id, type, verification_status, valid_from, valid_to, reviewed_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, relation.from_id, relation.to_id, relation.type, relation.verification_status,
+      relation.valid_from ?? null, relation.valid_to ?? null,
+      relation.verification_status === "explicit" ? now : null, now,
+    );
+    return id;
+  });
+}
+
+export function addRelationEvidence(db: IntelligenceDatabase, relationId: string, kuIds: string[], now = Date.now()): void {
+  for (const kuId of kuIds) {
+    // 关系证据必须能回查；若证据 KU 尚未作为事件入库，先建立可追溯的占位记录
+    const exists = db.get<{ ku_id: string }>("SELECT ku_id FROM events WHERE ku_id = ?", kuId);
+    if (!exists) {
+      db.run(
+        "INSERT INTO events (ku_id, event_type, summary, description, first_seen_at, updated_at, payload) VALUES (?, 'relation_evidence', '', '', ?, ?, NULL)",
+        kuId, now, now,
+      );
+    }
+    db.run("INSERT OR IGNORE INTO relation_evidence (relation_id, ku_id) VALUES (?, ?)", relationId, kuId);
+  }
+}
+
+function relationRecord(db: IntelligenceDatabase, row: RelationRow): RelationRecord {
+  const from = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.from_id);
+  const to = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.to_id);
+  const evidence = db.all<{ ku_id: string }>("SELECT ku_id FROM relation_evidence WHERE relation_id = ?", row.id);
+  return {
+    id: row.id,
+    from_id: row.from_id,
+    from_name: from?.canonical_name ?? row.from_id,
+    to_id: row.to_id,
+    to_name: to?.canonical_name ?? row.to_id,
+    type: row.type,
+    verification_status: row.verification_status as RelationRecord["verification_status"],
+    valid_from: row.valid_from,
+    valid_to: row.valid_to,
+    reviewed_at: row.reviewed_at,
+    evidence_ku_ids: evidence.map((e) => e.ku_id),
+    updated_at: row.updated_at,
+    last_sync_at: row.last_sync_at ?? null,
+  };
+}
+
+export function listRelationsForEntity(db: IntelligenceDatabase, entityId: string): RelationRecord[] {
+  const rows = db.all<RelationRow>(
+    "SELECT * FROM relations WHERE from_id = ? OR to_id = ? ORDER BY updated_at DESC",
+    entityId, entityId,
+  );
+  return rows.map((row) => relationRecord(db, row));
+}
+
+export function getRelation(db: IntelligenceDatabase, relationId: string): RelationRecord | null {
+  const row = db.get<RelationRow>("SELECT * FROM relations WHERE id = ?", relationId);
+  return row ? relationRecord(db, row) : null;
+}
+
+export function listExplicitRelationsFrom(
+  db: IntelligenceDatabase, fromEntityId: string, limit: number, nowIsoValue: string,
+): RelationRecord[] {
+  const rows = db.all<RelationRow>(
+    `SELECT * FROM relations
+     WHERE from_id = ? AND verification_status = 'explicit'
+       AND (valid_to IS NULL OR valid_to >= ?)
+     ORDER BY reviewed_at DESC, id
+     LIMIT ?`,
+    fromEntityId, nowIsoValue, limit,
+  );
+  return rows.map((row) => relationRecord(db, row));
+}
+
+export function listExplicitRelationsTo(
+  db: IntelligenceDatabase, toEntityId: string, limit: number, nowIsoValue: string,
+): RelationRecord[] {
+  const rows = db.all<RelationRow>(
+    `SELECT * FROM relations
+     WHERE to_id = ? AND verification_status = 'explicit'
+       AND (valid_to IS NULL OR valid_to >= ?)
+     ORDER BY reviewed_at DESC, id
+     LIMIT ?`,
+    toEntityId, nowIsoValue, limit,
+  );
+  return rows.map((row) => relationRecord(db, row));
+}
+
+export function hasRelation(db: IntelligenceDatabase, fromId: string, toId: string, type: string): boolean {
+  return !!db.get<RelationRow>(
+    "SELECT id FROM relations WHERE from_id = ? AND to_id = ? AND type = ?", fromId, toId, type,
+  );
+}
+
+export function listCooccurringEntities(
+  db: IntelligenceDatabase, entityId: string, limit: number,
+): Array<{ entity_id: string; count: number }> {
+  return db.all<{ entity_id: string; count: number }>(
+    `SELECT e2.entity_id, COUNT(*) AS count
+     FROM events ev
+     JOIN event_entities e1 ON e1.ku_id = ev.ku_id AND e1.entity_id = ?
+     JOIN event_entities e2 ON e2.ku_id = ev.ku_id AND e2.entity_id IS NOT NULL AND e2.entity_id <> ?
+     GROUP BY e2.entity_id
+     ORDER BY count DESC, e2.entity_id
+     LIMIT ?`,
+    entityId, entityId, limit,
+  );
+}
+
+export function listEventsForEntitySince(
+  db: IntelligenceDatabase, entityId: string, sinceMs: number, limit: number,
+): EventRecord[] {
+  const rows = db.all<EventRow>(
+    `SELECT e.* FROM events e
+     JOIN event_entities ee ON ee.ku_id = e.ku_id
+     WHERE ee.entity_id = ? AND e.first_seen_at > ?
+     ORDER BY e.first_seen_at DESC
+     LIMIT ?`,
+    entityId, sinceMs, limit,
+  );
+  return getEventsByKuIds(db, rows.map((r) => r.ku_id));
+}
+
+export function touchRelationSync(db: IntelligenceDatabase, relationId: string, now: number): void {
+  db.run("UPDATE relations SET last_sync_at = ?, updated_at = ? WHERE id = ?", now, now, relationId);
+}

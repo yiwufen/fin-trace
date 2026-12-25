@@ -10,7 +10,7 @@ Deployed to production (CI/CD via GitHub Actions) and under active development. 
 
 fin-trace (Graph Explorer) is a multi-hop relationship reasoning agent for financial knowledge graphs, packaged as a self-hosted web product. One process (:3001) serves four interfaces:
 
-- **Web app** — Vite + React frontend (`web/`): chat UI, account registration with invite codes, admin console (`/admin`), share tokens (`/s/:token`), public landing page, mobile PWA; served from `web/dist/` plus `/api/*` HTTP endpoints (auth, sessions, admin, share, settings)
+- **Web app** — Vite + React frontend (`web/`): chat UI, company watchlist with periodic event sync and an evidence-backed intelligence feed (V3.0; `src/intelligence/`, spec in `docs/intelligence/`), account registration with invite codes, admin console (`/admin`), share tokens (`/s/:token`), public landing page, mobile PWA; served from `web/dist/` plus `/api/*` HTTP endpoints (auth, sessions, admin, share, settings)
 - **A2A Agent** — `graph_explore` skill; Agent Card at `/.well-known/agent-card.json`, JSON-RPC at `/a2a`; called by host agents (e.g. OpenClaw)
 - **MCP server** — `/mcp`, exposing `graph_explore_start/status/cancel` (async submit + poll)
 - **Internal agent** — the Agent Loop (EXPLORING → FINALIZE) talks to the knowledge-graph MCP service
@@ -70,14 +70,14 @@ Verification tooling:
 
 ## Project Structure
 
-- `src/` — TypeScript server: agent core (`src/agent/`), chat loop (`src/chat/`), A2A (`src/a2a/`), MCP server (`src/mcp-server.ts`), HTTP API (`src/api.ts`), auth & accounts (`src/auth/`, `src/account-handler.ts`, `src/user-store.ts`), settings/share/session stores, LLM clients (`src/llm/`)
+- `src/` — TypeScript server: agent core (`src/agent/`), chat loop (`src/chat/`), A2A (`src/a2a/`), MCP server (`src/mcp-server.ts`), HTTP API (`src/api.ts`), auth & accounts (`src/auth/`, `src/account-handler.ts`, `src/user-store.ts`), settings/share/session stores, LLM clients (`src/llm/`), personalized intelligence (`src/intelligence/`: KG gateway, SQLite store, scheduler, account routes)
 - `design-docs/` — agent-core specification; `README.md` is the master index
 - `web/` — npm workspace for the frontend (Vite + React + Tailwind, PWA)
 - `eval/` — golden-set evaluation framework
 - `tests/` — deterministic unit/integration tests (`tests/unit/`, `tests/archive-restore.test.ts`) and e2e smoke scenarios (`tests/e2e/`)
 - `scripts/` — deployment automation (`deploy.sh` runs on the server; never edit deploy logic inline in workflows)
 - `skills/` — cross-platform skill definitions (e.g. `fin-trace.md`)
-- `docs/` — deployment guide (`deploy.md`), dsh plugin release guide (`plugin-release.md`), ops runbook, historical specs/plans (`docs/superpowers/`)
+- `docs/` — deployment guide (`deploy.md`), dsh plugin release guide (`plugin-release.md`), ops runbook, intelligence module plan and validation (`docs/intelligence/`, `README.md` is its index), historical specs/plans (`docs/superpowers/`)
 - `.github/workflows/` — CI/CD pipeline (`ci.yml` quality gate, `deploy.yml` release, `rollback.yml` manual rollback, plugin lanes)
 
 ## Deployment Architecture
@@ -224,5 +224,5 @@ These constraints are binding — treat them as hard limits when editing code.
 
 ## Implementation Principles
 
-- Agent core maps to `design-docs/` specs — check the spec before implementing; newer subsystems (web, accounts, share, eval) are documented in `docs/` or only in code.
+- Agent core maps to `design-docs/` specs — check the spec before implementing; newer subsystems (web, accounts, share, eval, intelligence) are documented in `docs/` or only in code; the intelligence module has no per-account allowlist, its switches are global.
 - `design-docs/` is the specification. Implement as written, don't improvise architecture.

@@ -17,7 +17,8 @@ import { ShareTokenManager } from "./components/ShareTokenManager";
 import { AuthOverlay } from "./components/AuthOverlay";
 import { UserAuthPage } from "./components/UserAuthPage";
 import { UserGate } from "./components/UserGate";
-import { UserApp } from "./components/UserApp";
+import { AppShell } from "./workspace/AppShell";
+import { useBrowserPath } from "./intelligence/hooks";
 import { UserManageModal } from "./components/UserManageModal";
 import { OnboardingPage } from "./components/OnboardingPage";
 import { Landing } from "./components/Landing";
@@ -92,6 +93,8 @@ export default function App() {
   const [shareOpen, setShareOpen] = useState(false);
   const [userManageOpen, setUserManageOpen] = useState(false);
   const [authLost, setAuthLost] = useState(false);
+  // 管理门禁是否已放行：受保护数据只在其后加载，避免登录前的 401 被误判为"登录已过期"
+  const [authReady, setAuthReady] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   // ─── 全局 401 拦截：token 失效时弹出重登浮层 ───
@@ -512,8 +515,14 @@ export default function App() {
   // ─── 会话列表操作 ───
 
   useEffect(() => {
+    if (!authReady) return;
     refreshSessions().catch(() => { setSessions([]); setLoaded(true); });
-  }, [refreshSessions]);
+  }, [refreshSessions, authReady]);
+
+  const handleGateOpen = useCallback(() => {
+    setAuthLost(false); // 丢弃登录前遗留的失效标记
+    setAuthReady(true);
+  }, []);
 
   const handleCreate = async () => {
     const s = await createSession();
@@ -551,8 +560,10 @@ export default function App() {
 
   // ─── 渲染 ───
 
+  // 路由：客户端导航（pushState / popstate）与首次渲染共用同一路径来源
+  const path = useBrowserPath().split("?")[0] || "/";
+
   // 路由：/s/:token → 访客视图（无需 admin token）
-  const path = window.location.pathname;
   const shareMatch = path.match(/^\/s\/([^/]+)$/);
   if (shareMatch) {
     return <ShareView token={shareMatch[1]} />;
@@ -562,8 +573,9 @@ export default function App() {
   if (path === "/login") return <UserAuthPage mode="login" />;
   if (path === "/register") return <UserAuthPage mode="register" />;
   if (path === "/onboarding") return <OnboardingPage />;
-  if (path === "/app" || path.startsWith("/app")) {
-    return <UserGate><UserApp /></UserGate>;
+  // 账号工作空间：情报页面与调查（聊天）共用常驻 UserApp；模块关闭时外壳自动回退到原聊天
+  if (path === "/app" || path.startsWith("/app/")) {
+    return <UserGate><AppShell /></UserGate>;
   }
 
   // 路由：/ → 未登录展示 Landing 落地页；已登录在 RootRedirect 内 replace 到 /app。
@@ -577,99 +589,108 @@ export default function App() {
     return <RootRedirect />;
   }
 
-  if (!loaded) {
-    return <div className="h-dvh flex items-center justify-center text-gray-500">Loading...</div>;
-  }
-
   const isActiveProcessing = activeId ? isProcessing : false;
 
+  // 门禁常驻：放行前只显示门禁自身，放行后先 Loading 再渲染工作区，避免两个门禁实例交替闪烁
   return (
-    <AdminGate>
-      <div className="h-dvh flex bg-gray-50">
-        {/* 移动端遮罩 */}
-        {sidebarOpen && (
-          <div className="fixed inset-0 z-30 bg-black/30 md:hidden" onClick={() => setSidebarOpen(false)} />
-        )}
-        <SessionList
-          sessions={sessions}
-          activeId={activeId}
-          sidebarOpen={sidebarOpen}
-          onSelect={(id) => { selectSession(id); setSidebarOpen(false); }}
-          onCreate={handleCreate}
-          onArchive={handleArchive}
-          onRestored={() => { refreshSessions().catch(() => {}); }}
-          onRename={handleRename}
-        />
-        <main className="flex-1 flex flex-col min-w-0">
-          {/* 顶栏 — 移动端汉堡 + 设置 + 分享入口 */}
-          <div className="flex items-center justify-between px-4 py-2 border-b border-gray-200 bg-white">
-            <button
-              onClick={() => setSidebarOpen(true)}
-              className="md:hidden p-2 -ml-2 rounded-lg hover:bg-gray-100 text-gray-500"
-              aria-label="打开会话列表"
-            >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" />
-              </svg>
-            </button>
-            <div className="flex items-center gap-4 md:ml-auto">
-            <button
-              onClick={() => setShareOpen(true)}
-              className="text-gray-400 hover:text-gray-600 text-sm flex items-center gap-1"
-              title="分享链接"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
-              </svg>
-              <span>分享</span>
-            </button>
-            <button
-              onClick={() => setUserManageOpen(true)}
-              className="text-gray-400 hover:text-gray-600 text-sm flex items-center gap-1"
-              title="用户管理"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" />
-              </svg>
-              <span>用户</span>
-            </button>
-            <button
-              onClick={() => setSettingsOpen(true)}
-              className="text-gray-400 hover:text-gray-600 text-sm flex items-center gap-1"
-              title="设置"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-              </svg>
-              <span>设置</span>
-            </button>
-            </div>
-          </div>
-          {activeId ? (
-            <ChatView
-              key={activeId}
-              sessionId={activeId}
-              messages={chatMessages}
-              isProcessing={isActiveProcessing}
-              segments={segments}
-              onSend={handleSend}
-              onStop={handleStop}
-            />
-          ) : (
-            <div className="flex-1 flex items-center justify-center text-gray-400">
-              <div className="text-center">
-                <p className="text-lg mb-2">Graph Explorer</p>
-                <p className="text-sm">选择一个会话或创建新会话开始探索</p>
+    <AdminGate onOpen={handleGateOpen}>
+      {!loaded ? (
+        <div className="h-dvh flex items-center justify-center text-gray-500">Loading...</div>
+      ) : (
+        <div className="h-dvh flex bg-gray-50">
+          {/* 移动端遮罩 */}
+          {sidebarOpen && (
+            <div className="fixed inset-0 z-30 bg-black/30 md:hidden" onClick={() => setSidebarOpen(false)} />
+          )}
+          <SessionList
+            sessions={sessions}
+            activeId={activeId}
+            sidebarOpen={sidebarOpen}
+            onSelect={(id) => { selectSession(id); setSidebarOpen(false); }}
+            onCreate={handleCreate}
+            onArchive={handleArchive}
+            onRestored={() => { refreshSessions().catch(() => {}); }}
+            onRename={handleRename}
+          />
+          <main className="flex-1 flex flex-col min-w-0">
+            {/* 顶栏 — 移动端汉堡 + 设置 + 分享入口 */}
+            <div className="flex items-center justify-between px-4 py-2 border-b border-gray-200 bg-white">
+              <button
+                onClick={() => setSidebarOpen(true)}
+                className="md:hidden p-2 -ml-2 rounded-lg hover:bg-gray-100 text-gray-500"
+                aria-label="打开会话列表"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" />
+                </svg>
+              </button>
+              <div className="flex items-center gap-4 md:ml-auto">
+              <button
+                onClick={() => setShareOpen(true)}
+                className="text-gray-400 hover:text-gray-600 text-sm flex items-center gap-1"
+                title="分享链接"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
+                </svg>
+                <span>分享</span>
+              </button>
+              <button
+                onClick={() => setUserManageOpen(true)}
+                className="text-gray-400 hover:text-gray-600 text-sm flex items-center gap-1"
+                title="用户管理"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" />
+                </svg>
+                <span>用户</span>
+              </button>
+              <button
+                onClick={() => setSettingsOpen(true)}
+                className="text-gray-400 hover:text-gray-600 text-sm flex items-center gap-1"
+                title="设置"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                </svg>
+                <span>设置</span>
+              </button>
               </div>
             </div>
+            {activeId ? (
+              <ChatView
+                key={activeId}
+                sessionId={activeId}
+                messages={chatMessages}
+                isProcessing={isActiveProcessing}
+                segments={segments}
+                onSend={handleSend}
+                onStop={handleStop}
+              />
+            ) : (
+              <div className="flex-1 flex items-center justify-center text-gray-400">
+                <div className="text-center">
+                  <p className="text-lg mb-2">Graph Explorer</p>
+                  <p className="text-sm">选择一个会话或创建新会话开始探索</p>
+                </div>
+              </div>
+            )}
+          </main>
+          <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+          <ShareTokenManager open={shareOpen} onClose={() => setShareOpen(false)} />
+          <UserManageModal open={userManageOpen} onClose={() => setUserManageOpen(false)} />
+          {authLost && (
+            <AuthOverlay
+              onLoginSuccess={() => {
+                setAuthLost(false);
+                // 失效期间列表可能已过期，重新登录后刷新
+                refreshSessions().catch(() => {});
+              }}
+            />
           )}
-        </main>
-        <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-        <ShareTokenManager open={shareOpen} onClose={() => setShareOpen(false)} />
-        <UserManageModal open={userManageOpen} onClose={() => setUserManageOpen(false)} />
-        {authLost && <AuthOverlay onLoginSuccess={() => setAuthLost(false)} />}
-      </div>
+        </div>
+      )}
     </AdminGate>
   );
 }

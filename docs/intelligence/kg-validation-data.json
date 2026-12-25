@@ -1,0 +1,6677 @@
+{
+  "generated_at": "2026-12-24T13:21:38.730Z",
+  "time_range": "2026-11-24:2026-12-24",
+  "top_k": 100,
+  "companies": [
+    {
+      "name": "宁德时代",
+      "lookup_ms": 14307,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "惠州润开新能源有限公司",
+          "kg_entity_id": "ent_02c8fa9f4859",
+          "entity_type": "Company",
+          "aliases": [
+            "惠州润开新能源有限公司"
+          ]
+        },
+        {
+          "name": "宁德时代（宁德）销售有限公司",
+          "kg_entity_id": "ent_0f74aef1f0f9",
+          "entity_type": "Company",
+          "aliases": [
+            "宁德时代（宁德）销售有限公司"
+          ]
+        },
+        {
+          "name": "时代绿色能源有限公司",
+          "kg_entity_id": "ent_12c06fb33a88",
+          "entity_type": "Company",
+          "aliases": [
+            "时代绿色能源有限公司",
+            "时代绿能"
+          ]
+        },
+        {
+          "name": "厦门瑞庭投资有限公司",
+          "kg_entity_id": "ent_337ef0c7f3cb",
+          "entity_type": "Company",
+          "aliases": [
+            "厦门瑞庭投资有限公司",
+            "厦门瑞庭",
+            "瑞庭投资",
+            "瑞庭"
+          ]
+        },
+        {
+          "name": "香港中央结算有限公司",
+          "kg_entity_id": "ent_380478212737",
+          "entity_type": "Company",
+          "aliases": [
+            "香港中央结算有限公司",
+            "中结公司",
+            "香港中结",
+            "HKSCC",
+            "中央结算"
+          ]
+        },
+        {
+          "name": "企查查",
+          "kg_entity_id": "ent_48b7cf471e14",
+          "entity_type": "Organization",
+          "aliases": [
+            "企查查"
+          ]
+        },
+        {
+          "name": "黄世霖",
+          "kg_entity_id": "ent_732626947689",
+          "entity_type": "Person",
+          "aliases": [
+            "黄世霖"
+          ]
+        },
+        {
+          "name": "平陆运河",
+          "kg_entity_id": "ent_ae17a49a8ede",
+          "entity_type": "Company",
+          "aliases": [
+            "平陆运河",
+            "运河公司"
+          ]
+        },
+        {
+          "name": "宁德时代（雅安）新材料科技有限公司",
+          "kg_entity_id": "ent_d5f879a204b2",
+          "entity_type": "Company",
+          "aliases": [
+            "宁德时代（雅安）新材料科技有限公司",
+            "宁德时代雅安新材",
+            "宁德雅安新材",
+            "宁德时代雅安"
+          ]
+        },
+        {
+          "name": "曾毓群",
+          "kg_entity_id": "ent_e68f5f329991",
+          "entity_type": "Person",
+          "aliases": [
+            "曾毓群",
+            "毓群",
+            "老曾",
+            "曾总",
+            "CTP",
+            "Zeng",
+            "Yuqun"
+          ]
+        },
+        {
+          "name": "宁德时代",
+          "kg_entity_id": "ent_ee59e10de140",
+          "entity_type": "Company",
+          "aliases": [
+            "宁德时代",
+            "宁德",
+            "CATL",
+            "中国宁德时代新能源科技股份有限公司"
+          ]
+        }
+      ],
+      "profiles_count": 11,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 5489,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 15,
+        "invalid": 0,
+        "withParticipants": 15,
+        "withRoleId": 4,
+        "withParticipantId": 15,
+        "withEventTime": 15,
+        "withPublishedAt": 15,
+        "withSourceName": 15,
+        "withSourceUrl": 0,
+        "withSourceDocId": 15,
+        "withEvidenceText": 15,
+        "withTimeResolution": 15,
+        "withConfidence": 15,
+        "withCluster": 15,
+        "eventTypes": {
+          "sector_performance": 4,
+          "meeting": 2,
+          "business_strategy": 2,
+          "product_launch": 1,
+          "stock_price_change": 2,
+          "strategic_cooperation": 1,
+          "industry_analysis": 1,
+          "disclosure": 1,
+          "market_analysis": 1
+        },
+        "roles": {
+          "概念板块": 1,
+          "产业链板块": 1,
+          "苏州市委书记": 1,
+          "苏州市市长": 1,
+          "宁德时代董事长": 1,
+          "上市主体": 1,
+          "标配供应商": 1,
+          "电芯供应商": 1,
+          "联合中标方": 2
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-22T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_0e64efe43a4a924b",
+            "event_type": "sector_performance",
+            "summary": "个股主力资金方面：锋龙股份净买入超4亿元居首，兆威机电、长盈精密、宁德时代净流入居前；长鑫科技净卖出超8亿元居首，新易盛、中际旭创、华胜天成净流出居前。",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961129673",
+            "has_source_url": false,
+            "evidence_texts": [
+              "个股方面，锋龙股份资金净买入超4亿元位居首位，兆威机电、长盈精密、宁德时代主力资金净流入居前；长鑫科技遭净卖出超8亿元位居首位，新易盛、中际旭创、华胜天成主力资金净流出额居前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "锋龙股份",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "兆威机电",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长盈精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长鑫科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "新易盛",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_7bc702b4a42e7f64",
+            "event_type": "sector_performance",
+            "summary": "2026年12月22日主力资金监控：净流入汽车零部件、宁德时代概念、减速器等板块；净流出华为产业链、芯片产业链、人工智能等板块，其中华为产业链板块净流出超119",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961129673",
+            "has_source_url": false,
+            "evidence_texts": [
+              "今日主力资金净流入汽车零部件、宁德时代概念、减速器等板块，净流出华为产业链、芯片产业链、人工智能等板块，其中华为产业链板块净流出超119亿元。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "宁德时代",
+                "role": "概念板块",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "华为",
+                "role": "产业链板块",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_61c3d20e3fe06900",
+            "event_type": "meeting",
+            "summary": "苏州市委书记范波、市长王维会见宁德时代董事长曾毓群一行，并共同出席峰飞绿色航空产业园开工仪式。",
+            "event_time": "2026-12-21T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612213960469897",
+            "has_source_url": false,
+            "evidence_texts": [
+              "苏州市委书记范波，市委副书记、市长王维会见宁德时代董事长曾毓群一行，并共同出席峰飞绿色航空产业园开工仪式。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "范波",
+                "role": "苏州市委书记",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "王维航",
+                "role": "苏州市市长",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "曾毓群",
+                "role": "宁德时代董事长",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "峰飞航空科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "比亚迪",
+      "lookup_ms": 8706,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "比亚迪腾势",
+          "kg_entity_id": "ent_0ff58b57fee8",
+          "entity_type": "Company",
+          "aliases": [
+            "比亚迪腾势",
+            "腾势",
+            "腾势汽车",
+            "BYD Denza"
+          ]
+        },
+        {
+          "name": "比亚迪",
+          "kg_entity_id": "ent_34952f0aa61b",
+          "entity_type": "Company",
+          "aliases": [
+            "比亚迪",
+            "BYD"
+          ]
+        },
+        {
+          "name": "王传福",
+          "kg_entity_id": "ent_f17b9f486e2a",
+          "entity_type": "Person",
+          "aliases": [
+            "王传福",
+            "王董",
+            "王总",
+            "王董长",
+            "王董事长"
+          ]
+        }
+      ],
+      "profiles_count": 3,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1693,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 7,
+        "invalid": 0,
+        "withParticipants": 7,
+        "withRoleId": 7,
+        "withParticipantId": 7,
+        "withEventTime": 7,
+        "withPublishedAt": 7,
+        "withSourceName": 7,
+        "withSourceUrl": 0,
+        "withSourceDocId": 7,
+        "withEvidenceText": 7,
+        "withTimeResolution": 7,
+        "withConfidence": 7,
+        "withCluster": 7,
+        "eventTypes": {
+          "legal_proceeding": 1,
+          "strategic_cooperation": 1,
+          "product_launch": 2,
+          "non_financial": 1,
+          "diplomatic_event": 1,
+          "financial_performance": 1
+        },
+        "roles": {
+          "胜诉方/获判诉讼费用": 1,
+          "诉讼请求被驳回方": 1,
+          "涉诉产品": 1,
+          "闪充站品牌方": 1,
+          "合作方母公司": 1,
+          "运营方": 1,
+          "发文悼念方": 1,
+          "被悼念对象": 1,
+          "董事长兼总裁所在公司": 1,
+          "比亚迪董事长兼总裁": 1,
+          "匈牙利总理": 1,
+          "销量主体": 1,
+          "参展及产品发布方": 1,
+          "品牌方": 1
+        },
+        "earliest": "2026-11-27T00:00:00Z",
+        "latest": "2026-12-24T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_a8f927a4c5762650",
+            "event_type": "legal_proceeding",
+            "summary": "荷兰鹿特丹法院驳回捷豹路虎以版权侵权为由针对方程豹钛7提出的全部诉讼请求（含临时禁令申请），并判令捷豹路虎向比亚迪支付28041.7欧元诉讼费用。",
+            "event_time": "2026-12-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963182515",
+            "has_source_url": false,
+            "evidence_texts": [
+              "荷兰鹿特丹法院驳回捷豹路虎以版权侵权为由针对方程豹钛7提出的全部诉讼请求，其中包含临时禁令申请，并判令捷豹路虎向比亚迪支付28041.7欧元诉讼费用。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.9,
+            "participants": [
+              {
+                "mention": "比亚迪",
+                "role": "胜诉方/获判诉讼费用",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "捷豹路虎",
+                "role": "诉讼请求被驳回方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "方程豹钛7",
+                "role": "涉诉产品",
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_26a0c37cb48fa88c",
+            "event_type": "strategic_cooperation",
+            "summary": "比亚迪马来西亚分公司与马来西亚国家石油公司旗下全资清洁能源公司 Gentari Sdn. Bhd.（净达力）合作，正式启用位于吉隆坡国际机场第二航站楼（KLIA",
+            "event_time": "2026-12-09T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612153955857031",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，比亚迪马来西亚分公司携手马来西亚国家石油公司（PETRONAS）旗下全资清洁能源解决方案公司 Gentari Sdn. Bhd.（净达力），正式启用位于吉隆坡国际机场第二航站楼（KLIA2）附近 PETRONAS KLIA2 油站的比"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "month",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "比亚迪",
+                "role": "闪充站品牌方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "马来西亚国家石油公司",
+                "role": "合作方母公司",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "em_202612073948654383_ku1",
+            "event_type": "product_launch",
+            "summary": "比亚迪漠河闪充站（中国最北闪充站）近日正式投入运营，同时比亚迪闪充冬季极寒测试在漠河站进行。",
+            "event_time": "2026-12-03T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612073948654383",
+            "has_source_url": false,
+            "evidence_texts": [
+              "据比亚迪消息，比亚迪漠河闪充站——中国最北的闪充站已于近日正式投入运营。同时，比亚迪闪充冬季极寒测试也在漠河站进行。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.85,
+            "participants": [
+              {
+                "mention": "比亚迪",
+                "role": "运营方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "特斯拉",
+      "lookup_ms": 3312,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "埃隆·马斯克",
+          "kg_entity_id": "ent_1851f84997e8",
+          "entity_type": "Person",
+          "aliases": [
+            "埃隆·马斯克",
+            "马斯克",
+            "Elon Musk"
+          ]
+        },
+        {
+          "name": "特斯拉汽车销售服务（雄安）有限公司",
+          "kg_entity_id": "ent_2e7f220a205b",
+          "entity_type": "Company",
+          "aliases": [
+            "特斯拉汽车销售服务（雄安）有限公司",
+            "特斯拉",
+            "Tesla",
+            "特斯拉汽车（北京）有限公司",
+            "特斯拉汽车香港有限公司",
+            "特斯拉中国",
+            "美国特斯拉公司"
+          ]
+        },
+        {
+          "name": "智能驾驶",
+          "kg_entity_id": "ent_5102a9aaebb9",
+          "entity_type": "Product",
+          "aliases": [
+            "智能驾驶",
+            "智能驾驶系统",
+            "自动驾驶",
+            "ADAS",
+            "智能车",
+            "无人驾驶",
+            "自动驾",
+            "智能驾"
+          ]
+        },
+        {
+          "name": "路透社",
+          "kg_entity_id": "ent_5495cb91b7b8",
+          "entity_type": "Organization",
+          "aliases": [
+            "路透社",
+            "路透",
+            "Reuters"
+          ]
+        },
+        {
+          "name": "得克萨斯州",
+          "kg_entity_id": "ent_835e2e3da97e",
+          "entity_type": "Organization",
+          "aliases": [
+            "得克萨斯州"
+          ]
+        },
+        {
+          "name": "SpaceXSI",
+          "kg_entity_id": "ent_8ac935d632bf",
+          "entity_type": "Company",
+          "aliases": [
+            "SpaceXSI",
+            "SpaceX"
+          ]
+        },
+        {
+          "name": "加利福尼亚州机动车管理局",
+          "kg_entity_id": "ent_9ac767700285",
+          "entity_type": "Organization",
+          "aliases": [
+            "加利福尼亚州机动车管理局",
+            "加州车管局",
+            "加州DMV",
+            "California DMV"
+          ]
+        },
+        {
+          "name": "加州机动车辆管理局",
+          "kg_entity_id": "ent_bea20dc2d21f",
+          "entity_type": "Organization",
+          "aliases": [
+            "加州机动车辆管理局",
+            "加州车管局",
+            "加州DMV",
+            "DMV"
+          ]
+        },
+        {
+          "name": "Cybercab",
+          "kg_entity_id": "ent_d3a915c3aefa",
+          "entity_type": "Product",
+          "aliases": [
+            "Cybercab"
+          ]
+        }
+      ],
+      "profiles_count": 9,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 2397,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 54,
+        "invalid": 0,
+        "withParticipants": 54,
+        "withRoleId": 13,
+        "withParticipantId": 54,
+        "withEventTime": 54,
+        "withPublishedAt": 54,
+        "withSourceName": 54,
+        "withSourceUrl": 0,
+        "withSourceDocId": 54,
+        "withEvidenceText": 54,
+        "withTimeResolution": 54,
+        "withConfidence": 54,
+        "withCluster": 54,
+        "eventTypes": {
+          "product_launch": 7,
+          "business_strategy": 10,
+          "rating_change": 2,
+          "sector_performance": 6,
+          "investment": 2,
+          "disclosure": 4,
+          "non_financial": 1,
+          "regulatory_action": 1,
+          "restructuring": 9,
+          "market_analysis": 1,
+          "shareholding_change": 1,
+          "stock_price_change": 1,
+          "financial_performance": 6,
+          "industry_analysis": 2,
+          "meeting": 1
+        },
+        "roles": {
+          "市场": 1,
+          "招聘方": 1,
+          "数据采集对象": 1,
+          "被降评级": 1,
+          "评级机构": 1,
+          "指数": 3,
+          "成分股": 14,
+          "股价下跌主体": 1,
+          "谈判对手方": 1,
+          "主体": 2,
+          "潜在合并对象": 1,
+          "发言者": 1,
+          "合并方": 5,
+          "实际控制人": 1,
+          "地点": 1,
+          "销量主体": 1,
+          "被合并方": 1,
+          "两公司控制人": 1,
+          "消息来源": 1,
+          "投票主体": 1,
+          "召开股东大会": 1,
+          "薪酬方案所有者": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-23T20:02:42Z",
+        "sample": [
+          {
+            "ku_id": "ku_eb124ab167e1913f",
+            "event_type": "product_launch",
+            "summary": "特斯拉首次向个人客户交付Cybercab，该车没有方向盘和踏板，目前出现第一位个人车主。",
+            "event_time": "2026-12-23T20:02:42Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243962684496",
+            "has_source_url": false,
+            "evidence_texts": [
+              "特斯拉首次向个人客户交付Cybercab",
+              "没有方向盘、没有踏板的特斯拉Cybercab，如今有了第一位个人车主。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "特斯拉中国",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "Cybercab",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_31ff94aa8e5918ba",
+            "event_type": "business_strategy",
+            "summary": "马斯克为降低对英伟达依赖，曾尝试采购AMD、Groq和Cerebras芯片，并于今年宣布由特斯拉与SpaceX共同推进Terafab芯片制造项目，第一阶段预计耗",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962395622",
+            "has_source_url": false,
+            "evidence_texts": [
+              "为降低对英伟达的依赖，马斯克还曾尝试采购AMD、Groq和Cerebras的芯片，并于今年宣布由特斯拉与SpaceX共同推进Terafab芯片制造项目，第一阶段预计耗资168亿美元"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "year",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "马斯克",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "AMD",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "Groq",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "Cerebras",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "特斯拉",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "SpaceX",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_39654941eab02fc1",
+            "event_type": "product_launch",
+            "summary": "当地时间12月23日，特斯拉CEO马斯克在社交平台X上宣布，公司首次向外部客户交付了Cybercab，无人驾驶商业化迈出关键一步。",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963188533",
+            "has_source_url": false,
+            "evidence_texts": [
+              "当地时间12月23日，特斯拉CEO马斯克在社交平台X上宣布，公司首次向外部客户交付了Cybercab。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "特斯拉",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "Cybercab",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              },
+              {
+                "mention": "马斯克",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Person"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "英伟达",
+      "lookup_ms": 18488,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "光通信",
+          "kg_entity_id": "ent_0f0fec558981",
+          "entity_type": "Organization",
+          "aliases": [
+            "光通信"
+          ]
+        },
+        {
+          "name": "微软",
+          "kg_entity_id": "ent_118ca4fe1771",
+          "entity_type": "Company",
+          "aliases": [
+            "微软",
+            "MSFT",
+            "MS",
+            "微软AI",
+            "Microsoft"
+          ]
+        },
+        {
+          "name": "道指",
+          "kg_entity_id": "ent_14b547e55859",
+          "entity_type": "Company",
+          "aliases": [
+            "道指",
+            "道琼斯",
+            "DJI",
+            "DJIA",
+            "道琼斯指数",
+            "工业指数",
+            "道琼斯工业"
+          ]
+        },
+        {
+          "name": "半导体",
+          "kg_entity_id": "ent_20c562df1b52",
+          "entity_type": "Company",
+          "aliases": [
+            "半导体"
+          ]
+        },
+        {
+          "name": "AI算力需求",
+          "kg_entity_id": "ent_3250200b8949",
+          "entity_type": "Product",
+          "aliases": [
+            "AI算力需求",
+            "AI算力",
+            "人工智能算力",
+            "算力需求",
+            "AI算力市场"
+          ]
+        },
+        {
+          "name": "黄仁勋",
+          "kg_entity_id": "ent_6cab1ab8d516",
+          "entity_type": "Person",
+          "aliases": [
+            "黄仁勋",
+            "老黄",
+            "黄总",
+            "Jensen",
+            "黄董"
+          ]
+        },
+        {
+          "name": "Windows PC",
+          "kg_entity_id": "ent_93720dfa7fd4",
+          "entity_type": "Product",
+          "aliases": [
+            "Windows PC",
+            "PC",
+            "Windows电脑",
+            "电脑",
+            "Win PC"
+          ]
+        },
+        {
+          "name": "标普500",
+          "kg_entity_id": "ent_9c2b5e2ef43f",
+          "entity_type": "Organization",
+          "aliases": [
+            "标普500",
+            "标普",
+            "SP500",
+            "标普500指数"
+          ]
+        },
+        {
+          "name": "纳指",
+          "kg_entity_id": "ent_a4f013659e06",
+          "entity_type": "Company",
+          "aliases": [
+            "纳指",
+            "纳斯达克",
+            "Nasdaq"
+          ]
+        },
+        {
+          "name": "英伟达",
+          "kg_entity_id": "ent_fee893775071",
+          "entity_type": "Company",
+          "aliases": [
+            "英伟达",
+            "NVIDIA"
+          ]
+        }
+      ],
+      "profiles_count": 10,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 3152,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 61,
+        "invalid": 0,
+        "withParticipants": 61,
+        "withRoleId": 17,
+        "withParticipantId": 61,
+        "withEventTime": 61,
+        "withPublishedAt": 61,
+        "withSourceName": 61,
+        "withSourceUrl": 0,
+        "withSourceDocId": 61,
+        "withEvidenceText": 61,
+        "withTimeResolution": 61,
+        "withConfidence": 61,
+        "withCluster": 61,
+        "eventTypes": {
+          "strategic_cooperation": 18,
+          "sanction": 4,
+          "rating_change": 1,
+          "non_financial": 3,
+          "political_statement": 4,
+          "policy_announcement": 2,
+          "business_strategy": 3,
+          "regulatory_action": 2,
+          "legal_proceeding": 1,
+          "disclosure": 5,
+          "meeting": 2,
+          "product_launch": 12,
+          "price_change": 1,
+          "investment": 1,
+          "industry_analysis": 2
+        },
+        "roles": {
+          "签约方": 1,
+          "处理器供应方": 1,
+          "美国商务部长": 1,
+          "美国财政部长": 1,
+          "美国贸易代表": 1,
+          "供应商": 1,
+          "买方": 2,
+          "卖方": 1,
+          "调查发起方": 1,
+          "被调查对象": 1,
+          "美国司法部长": 1,
+          "推迟申报方": 1,
+          "合作方": 6,
+          "主办方": 1,
+          "英伟达开放模型与软件副总裁": 1,
+          "发布方": 3,
+          "产品": 1,
+          "芯片供应方": 1,
+          "联合设计方": 1,
+          "发布产品": 1,
+          "被替代芯片": 1,
+          "曾披露芯片方案": 1,
+          "主导方": 1,
+          "合作伙伴": 4,
+          "指令发出方": 1,
+          "制造合作伙伴": 2,
+          "产品组件": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-23T10:11:04Z",
+        "sample": [
+          {
+            "ku_id": "ku_a51792647ad38588",
+            "event_type": "strategic_cooperation",
+            "summary": "报道称英伟达向SpaceX供应芯片及其他产品时给予价格折扣，并在部分情况下允许SpaceX优先采购零部件",
+            "event_time": "2026-12-23T10:11:04Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962384747",
+            "has_source_url": false,
+            "evidence_texts": [
+              "英伟达在向SpaceX供应芯片及其他产品时给予其价格折扣，并在部分情况下允许SpaceX优先采购零部件。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "英伟达",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "SpaceX",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_0dfd9990fdefbc4d",
+            "event_type": "sanction",
+            "summary": "据路透社报道，美国收紧对华出口管制正威胁半导体设备制造商在华业务；英伟达与超威半导体因前期限制已被基本排除在中国数据中心市场外，所受冲击有限。",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962189528",
+            "has_source_url": false,
+            "evidence_texts": [
+              "全球人工智能芯片竞赛本让半导体设备制造商成为最大赢家，但美国对华出口管制收紧正威胁其可观的在华业务。芯片设计商英伟达（NVDA.US）与超威半导体（AMD.US）所受冲击有限，因前期限制已基本将其排除在中国数据中心市场之外。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.85,
+            "participants": [
+              {
+                "mention": "美国政府",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "英伟达",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "超威半导体",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_5f23f07401c45229",
+            "event_type": "rating_change",
+            "summary": "标普将英伟达评级下调至AA-，展望负面",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233961885337",
+            "has_source_url": false,
+            "evidence_texts": [
+              "标普将英伟达评级下调至AA-展望负面"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "标普全球评级",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "英伟达",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "台积电",
+      "lookup_ms": 8556,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "台积电",
+          "kg_entity_id": "ent_68e75aa3f112",
+          "entity_type": "Company",
+          "aliases": [
+            "台积电",
+            "台积",
+            "TSMC"
+          ]
+        },
+        {
+          "name": "友达",
+          "kg_entity_id": "ent_7bb0283de8f7",
+          "entity_type": "Company",
+          "aliases": [
+            "友达",
+            "友达光电",
+            "AUO"
+          ]
+        }
+      ],
+      "profiles_count": 2,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 8106,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 42,
+        "invalid": 0,
+        "withParticipants": 42,
+        "withRoleId": 18,
+        "withParticipantId": 42,
+        "withEventTime": 42,
+        "withPublishedAt": 42,
+        "withSourceName": 42,
+        "withSourceUrl": 0,
+        "withSourceDocId": 42,
+        "withEvidenceText": 42,
+        "withTimeResolution": 42,
+        "withConfidence": 42,
+        "withCluster": 42,
+        "eventTypes": {
+          "business_strategy": 14,
+          "disclosure": 3,
+          "investment": 8,
+          "sector_performance": 8,
+          "stock_price_change": 1,
+          "product_launch": 2,
+          "meeting": 1,
+          "political_statement": 1,
+          "strategic_cooperation": 1,
+          "industry_analysis": 2,
+          "financial_performance": 1
+        },
+        "roles": {
+          "发言人": 1,
+          "客户": 2,
+          "代工厂": 1,
+          "投资方": 3,
+          "建设方": 1,
+          "实施主体": 1,
+          "投资主体": 1,
+          "盘前跌超6%": 1,
+          "盘前跌超5%": 1,
+          "盘前跌超4%": 2,
+          "盘前跌超3%": 6,
+          "盘前跌超2%": 4,
+          "专利申请人": 1,
+          "主体": 2,
+          "董事长兼CEO": 1,
+          "竞争对手": 1,
+          "指数贡献者": 3,
+          "指数发布方": 1,
+          "特斯拉AI5芯片设计合作伙伴": 1,
+          "产能提供方": 1,
+          "AI5芯片设计方": 1,
+          "筹备方": 1,
+          "庆典地点": 1,
+          "项目所在地": 1,
+          "指数": 2
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-24T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_3639fa193a79266d",
+            "event_type": "business_strategy",
+            "summary": "三星电机玻璃基板完整封装成品的封装和测试工序由台积电负责完成",
+            "event_time": "2026-12-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963290258",
+            "has_source_url": false,
+            "evidence_texts": [
+              "封装和测试工序由台积电负责完成"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "台积电",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "半导体用玻璃基板",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_a826f4c3727b1b43",
+            "event_type": "disclosure",
+            "summary": "安装AI芯片和被动元件的封装由台积电负责封装和测试",
+            "event_time": "2026-12-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963232283",
+            "has_source_url": false,
+            "evidence_texts": [
+              "该封装内安装了AI芯片和被动元件，由台积电负责封装和测试"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "台积电",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_5c0fa253fcd1447e",
+            "event_type": "investment",
+            "summary": "特朗普再次谈及台积电在美投资：重申亚利桑那州投资总额3650亿美元，并称其在得克萨斯州的投资将达3650亿美元，甚至可能攀升至4000亿至4500亿美元",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963388871",
+            "has_source_url": false,
+            "evidence_texts": [
+              "美国总统特朗普周三再次谈及台积电在美国的投资，不仅重申该公司在亚利桑那州的投资总额为3650亿美元，还称听说其在得克萨斯州的投资也将达到3650亿美元，甚至进一步攀升至4000亿至4500亿美元。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "特朗普",
+                "role": "发言人",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "台积电",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "华为",
+      "lookup_ms": 4052,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "寒武纪",
+          "kg_entity_id": "ent_082a6d8d3e43",
+          "entity_type": "Company",
+          "aliases": [
+            "寒武纪",
+            "寒武纪科技",
+            "Cambricon"
+          ]
+        },
+        {
+          "name": "韬（τ）定律",
+          "kg_entity_id": "ent_23de4c6e959a",
+          "entity_type": "Product",
+          "aliases": [
+            "韬（τ）定律",
+            "韬定律"
+          ]
+        },
+        {
+          "name": "华为",
+          "kg_entity_id": "ent_7ed7329f545a",
+          "entity_type": "Company",
+          "aliases": [
+            "华为",
+            "HW",
+            "Huawei"
+          ]
+        },
+        {
+          "name": "抖音集团",
+          "kg_entity_id": "ent_854974aa979c",
+          "entity_type": "Company",
+          "aliases": [
+            "抖音集团",
+            "字节跳动",
+            "Douyin",
+            "ByteDance",
+            "Seed",
+            "豆包"
+          ]
+        },
+        {
+          "name": "徐直军",
+          "kg_entity_id": "ent_e085b306895c",
+          "entity_type": "Person",
+          "aliases": [
+            "徐直军",
+            "徐董",
+            "徐总裁"
+          ]
+        }
+      ],
+      "profiles_count": 5,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 2382,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 30,
+        "invalid": 0,
+        "withParticipants": 30,
+        "withRoleId": 8,
+        "withParticipantId": 30,
+        "withEventTime": 30,
+        "withPublishedAt": 30,
+        "withSourceName": 30,
+        "withSourceUrl": 0,
+        "withSourceDocId": 30,
+        "withEvidenceText": 30,
+        "withTimeResolution": 30,
+        "withConfidence": 30,
+        "withCluster": 30,
+        "eventTypes": {
+          "sector_performance": 7,
+          "product_launch": 12,
+          "business_strategy": 3,
+          "political_statement": 1,
+          "meeting": 1,
+          "industry_analysis": 1,
+          "disclosure": 2,
+          "strategic_cooperation": 1,
+          "price_change": 1,
+          "financial_performance": 1
+        },
+        "roles": {
+          "儿童手表厂商": 2,
+          "披露主体": 1,
+          "发布方": 1,
+          "调价主体": 1,
+          "供应商": 1,
+          "客户": 1,
+          "应用芯片": 1,
+          "产业链带动方": 1,
+          "论文展示方": 4,
+          "论文提交与展示方": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-22T02:33:47Z",
+        "sample": [
+          {
+            "ku_id": "ku_e3206660e299978c",
+            "event_type": "sector_performance",
+            "summary": "华为算力概念板块盘中震荡下挫，华胜天成逼近跌停，浙大网新、卡莱特、常山北明、四川长虹、拓维信息等跌幅靠前。",
+            "event_time": "2026-12-22T02:33:47Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961120293",
+            "has_source_url": false,
+            "evidence_texts": [
+              "华为算力概念盘中震荡下挫，华胜天成逼近跌停，浙大网新、卡莱特、常山北明、四川长虹、拓维信息等跌幅靠前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "华为",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "华胜天成",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "浙大网新",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "卡莱特",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "常山北明",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "四川长虹",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_7cb1568e6cc06494",
+            "event_type": "product_launch",
+            "summary": "赛力斯发布物理AI品牌AIROB，人形机器人进入超级工厂参与问界M9产线作业",
+            "event_time": "2026-12-21T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612213960115449",
+            "has_source_url": false,
+            "evidence_texts": [
+              "赛力斯发布物理AI品牌AIROB，人形机器人进入超级工厂参与问界M9产线作业"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "赛力斯",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "华为",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_91ef3803935e3cc1",
+            "event_type": "business_strategy",
+            "summary": "小天才、米兔、华为等儿童手表品牌纷纷接入AI功能",
+            "event_time": "2026-12-19T18:50:07Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612203959791848",
+            "has_source_url": false,
+            "evidence_texts": [
+              "小天才、米兔、华为等品牌，纷纷把AI写进手表的功能菜单。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "广东小天才科技有限公司",
+                "role": "儿童手表厂商",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "华为",
+                "role": "儿童手表厂商",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "中芯国际",
+      "lookup_ms": 3787,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "中芯国际",
+          "kg_entity_id": "ent_7ddfd7d517b1",
+          "entity_type": "Company",
+          "aliases": [
+            "中芯国际",
+            "中芯",
+            "SMIC"
+          ]
+        },
+        {
+          "name": "刘训峰",
+          "kg_entity_id": "ent_d815f29bf873",
+          "entity_type": "Person",
+          "aliases": [
+            "刘训峰"
+          ]
+        },
+        {
+          "name": "企查查APP",
+          "kg_entity_id": "ent_eeb0daed5753",
+          "entity_type": "Organization",
+          "aliases": [
+            "企查查APP",
+            "企查查"
+          ]
+        }
+      ],
+      "profiles_count": 3,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 2183,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 34,
+        "invalid": 0,
+        "withParticipants": 34,
+        "withRoleId": 9,
+        "withParticipantId": 34,
+        "withEventTime": 34,
+        "withPublishedAt": 34,
+        "withSourceName": 34,
+        "withSourceUrl": 0,
+        "withSourceDocId": 34,
+        "withEvidenceText": 34,
+        "withTimeResolution": 34,
+        "withConfidence": 34,
+        "withCluster": 34,
+        "eventTypes": {
+          "shareholding_change": 4,
+          "sector_performance": 18,
+          "trade_data": 5,
+          "rating_change": 1,
+          "stock_price_change": 5,
+          "financial_performance": 1
+        },
+        "roles": {
+          "指数": 3,
+          "成分股": 5,
+          "标的": 4,
+          "权重股": 7,
+          "评级机构": 1,
+          "被评级公司": 1,
+          "涨超5%": 1,
+          "涨超3%": 2,
+          "涨超2%": 2,
+          "主体": 2,
+          "净买入标的": 3,
+          "净卖出标的": 3,
+          "个股": 3
+        },
+        "earliest": "2026-11-24T02:53:25Z",
+        "latest": "2026-12-24T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_a076b9c98c2a767a",
+            "event_type": "shareholding_change",
+            "summary": "12月24日南向资金净买入近7亿港元，净买入腾讯控股3.94亿港元、汇丰控股3.73亿港元、MINIMAX-W 2.35亿港元；净卖出中芯国际3.67亿港元、小",
+            "event_time": "2026-12-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963426618",
+            "has_source_url": false,
+            "evidence_texts": [
+              "南向十大成交股中，腾讯控股、汇丰控股、MINIMAX-W分别获净买入3.94亿港元、3.73亿港元、2.35亿港元。中芯国际、小米集团-W、中国移动分别遭净卖出3.67亿港元、1.44亿港元、1.05亿港元。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "南向资金",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "腾讯控股",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "汇丰控股",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "MINIMAX-W",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              },
+              {
+                "mention": "中芯国际",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "小米集团-W",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_49de28022f514ae9",
+            "event_type": "sector_performance",
+            "summary": "恒生指数成分股中网易、腾讯控股、美团-W涨幅居前，舜宇光学科技、中芯国际、比亚迪电子跌幅靠前",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962305913",
+            "has_source_url": false,
+            "evidence_texts": [
+              "恒生指数成分股中网易、腾讯控股、美团-W涨幅居前，舜宇光学科技、中芯国际、比亚迪电子跌幅靠前"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "网易",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "腾讯",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "美团-W",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "舜宇光学科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中芯国际",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "比亚迪电子",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_9558172625500b85",
+            "event_type": "shareholding_change",
+            "summary": "南向资金净卖出中芯国际9.86亿港元、中国海洋石油7.13亿港元、长飞光纤光缆3.31亿港元",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962371318",
+            "has_source_url": false,
+            "evidence_texts": [
+              "中芯国际、中国海洋石油、长飞光纤光缆分别遭净卖出9.86亿港元、7.13亿港元、3.31亿港元。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "南向资金",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "中芯国际",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中国海洋石油",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长飞光纤光缆",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "贵州茅台",
+      "lookup_ms": 2503,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "公募基金",
+          "kg_entity_id": "ent_32a2ce000432",
+          "entity_type": "Company",
+          "aliases": [
+            "公募基金",
+            "公募",
+            "基金公司",
+            "基金管理",
+            "资产管理"
+          ]
+        },
+        {
+          "name": "陈华",
+          "kg_entity_id": "ent_616c8f53f910",
+          "entity_type": "Person",
+          "aliases": [
+            "陈华"
+          ]
+        },
+        {
+          "name": "贵州茅台",
+          "kg_entity_id": "ent_83bf7bf46c58",
+          "entity_type": "Company",
+          "aliases": [
+            "贵州茅台",
+            "茅台",
+            "贵州茅台酒股份有限公司"
+          ]
+        }
+      ],
+      "profiles_count": 3,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1435,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 3,
+        "invalid": 0,
+        "withParticipants": 3,
+        "withRoleId": 1,
+        "withParticipantId": 3,
+        "withEventTime": 3,
+        "withPublishedAt": 3,
+        "withSourceName": 3,
+        "withSourceUrl": 0,
+        "withSourceDocId": 3,
+        "withEvidenceText": 3,
+        "withTimeResolution": 3,
+        "withConfidence": 3,
+        "withCluster": 3,
+        "eventTypes": {
+          "product_launch": 1,
+          "stock_price_change": 1,
+          "sector_performance": 1
+        },
+        "roles": {
+          "资金净买入居首": 1,
+          "资金净流入居前": 3,
+          "资金净卖出居首": 1,
+          "资金净流出居前": 3
+        },
+        "earliest": "2026-11-25T00:00:00Z",
+        "latest": "2026-12-19T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_6db451258d365e9c",
+            "event_type": "product_launch",
+            "summary": "赖茅酒（臻信）新品已同步上线i茅台及赖茅抖音、天猫、京东等电商官方旗舰店。",
+            "event_time": "2026-12-19T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612193959786276",
+            "has_source_url": false,
+            "evidence_texts": [
+              "该产品已同步上线i茅台以及赖茅抖音、天猫、京东等电商官方旗舰店"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "贵州茅台",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "i茅台",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              },
+              {
+                "mention": "北京抖音信息服务有限公司",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "天猫618",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "京东",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_83fd3ce7cfd0af8f",
+            "event_type": "stock_price_change",
+            "summary": "贵州茅台、伊利股份、泸州老窖等板块龙头10月以来累计涨幅均超19%",
+            "event_time": "2026-12-08T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612093950457977",
+            "has_source_url": false,
+            "evidence_texts": [
+              "贵州茅台、伊利股份、泸州老窖等板块龙头10月以来累计涨幅均超19%。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "贵州茅台",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "伊利股份",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "泸州老窖集团有限责任公司",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_887cf214d7445c76",
+            "event_type": "sector_performance",
+            "summary": "2026年11月25日主力资金个股流向：天孚通信净买入10.54亿元居首，青山纸业、京东方A、贵州茅台净流入居前；长鑫科技遭净卖出12.25亿元居首，东山精密、",
+            "event_time": "2026-11-25T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253939463311",
+            "has_source_url": false,
+            "evidence_texts": [
+              "个股方面，天孚通信资金净买入10.54亿元位居首位，青山纸业、京东方A、贵州茅台主力资金净流入居前；长鑫科技遭净卖出12.25亿元位居首位，东山精密、兆易创新、工业富联主力资金净流出额居前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "天孚通信",
+                "role": "资金净买入居首",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "青山纸业",
+                "role": "资金净流入居前",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "京东方A",
+                "role": "资金净流入居前",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "贵州茅台",
+                "role": "资金净流入居前",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长鑫科技",
+                "role": "资金净卖出居首",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "东山精密",
+                "role": "资金净流出居前",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "京东",
+      "lookup_ms": 2791,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "郭兴伟",
+          "kg_entity_id": "ent_014cf1916235",
+          "entity_type": "Person",
+          "aliases": [
+            "郭兴伟"
+          ]
+        },
+        {
+          "name": "京东",
+          "kg_entity_id": "ent_6744da4974bf",
+          "entity_type": "Company",
+          "aliases": [
+            "京东",
+            "JD",
+            "京东云"
+          ]
+        },
+        {
+          "name": "京东云",
+          "kg_entity_id": "ent_762f9e04ab8a",
+          "entity_type": "Company",
+          "aliases": [
+            "京东云",
+            "京东",
+            "JD Cloud"
+          ]
+        },
+        {
+          "name": "The Very Group",
+          "kg_entity_id": "ent_78e2b34670d9",
+          "entity_type": "Company",
+          "aliases": [
+            "The Very Group",
+            "Very",
+            "TVG",
+            "维格集团",
+            "VG"
+          ]
+        },
+        {
+          "name": "北京京东世纪贸易有限公司",
+          "kg_entity_id": "ent_b13997fc2dfd",
+          "entity_type": "Company",
+          "aliases": [
+            "北京京东世纪贸易有限公司",
+            "京东",
+            "京东贸易",
+            "JD"
+          ]
+        }
+      ],
+      "profiles_count": 5,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1457,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 17,
+        "invalid": 0,
+        "withParticipants": 17,
+        "withRoleId": 7,
+        "withParticipantId": 17,
+        "withEventTime": 17,
+        "withPublishedAt": 17,
+        "withSourceName": 17,
+        "withSourceUrl": 0,
+        "withSourceDocId": 17,
+        "withEvidenceText": 17,
+        "withTimeResolution": 17,
+        "withConfidence": 17,
+        "withCluster": 17,
+        "eventTypes": {
+          "investment": 9,
+          "product_launch": 1,
+          "sector_performance": 2,
+          "disclosure": 1,
+          "shareholding_change": 3,
+          "strategic_cooperation": 1
+        },
+        "roles": {
+          "被注资方": 3,
+          "投资方": 2,
+          "被投资方": 2,
+          "注资方": 2,
+          "签约方": 2,
+          "投资者": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-24T02:52:33Z",
+        "sample": [
+          {
+            "ku_id": "ku_f53cae3a916c4b08",
+            "event_type": "investment",
+            "summary": "京东集团官宣向追觅科技注资。",
+            "event_time": "2026-12-24T02:52:33Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963198227",
+            "has_source_url": false,
+            "evidence_texts": [
+              "几乎在京东集团官宣向追觅科技注资的同时，另一笔资金支持也接近达成。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "京东",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "追觅科技",
+                "role": "被注资方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_1645536202dc3ada",
+            "event_type": "investment",
+            "summary": "京东官宣注资追觅科技",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962170343",
+            "has_source_url": false,
+            "evidence_texts": [
+              "京东官宣注资追觅，同实控人嘉美包装一字涨停"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "京东",
+                "role": "投资方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "追觅科技",
+                "role": "被投资方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_dab6fb258a78b080",
+            "event_type": "investment",
+            "summary": "追觅正在与京东方面接洽融资事项，京东仍在谨慎考虑，融资工作正在推进过程中",
+            "event_time": "2026-12-22T01:51:28Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961096361",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，第一财经从多方知情人士处获悉，追觅正在与京东方面接洽融资事项，京东仍在谨慎考虑。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "追觅科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "京东",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "阿里巴巴",
+      "lookup_ms": 2338,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "阿里巴巴",
+          "kg_entity_id": "ent_2ac5828f0457",
+          "entity_type": "Company",
+          "aliases": [
+            "阿里巴巴",
+            "阿里",
+            "BABA"
+          ]
+        },
+        {
+          "name": "菜鸟",
+          "kg_entity_id": "ent_43741c7b7773",
+          "entity_type": "Company",
+          "aliases": [
+            "菜鸟",
+            "菜鸟网络"
+          ]
+        },
+        {
+          "name": "杰富瑞",
+          "kg_entity_id": "ent_5ce5023ffc42",
+          "entity_type": "Company",
+          "aliases": [
+            "杰富瑞",
+            "Jefferies"
+          ]
+        },
+        {
+          "name": "阿里云",
+          "kg_entity_id": "ent_b874ba3931c7",
+          "entity_type": "Company",
+          "aliases": [
+            "阿里云",
+            "阿里",
+            "阿里云科技",
+            "ALIYUN",
+            "阿里巴巴云"
+          ]
+        },
+        {
+          "name": "吴泳铭",
+          "kg_entity_id": "ent_ced8e492f989",
+          "entity_type": "Person",
+          "aliases": [
+            "吴泳铭"
+          ]
+        }
+      ],
+      "profiles_count": 5,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1556,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 32,
+        "invalid": 0,
+        "withParticipants": 32,
+        "withRoleId": 10,
+        "withParticipantId": 32,
+        "withEventTime": 32,
+        "withPublishedAt": 32,
+        "withSourceName": 32,
+        "withSourceUrl": 0,
+        "withSourceDocId": 32,
+        "withEvidenceText": 32,
+        "withTimeResolution": 32,
+        "withConfidence": 32,
+        "withCluster": 32,
+        "eventTypes": {
+          "disclosure": 3,
+          "strategic_cooperation": 3,
+          "financial_performance": 4,
+          "business_strategy": 7,
+          "product_launch": 12,
+          "stock_price_change": 1,
+          "rating_change": 1,
+          "sanction": 1
+        },
+        "roles": {
+          "芯片供应商": 2,
+          "采购方": 3,
+          "采购标的": 1,
+          "涉事模型": 1,
+          "模型提供方": 1,
+          "发布方": 1,
+          "发布主体": 1,
+          "发布的产品": 1,
+          "开源发布方": 1,
+          "开源模型": 1,
+          "合作方": 2,
+          "发起方": 1,
+          "宣布人": 1,
+          "计划载体": 1,
+          "主体": 1,
+          "芯片": 1,
+          "招聘方": 1,
+          "招聘目标团队": 1,
+          "制裁方": 1,
+          "被制裁方母公司": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-22T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_49d0db9f7fb0ddef",
+            "event_type": "disclosure",
+            "summary": "清华大学2026届毕业生签约人数名列前茅的单位包括：华为、字节跳动、腾讯、阿里巴巴、国家电网、中核集团、中国南方电网、长鑫存储、航天科技。",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961192137",
+            "has_source_url": false,
+            "evidence_texts": [
+              "本届签约人数名列前茅的单位有：华为、字节跳动、腾讯、阿里巴巴、国家电网、中核集团、中国南方电网、长鑫存储、航天科技。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "华为",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "字节跳动",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "腾讯",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "阿里巴巴",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "国家电网",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中核集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_69aa4d65691c3a24",
+            "event_type": "strategic_cooperation",
+            "summary": "12月22日路透社报道，英特尔已获得字节跳动、阿里巴巴和腾讯等中国科技企业对其新款AI芯片Crescent Island合计超过200万颗的采购承诺，潜在价值约",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961236767",
+            "has_source_url": false,
+            "evidence_texts": [
+              "英特尔（INTC.US）已获得字节跳动、阿里巴巴（BABA.US）和腾讯等中国科技企业对其新款AI芯片CrescentIsland的采购承诺，数量合计超过200万颗，潜在价值约160亿至220亿美元，但目前尚未形成正式订单。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "英特尔",
+                "role": "芯片供应商",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "字节跳动",
+                "role": "采购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "阿里巴巴",
+                "role": "采购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "腾讯",
+                "role": "采购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "CrescentIsland",
+                "role": "采购标的",
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_a2fdbc64f37c9c10",
+            "event_type": "financial_performance",
+            "summary": "字节、阿里大模型相关ARR分别突破500亿元、300亿元，国内AI商业化取得突破",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233961769247",
+            "has_source_url": false,
+            "evidence_texts": [
+              "字节、阿里大模型相关ARR分别突破500亿元、300亿元"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "字节跳动",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "阿里巴巴",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "腾讯",
+      "lookup_ms": 3674,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "腾讯",
+          "kg_entity_id": "ent_45f27e829738",
+          "entity_type": "Company",
+          "aliases": [
+            "腾讯",
+            "Tencent",
+            "腾讯系"
+          ]
+        },
+        {
+          "name": "马化腾",
+          "kg_entity_id": "ent_d2d3c52a24a8",
+          "entity_type": "Person",
+          "aliases": [
+            "马化腾",
+            "小马哥"
+          ]
+        }
+      ],
+      "profiles_count": 2,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1936,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 21,
+        "invalid": 0,
+        "withParticipants": 21,
+        "withRoleId": 8,
+        "withParticipantId": 21,
+        "withEventTime": 21,
+        "withPublishedAt": 21,
+        "withSourceName": 21,
+        "withSourceUrl": 0,
+        "withSourceDocId": 21,
+        "withEvidenceText": 21,
+        "withTimeResolution": 21,
+        "withConfidence": 21,
+        "withCluster": 21,
+        "eventTypes": {
+          "restructuring": 1,
+          "strategic_cooperation": 1,
+          "trade_data": 3,
+          "product_launch": 6,
+          "business_strategy": 5,
+          "stock_price_change": 1,
+          "shareholding_change": 3,
+          "policy_announcement": 1
+        },
+        "roles": {
+          "芯片供应商": 1,
+          "采购方": 3,
+          "采购标的": 1,
+          "开源方": 1,
+          "参与机构": 3,
+          "研发方": 1,
+          "新产品": 1,
+          "主体": 2,
+          "净买入标的": 3,
+          "净卖出标的": 3,
+          "调用主体": 1,
+          "母公司": 1,
+          "自研模型": 1,
+          "发布方": 1,
+          "投资者": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-24T05:43:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_7ed61ff916d6f4f4",
+            "event_type": "restructuring",
+            "summary": "腾讯混元团队此前进行过一轮组织架构调整，涉及部分员工岗位变化",
+            "event_time": "2026-12-24T05:43:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963254425",
+            "has_source_url": false,
+            "evidence_texts": [
+              "据知情人士透露，混元此前确实进行过一轮组织架构调整，涉及部分员工岗位变化"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "腾讯混元",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              },
+              {
+                "mention": "腾讯",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_69aa4d65691c3a24",
+            "event_type": "strategic_cooperation",
+            "summary": "12月22日路透社报道，英特尔已获得字节跳动、阿里巴巴和腾讯等中国科技企业对其新款AI芯片Crescent Island合计超过200万颗的采购承诺，潜在价值约",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961236767",
+            "has_source_url": false,
+            "evidence_texts": [
+              "英特尔（INTC.US）已获得字节跳动、阿里巴巴（BABA.US）和腾讯等中国科技企业对其新款AI芯片CrescentIsland的采购承诺，数量合计超过200万颗，潜在价值约160亿至220亿美元，但目前尚未形成正式订单。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "英特尔",
+                "role": "芯片供应商",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "字节跳动",
+                "role": "采购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "阿里巴巴",
+                "role": "采购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "腾讯",
+                "role": "采购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "CrescentIsland",
+                "role": "采购标的",
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_85f2048b03cc380d",
+            "event_type": "trade_data",
+            "summary": "2026年12月22日南向资金净卖出中芯国际12.03亿港元、腾讯控股6.24亿港元、建设银行1.97亿港元。",
+            "event_time": "2026-12-22T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961327036",
+            "has_source_url": false,
+            "evidence_texts": [
+              "中芯国际、腾讯控股、建设银行分别遭净卖出12.03亿港元、6.24亿港元、1.97亿港元。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "中芯国际",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "腾讯控股",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "建设银行",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "美的集团",
+      "lookup_ms": 2324,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "美的资本",
+          "kg_entity_id": "ent_28eb37171b02",
+          "entity_type": "Company",
+          "aliases": [
+            "美的资本"
+          ]
+        },
+        {
+          "name": "深圳美的资本企业管理有限公司",
+          "kg_entity_id": "ent_6d7605d2b187",
+          "entity_type": "Company",
+          "aliases": [
+            "深圳美的资本企业管理有限公司",
+            "美的资本",
+            "Midea Capital"
+          ]
+        },
+        {
+          "name": "美的集团",
+          "kg_entity_id": "ent_b04cbde4d15f",
+          "entity_type": "Company",
+          "aliases": [
+            "美的集团",
+            "Midea",
+            "美的投资"
+          ]
+        },
+        {
+          "name": "英伟ada",
+          "kg_entity_id": "ent_b629daaabcb5",
+          "entity_type": "Company",
+          "aliases": [
+            "英伟ada",
+            "英伟达",
+            "NVIDIA",
+            "NVDA"
+          ]
+        },
+        {
+          "name": "智能家居",
+          "kg_entity_id": "ent_db89f1a99b2e",
+          "entity_type": "Product",
+          "aliases": [
+            "智能家居",
+            "智能家电",
+            "智慧家居",
+            "智能设备",
+            "IoT家居",
+            "IoT家电"
+          ]
+        }
+      ],
+      "profiles_count": 5,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1199,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 18,
+        "invalid": 0,
+        "withParticipants": 18,
+        "withRoleId": 8,
+        "withParticipantId": 18,
+        "withEventTime": 18,
+        "withPublishedAt": 18,
+        "withSourceName": 18,
+        "withSourceUrl": 0,
+        "withSourceDocId": 18,
+        "withEvidenceText": 18,
+        "withTimeResolution": 18,
+        "withConfidence": 18,
+        "withCluster": 18,
+        "eventTypes": {
+          "shareholding_change": 6,
+          "disclosure": 4,
+          "investment": 2,
+          "sector_performance": 4,
+          "industry_analysis": 1,
+          "strategic_cooperation": 1
+        },
+        "roles": {
+          "标的股份所属公司": 1,
+          "实际控制人/转让方": 1,
+          "受让方": 1,
+          "美的集团实际控制人": 1,
+          "获加仓": 2,
+          "发起方": 1,
+          "认缴3.5亿元出资方": 1,
+          "认缴1000万元出资方": 1,
+          "股东": 1,
+          "被持股标的": 1,
+          "遭减持": 1,
+          "持有方": 1,
+          "开发方": 1,
+          "主动ETF第一大重仓股": 1,
+          "升至第7": 1
+        },
+        "earliest": "2026-11-25T00:00:00Z",
+        "latest": "2026-12-23T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_65dd263b7b3a0d7e",
+            "event_type": "shareholding_change",
+            "summary": "美的集团公告：实际控制人何享健拟以94.68元/股向其控制的广东辰略企业管理有限公司协议转让3000万股A股股票（占总股本0.40%），合计28.40亿元。",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962514529",
+            "has_source_url": false,
+            "evidence_texts": [
+              "公司实际控制人何享健拟通过协议转让方式，向其控制的广东辰略企业管理有限公司转让3000万股A股股票，占总股本0.40%，转让价格为每股94.68元，合计28.40亿元。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "美的集团",
+                "role": "标的股份所属公司",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "何享健",
+                "role": "实际控制人/转让方",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "广东辰略企业管理有限公司",
+                "role": "受让方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_a38bb0183f736fda",
+            "event_type": "disclosure",
+            "summary": "何享健拟通过广东辰略将转让股份对应权益永续用于支持与美的集团相关的基础研究和原创性科研项目及科研人员。",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962514529",
+            "has_source_url": false,
+            "evidence_texts": [
+              "何享健先生拟通过广东辰略，将标的股份对应的权益永续用于支持与美的集团相关的基础研究和原创性科研项目及科研人员"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "何享健",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "广东辰略企业管理有限公司",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "美的集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_fe61fff3de831b39",
+            "event_type": "shareholding_change",
+            "summary": "美的集团实际控制人何享健拟通过协议转让方式向其控制的广东辰略企业管理有限公司转让3000万股美的集团A股股票（占总股本0.4%，合计约28.4亿元），以支持美的",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962635097",
+            "has_source_url": false,
+            "evidence_texts": [
+              "12月23日晚，美的集团（000333.SZ）公告透露，公司实际控制人何享健拟通过协议转让方式向其控制的广东辰略企业管理有限公司（简称“广东辰略”）转让3000万股美的集团A股股票，以支持美的集团原创性科研。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "何享健",
+                "role": "美的集团实际控制人",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "美的集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "广东辰略企业管理有限公司",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "立讯精密",
+      "lookup_ms": 1897,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "工业机器人",
+          "kg_entity_id": "ent_030a5447507f",
+          "entity_type": "Product",
+          "aliases": [
+            "工业机器人",
+            "机器人",
+            "自动化机器人"
+          ]
+        },
+        {
+          "name": "中国汽车品牌",
+          "kg_entity_id": "ent_322b87d36cc0",
+          "entity_type": "Company",
+          "aliases": [
+            "中国汽车品牌",
+            "中国车企",
+            "国产车",
+            "自主品牌",
+            "中国汽车",
+            "汽车品牌",
+            "国产汽车",
+            "国产品牌"
+          ]
+        },
+        {
+          "name": "立讯精密",
+          "kg_entity_id": "ent_83aa30f2e44b",
+          "entity_type": "Company",
+          "aliases": [
+            "立讯精密",
+            "立讯",
+            "LUX"
+          ]
+        }
+      ],
+      "profiles_count": 3,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1691,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 8,
+        "invalid": 0,
+        "withParticipants": 8,
+        "withRoleId": 4,
+        "withParticipantId": 8,
+        "withEventTime": 8,
+        "withPublishedAt": 8,
+        "withSourceName": 8,
+        "withSourceUrl": 0,
+        "withSourceDocId": 8,
+        "withEvidenceText": 8,
+        "withTimeResolution": 8,
+        "withConfidence": 8,
+        "withCluster": 8,
+        "eventTypes": {
+          "stock_price_change": 1,
+          "investment": 1,
+          "restructuring": 1,
+          "disclosure": 3,
+          "shareholding_change": 1,
+          "meeting": 1
+        },
+        "roles": {
+          "被剔除对象": 2,
+          "指数编制方": 1,
+          "被纳入对象": 2,
+          "收购方": 1,
+          "股权转让方": 1,
+          "标的公司": 1,
+          "股东": 1,
+          "被减持标的": 1,
+          "指数发布方": 1,
+          "新纳入成份股": 6
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-21T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_1cc7f75b7f94cb73",
+            "event_type": "stock_price_change",
+            "summary": "富时罗素指数系列2026年四季度调整于12月21日开市起生效，富时中国50指数纳入立讯精密H股、中际旭创H股，剔除新华保险H股、长飞光纤光缆H股。",
+            "event_time": "2026-12-21T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612223961169217",
+            "has_source_url": false,
+            "evidence_texts": [
+              "富时罗素指数系列2026年四季度调整于12月21日开市起生效，富时中国50指数纳入立讯精密H股、中际旭创H股，剔除新华保险H股、长飞光纤光缆H股。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "长飞光纤光缆",
+                "role": "被剔除对象",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "富时罗素",
+                "role": "指数编制方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "立讯精密",
+                "role": "被纳入对象",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中际旭创",
+                "role": "被纳入对象",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "新华保险",
+                "role": "被剔除对象",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_7969947bd88e82bc",
+            "event_type": "investment",
+            "summary": "资料显示，恒湾科技早年由鼎晖VGC、红杉资本、立讯精密等机构孵化。",
+            "event_time": "2026-12-17T04:08:29Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173957816888",
+            "has_source_url": false,
+            "evidence_texts": [
+              "资料显示，恒湾科技早年由鼎晖VGC、红杉资本、立讯精密等机构孵化。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "year",
+            "confidence": 0.85,
+            "participants": [
+              {
+                "mention": "恒湾科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "鼎晖VGC",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "红杉中国",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "立讯精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_03fce3f0639c0d52",
+            "event_type": "restructuring",
+            "summary": "立讯精密公告，拟以不超过10亿元收购日丽国际持有的立铠精密5.0923%股权，收购后持股比例增至53.105%，以深化产业链垂直整合。",
+            "event_time": "2026-12-17T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173958076745",
+            "has_source_url": false,
+            "evidence_texts": [
+              "立讯精密(002475.SZ)公告称，拟以不超过10亿元收购日丽国际持有的立铠精密5.0923%股权，收购后公司持股比例增至53.105%。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "立讯精密",
+                "role": "收购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "日丽国际",
+                "role": "股权转让方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "立铠精密",
+                "role": "标的公司",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "京东方",
+      "lookup_ms": 2545,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "北京京东方聚晟科技有限公司",
+          "kg_entity_id": "ent_23a5ec42ae9c",
+          "entity_type": "Company",
+          "aliases": [
+            "北京京东方聚晟科技有限公司",
+            "京东方聚晟"
+          ]
+        },
+        {
+          "name": "京东方能源科技股份有限公司",
+          "kg_entity_id": "ent_25e2059b3317",
+          "entity_type": "Company",
+          "aliases": [
+            "京东方能源科技股份有限公司",
+            "京东方能源",
+            "京东方"
+          ]
+        },
+        {
+          "name": "美国国防部",
+          "kg_entity_id": "ent_3f28694ade95",
+          "entity_type": "Organization",
+          "aliases": [
+            "美国国防部",
+            "五角大楼",
+            "国防部",
+            "DOD"
+          ]
+        },
+        {
+          "name": "京东方A",
+          "kg_entity_id": "ent_a2c6ff418ee3",
+          "entity_type": "Company",
+          "aliases": [
+            "京东方A",
+            "京东方",
+            "BOE"
+          ]
+        }
+      ],
+      "profiles_count": 4,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 871,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 8,
+        "invalid": 0,
+        "withParticipants": 8,
+        "withRoleId": 4,
+        "withParticipantId": 8,
+        "withEventTime": 8,
+        "withPublishedAt": 8,
+        "withSourceName": 8,
+        "withSourceUrl": 0,
+        "withSourceDocId": 8,
+        "withEvidenceText": 8,
+        "withTimeResolution": 8,
+        "withConfidence": 8,
+        "withCluster": 8,
+        "eventTypes": {
+          "strategic_cooperation": 1,
+          "product_launch": 2,
+          "industry_analysis": 3,
+          "disclosure": 1,
+          "sector_performance": 1
+        },
+        "roles": {
+          "母公司": 1,
+          "签约方": 1,
+          "合同对方": 1,
+          "研发/披露主体": 1,
+          "供应商": 2,
+          "客户": 1,
+          "资金净买入居首": 1,
+          "资金净流入居前": 3,
+          "资金净卖出居首": 1,
+          "资金净流出居前": 3
+        },
+        "earliest": "2026-11-25T00:00:00Z",
+        "latest": "2026-12-24T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_dde98f7210531d5e",
+            "event_type": "strategic_cooperation",
+            "summary": "奥来德全资子公司上海升翕光电科技与成都京东方显示技术签署线性蒸镀源供货合同，合同金额5.76亿元（含税），预计对2027、2028年度业绩产生积极影响",
+            "event_time": "2026-12-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963334040",
+            "has_source_url": false,
+            "evidence_texts": [
+              "公司全资子公司上海升翕光电科技向成都京东方显示技术提供线性蒸镀源，合同金额5.76亿元(含税)"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "奥来德",
+                "role": "母公司",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "上海升翕光电科技有限公司",
+                "role": "签约方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "京东方A",
+                "role": "合同对方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_0cbf99d2718594b7",
+            "event_type": "product_launch",
+            "summary": "京东方A在投资者关系活动中披露，其试验线已实现全自动化设备通线，已有超过100×100mm尺寸的24层玻璃基封装载板产出并送样，客样已通过相关信赖性测试。",
+            "event_time": "2026-12-23T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612233962338284",
+            "has_source_url": false,
+            "evidence_texts": [
+              "公司试验线已实现全自动化设备通线，已有超过100×100mm尺寸的24层玻璃基封装载板产出并送样，客样已通过了相关信赖性测试"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "京东方A",
+                "role": "研发/披露主体",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "玻璃基面板级封装载板",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_bb9957ad2fb8e0d2",
+            "event_type": "industry_analysis",
+            "summary": "群智咨询预计中国三大液晶电视面板厂商（京东方、TCL华星、惠科）2027年一季度产能利用率降至83%，二月降至72%，为2025年以来低位（预测，事件时间为报道",
+            "event_time": "2026-12-18T04:42:06Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612183958883139",
+            "has_source_url": false,
+            "evidence_texts": [
+              "上述中国三大面板厂商2027年一季度的液晶电视面板产能利用率预计降至83%，其中二月的产能利用率预计降至72%，这将是2025年以来的低位水平"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "京东方A",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "TCL华星",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "惠科股份",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "群智咨询",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "隆基绿能",
+      "lookup_ms": 1663,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "沙特",
+          "kg_entity_id": "ent_14a282aa7855",
+          "entity_type": "Organization",
+          "aliases": [
+            "沙特",
+            "沙特阿拉伯"
+          ]
+        },
+        {
+          "name": "西西里岛",
+          "kg_entity_id": "ent_37a2a52542b4",
+          "entity_type": "Organization",
+          "aliases": [
+            "西西里岛"
+          ]
+        },
+        {
+          "name": "RWE",
+          "kg_entity_id": "ent_9437c505d314",
+          "entity_type": "Company",
+          "aliases": [
+            "RWE"
+          ]
+        },
+        {
+          "name": "TüV莱茵",
+          "kg_entity_id": "ent_a5fef1c39a11",
+          "entity_type": "Organization",
+          "aliases": [
+            "TüV莱茵",
+            "TÜV",
+            "TUV莱茵",
+            "TUV"
+          ]
+        },
+        {
+          "name": "德国哈梅林太阳能研究所",
+          "kg_entity_id": "ent_b18d3eeee3a4",
+          "entity_type": "Organization",
+          "aliases": [
+            "德国哈梅林太阳能研究所",
+            "ISFH"
+          ]
+        },
+        {
+          "name": "隆基绿能",
+          "kg_entity_id": "ent_c202cc68e7f9",
+          "entity_type": "Company",
+          "aliases": [
+            "隆基绿能",
+            "隆基",
+            "隆基绿",
+            "绿能",
+            "LNG"
+          ]
+        },
+        {
+          "name": "沙特水务局",
+          "kg_entity_id": "ent_c35889ebf3e9",
+          "entity_type": "Organization",
+          "aliases": [
+            "沙特水务局"
+          ]
+        },
+        {
+          "name": "RWE",
+          "kg_entity_id": "ent_d7a43c3b7e16",
+          "entity_type": "Company",
+          "aliases": [
+            "RWE"
+          ]
+        }
+      ],
+      "profiles_count": 8,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1327,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 7,
+        "invalid": 0,
+        "withParticipants": 7,
+        "withRoleId": 0,
+        "withParticipantId": 7,
+        "withEventTime": 7,
+        "withPublishedAt": 7,
+        "withSourceName": 7,
+        "withSourceUrl": 0,
+        "withSourceDocId": 7,
+        "withEvidenceText": 7,
+        "withTimeResolution": 7,
+        "withConfidence": 7,
+        "withCluster": 7,
+        "eventTypes": {
+          "disclosure": 2,
+          "executive_change": 1,
+          "meeting": 1,
+          "strategic_cooperation": 2,
+          "business_strategy": 1
+        },
+        "roles": {},
+        "earliest": "2026-11-25T00:00:00Z",
+        "latest": "2026-12-07T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_dfc1c9664b743b95",
+            "event_type": "disclosure",
+            "summary": "隆基绿能董事会审议通过议案，2027年拟向合作金融机构申请综合授信总额不超过1800亿元，用于贷款、票据、信用证等业务。",
+            "event_time": "2026-11-25T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253939598475",
+            "has_source_url": false,
+            "evidence_texts": [
+              "2027年拟向合作金融机构申请综合授信总额不超过1800亿元，用于贷款、票据、信用证等业务"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "year",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "隆基绿能",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_7040e261f67bdf11",
+            "event_type": "disclosure",
+            "summary": "隆基绿能董事会审议通过议案，预计2027年使用不超200亿元自有资金进行委托理财，投资银行等金融机构低风险理财产品，授权期限2027年1月1日至12月31日，单",
+            "event_time": "2026-11-25T09:21:41Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253939598770",
+            "has_source_url": false,
+            "evidence_texts": [
+              "预计2027年使用自有资金进行委托理财的单日最高余额上限为200亿元，投资种类为银行等金融机构低风险理财产品，资金来源为自有资金，授权期限自2027年1月1日至2027年12月31日"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "隆基绿能",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_5e65e243784df0e8",
+            "event_type": "executive_change",
+            "summary": "隆基绿能多名高管（副总裁兼首席战略与可持续发展官张海濛、电力运营中心总经理廖宇、中国产品策划负责人李绍唐）被传已离职，公司暂未回应，工商信息变更显示消息疑似坐实",
+            "event_time": "2026-11-26T00:23:25Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253939805098",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近期，光伏圈关于隆基绿能管理层变动的传闻不断，公司副总裁兼首席战略与可持续发展官张海濛、电力运营中心总经理廖宇、中国产品策划负责人李绍唐均被传已离职。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.6,
+            "participants": [
+              {
+                "mention": "隆基绿能",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "张海濛",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "廖宇",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "李绍唐",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Person"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "阳光电源",
+      "lookup_ms": 2078,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "广东东阳光新宙邦半导体封装材料有限公司",
+          "kg_entity_id": "ent_3c97d09ff9ee",
+          "entity_type": "Company",
+          "aliases": [
+            "广东东阳光新宙邦半导体封装材料有限公司",
+            "东阳光新宙邦",
+            "新宙邦",
+            "新宙邦封装材料",
+            "东阳光",
+            "东阳光新宙邦材料",
+            "广东东阳光科技控股股份有限公司",
+            "东莞东阳光云智算科技有限公司"
+          ]
+        },
+        {
+          "name": "阳光电源",
+          "kg_entity_id": "ent_535d408d7052",
+          "entity_type": "Company",
+          "aliases": [
+            "阳光电源",
+            "阳光",
+            "Sungrow"
+          ]
+        }
+      ],
+      "profiles_count": 2,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 2910,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 52,
+        "invalid": 0,
+        "withParticipants": 49,
+        "withRoleId": 13,
+        "withParticipantId": 49,
+        "withEventTime": 52,
+        "withPublishedAt": 52,
+        "withSourceName": 52,
+        "withSourceUrl": 0,
+        "withSourceDocId": 52,
+        "withEvidenceText": 52,
+        "withTimeResolution": 52,
+        "withConfidence": 52,
+        "withCluster": 52,
+        "eventTypes": {
+          "shareholding_change": 6,
+          "investment": 4,
+          "sector_performance": 5,
+          "disclosure": 4,
+          "regulatory_action": 2,
+          "economic_data": 1,
+          "non_financial": 5,
+          "strategic_cooperation": 5,
+          "business_strategy": 4,
+          "policy_announcement": 4,
+          "ipo": 1,
+          "industry_analysis": 2,
+          "restructuring": 1,
+          "company_establishment": 2,
+          "product_launch": 5,
+          "meeting": 1
+        },
+        "roles": {
+          "增资标的": 2,
+          "股东": 1,
+          "母公司": 1,
+          "新增股东": 2,
+          "召回主体": 1,
+          "报告受理机构": 1,
+          "召回方": 1,
+          "监管机构": 1,
+          "召回产品": 1,
+          "发行人": 1,
+          "增持标的": 1,
+          "控股股东": 1,
+          "增持方": 1,
+          "申请人": 2,
+          "批准机构": 1,
+          "在研新药": 1,
+          "标的公司": 1,
+          "收购方": 1,
+          "转让方": 4,
+          "发布方": 1,
+          "调研方": 1,
+          "被调研方": 1,
+          "带队副主任": 1,
+          "联合研究方": 2,
+          "牵头单位": 2,
+          "签约方": 2
+        },
+        "earliest": "2026-11-24T02:32:07Z",
+        "latest": "2026-12-24T08:02:32Z",
+        "sample": [
+          {
+            "ku_id": "ku_bee3ded45d5afcae",
+            "event_type": "shareholding_change",
+            "summary": "阳光电源公告，截至2026年11月30日通过集中竞价累计回购571.54万股（占总股本0.2757%），成交价区间70.42—114.99元/股，支付资金总额5",
+            "event_time": "2026-11-30T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612023945444958",
+            "has_source_url": false,
+            "evidence_texts": [
+              "截至2026年11月30日，公司通过集中竞价交易方式累计回购股份571.54万股，占总股本0.2757%，回购成交最高价114.99元/股，最低价70.42元/股，支付资金总额5.3亿元。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "阳光电源",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_14d6ff6d2dfe6288",
+            "event_type": "investment",
+            "summary": "近日，阳光电源旗下合肥阳光电动力科技有限公司发生工商变更，注册资本由约4.9亿元增至约7.9亿元，增幅约61%。",
+            "event_time": "2026-11-28T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612033946472791",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，合肥阳光电动力科技有限公司发生工商变更，注册资本由约4.9亿元人民币增至约7.9亿元人民币，增幅约61%"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "month",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "合肥阳光电动力科技有限公司",
+                "role": "增资标的",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "阳光电源",
+                "role": "股东",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_0fd65c6a2473a6c1",
+            "event_type": "investment",
+            "summary": "阳光电源旗下阳光氢能科技有限公司发生工商变更，注册资本增加至约4.20亿元，新增合肥市国联资本股权投资基金合伙企业（有限合伙）、合肥建汇战新股权投资基金合伙企业",
+            "event_time": "2026-11-29T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612013943933679",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，阳光氢能科技有限公司发生工商变更，注册资本增加至约4.20亿元，新增合肥市国联资本股权投资基金合伙企业（有限合伙）、合肥建汇战新股权投资基金合伙企业（有限合伙）等为股东。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.9,
+            "participants": [
+              {
+                "mention": "阳光电源",
+                "role": "母公司",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "阳光氢能科技有限公司",
+                "role": "增资标的",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "合肥市国联资本股权投资基金合伙企业（有限合伙）",
+                "role": "新增股东",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "合肥建汇战新股权投资基金合伙企业（有限合伙）",
+                "role": "新增股东",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "汇川技术",
+      "lookup_ms": 1892,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "行业头部客户",
+          "kg_entity_id": "ent_40070bf58ca9",
+          "entity_type": "Organization",
+          "aliases": [
+            "行业头部客户",
+            "头部客户",
+            "头部公司",
+            "行业巨头",
+            "大客户",
+            "重点客户",
+            "标杆企业",
+            "龙头企业",
+            "市场领导者"
+          ]
+        },
+        {
+          "name": "汇川技术",
+          "kg_entity_id": "ent_7129dd099484",
+          "entity_type": "Company",
+          "aliases": [
+            "汇川技术",
+            "汇川",
+            "INOVANCE",
+            "HCT",
+            "汇川科技"
+          ]
+        }
+      ],
+      "profiles_count": 2,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 987,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 2,
+        "invalid": 0,
+        "withParticipants": 2,
+        "withRoleId": 1,
+        "withParticipantId": 2,
+        "withEventTime": 2,
+        "withPublishedAt": 2,
+        "withSourceName": 2,
+        "withSourceUrl": 0,
+        "withSourceDocId": 2,
+        "withEvidenceText": 2,
+        "withTimeResolution": 2,
+        "withConfidence": 2,
+        "withCluster": 2,
+        "eventTypes": {
+          "shareholding_change": 1,
+          "meeting": 1
+        },
+        "roles": {
+          "被增持标的": 1,
+          "增持方/第一大股东": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-24T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_29d81e90eb9aa8f6",
+            "event_type": "shareholding_change",
+            "summary": "汇川技术第一大股东汇川投资增持计划实施期限过半，截至公告披露日已通过集中竞价增持公司股份148.02万股，占总股本0.05%，增持金额约8005.66万元，持股",
+            "event_time": "2026-12-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612243963372270",
+            "has_source_url": false,
+            "evidence_texts": [
+              "公司第一大股东汇川投资增持计划实施期限过半，截至公告披露日已通过集中竞价方式增持公司股份148.02万股，占总股本0.05%，增持金额约8005.66万元。本次增持后，汇川投资持股比例由17.18%增至17.24%。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.95,
+            "participants": [
+              {
+                "mention": "汇川技术",
+                "role": "被增持标的",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "汇川产投",
+                "role": "增持方/第一大股东",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_9d5b2fbb8c61f852",
+            "event_type": "meeting",
+            "summary": "深圳市委金融办联合深圳证监局、中国人民银行深圳市分行和深圳金融监管局于11月24日召开辖区上市公司座谈会，引导上市公司用好回购、增持等市场化工具稳定市场预期、增",
+            "event_time": "2026-11-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611243938348232",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月24日，深圳市委金融办联合深圳证监局、中国人民银行深圳市分行和深圳金融监管局组织召开辖区上市公司座谈会，引导上市公司用好回购、增持等市场化工具，稳定市场预期、增强投资者信心。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "深圳市委金融办",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "深圳证监局",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "中国人民银行深圳市分行",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "深圳金融监管局",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "工业富联",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "立讯精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "三花智控",
+      "lookup_ms": 1715,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "三花智控",
+          "kg_entity_id": "ent_3147df6f2138",
+          "entity_type": "Company",
+          "aliases": [
+            "三花智控",
+            "三花"
+          ]
+        },
+        {
+          "name": "超仿生人形机器人",
+          "kg_entity_id": "ent_778dd0059bd2",
+          "entity_type": "Product",
+          "aliases": [
+            "超仿生人形机器人",
+            "仿生机器人",
+            "仿生人形机器人",
+            "人形机器人",
+            "机器人",
+            "仿生人",
+            "Humanoid Robot",
+            "仿生机械人",
+            "机械人"
+          ]
+        },
+        {
+          "name": "三花控股",
+          "kg_entity_id": "ent_a76ef97c6d5f",
+          "entity_type": "Company",
+          "aliases": [
+            "三花控股",
+            "SHC"
+          ]
+        }
+      ],
+      "profiles_count": 3,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 804,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 5,
+        "invalid": 0,
+        "withParticipants": 5,
+        "withRoleId": 0,
+        "withParticipantId": 5,
+        "withEventTime": 5,
+        "withPublishedAt": 5,
+        "withSourceName": 5,
+        "withSourceUrl": 0,
+        "withSourceDocId": 5,
+        "withEvidenceText": 5,
+        "withTimeResolution": 5,
+        "withConfidence": 5,
+        "withCluster": 5,
+        "eventTypes": {
+          "sector_performance": 5
+        },
+        "roles": {},
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-21T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_1597c5efb967f800",
+            "event_type": "sector_performance",
+            "summary": "12月21日机器人ETF招商（560770）标的指数快速上涨2.62%，权重股科大讯飞涨超6%、中控技术涨超8%，三花智控、绿的谐波、拓普集团涨幅居前，受“人形",
+            "event_time": "2026-12-21T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612213960047327",
+            "has_source_url": false,
+            "evidence_texts": [
+              "12月21日，机器人ETF招商（560770）开盘后快速拉升，标的指数快速上涨2.62%。权重股科大讯飞涨超6%，中控技术涨超8%，三花智控、绿的谐波、拓普集团涨幅居前。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "科大讯飞",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中控技术",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "三花智控",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "绿的谐波",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "拓普集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_f00fd84baacd9b49",
+            "event_type": "sector_performance",
+            "summary": "受豆包发布世界模型影响，物理AI概念热度延续：鸣志电器10cm涨停，奥比中光、绿的谐波、三花智控、昊志电机纷纷上涨",
+            "event_time": "2026-12-17T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173957781864",
+            "has_source_url": false,
+            "evidence_texts": [
+              "12月17日，物理AI热度延续！鸣志电器10cm涨停，奥比中光、绿的谐波、三花智控、昊志电机纷纷上涨"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "鸣志电器",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "奥比中光",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "绿的谐波",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "三花智控",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "昊志机电",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "豆包",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_99b7121de7f7f8a7",
+            "event_type": "sector_performance",
+            "summary": "12月16日午后机器人板块持续上扬，机器人ETF招商（560770）标的指数涨超3%，权重股拓普集团涨超8%，三花智控、恒立液压涨超6%，绿的谐波、中控技术涨超",
+            "event_time": "2026-12-16T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612163956759874",
+            "has_source_url": false,
+            "evidence_texts": [
+              "机器人ETF招商（560770）标的指数直线涨超3%，权重股拓普集团涨超8%，三花智控、恒立液压涨超6%，绿的谐波、中控技术涨超4%"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "拓普集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "三花智控",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "恒立液压",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "绿的谐波",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中控技术",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "工业富联",
+      "lookup_ms": 2269,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "工业富联",
+          "kg_entity_id": "ent_f8d44055537d",
+          "entity_type": "Company",
+          "aliases": [
+            "工业富联",
+            "富联",
+            "FIH"
+          ]
+        }
+      ],
+      "profiles_count": 1,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 1754,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 6,
+        "invalid": 0,
+        "withParticipants": 6,
+        "withRoleId": 1,
+        "withParticipantId": 6,
+        "withEventTime": 6,
+        "withPublishedAt": 6,
+        "withSourceName": 6,
+        "withSourceUrl": 0,
+        "withSourceDocId": 6,
+        "withEvidenceText": 6,
+        "withTimeResolution": 6,
+        "withConfidence": 6,
+        "withCluster": 6,
+        "eventTypes": {
+          "sector_performance": 1,
+          "market_analysis": 1,
+          "stock_price_change": 1,
+          "dividend": 2,
+          "meeting": 1
+        },
+        "roles": {
+          "资金净买入居首": 1,
+          "资金净流入居前": 3,
+          "资金净卖出居首": 1,
+          "资金净流出居前": 3
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-11-25T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_887cf214d7445c76",
+            "event_type": "sector_performance",
+            "summary": "2026年11月25日主力资金个股流向：天孚通信净买入10.54亿元居首，青山纸业、京东方A、贵州茅台净流入居前；长鑫科技遭净卖出12.25亿元居首，东山精密、",
+            "event_time": "2026-11-25T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253939463311",
+            "has_source_url": false,
+            "evidence_texts": [
+              "个股方面，天孚通信资金净买入10.54亿元位居首位，青山纸业、京东方A、贵州茅台主力资金净流入居前；长鑫科技遭净卖出12.25亿元位居首位，东山精密、兆易创新、工业富联主力资金净流出额居前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "天孚通信",
+                "role": "资金净买入居首",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "青山纸业",
+                "role": "资金净流入居前",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "京东方A",
+                "role": "资金净流入居前",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "贵州茅台",
+                "role": "资金净流入居前",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长鑫科技",
+                "role": "资金净卖出居首",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "东山精密",
+                "role": "资金净流出居前",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_cf2ea9a9733060b5",
+            "event_type": "market_analysis",
+            "summary": "2026年11月25日早盘主力资金：天孚通信净买入超10亿元居首，青山纸业、胜宏科技、京东方A净流入居前；长鑫科技遭净卖出超5亿元，宁德时代、工业富联、东方海洋",
+            "event_time": "2026-11-25T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253939382517",
+            "has_source_url": false,
+            "evidence_texts": [
+              "个股方面，天孚通信主力资金净买入超10亿元位居首位，青山纸业、胜宏科技、京东方A获主力资金净流入居前；长鑫科技遭净卖出超5亿元，宁德时代、工业富联、东方海洋资金净流出额居前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "天孚通信",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "青山纸业",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "胜宏科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "京东方A",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长鑫科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_3b6bf20d9bab0377",
+            "event_type": "stock_price_change",
+            "summary": "2026年11月24日早盘个股主力资金动向：工业富联净买入超19亿元居首，东山精密、中际旭创、寒武纪净流入居前；华东重机遭净卖出超6亿元，超声电子、长鑫科技净流",
+            "event_time": "2026-11-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611243938290181",
+            "has_source_url": false,
+            "evidence_texts": [
+              "个股方面，工业富联主力资金净买入超19亿元位居首位，东山精密、中际旭创、寒武纪获主力资金净流入居前；华东重机遭净卖出超6亿元，超声电子、长鑫科技资金净流出额居前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.85,
+            "participants": [
+              {
+                "mention": "工业富联",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "东山精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中际旭创",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "寒武纪",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "华东重机",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "超声电子",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "海康威视",
+      "lookup_ms": 1687,
+      "lookup_success": true,
+      "profiles": [
+        {
+          "name": "康师傅",
+          "kg_entity_id": "ent_0ff2523d1640",
+          "entity_type": "Company",
+          "aliases": [
+            "康师傅",
+            "KSF"
+          ]
+        },
+        {
+          "name": "海康机器人",
+          "kg_entity_id": "ent_5e978a66eae3",
+          "entity_type": "Company",
+          "aliases": [
+            "海康机器人",
+            "海康",
+            "Hikrobot"
+          ]
+        },
+        {
+          "name": "海康威视",
+          "kg_entity_id": "ent_ad4cebce88b9",
+          "entity_type": "Company",
+          "aliases": [
+            "海康威视",
+            "海康",
+            "大华",
+            "Hikvision",
+            "HKVision",
+            "海康威视数字"
+          ]
+        }
+      ],
+      "profiles_count": 3,
+      "lookup_data_keys": [
+        "request_id",
+        "query",
+        "source",
+        "knowledge_units",
+        "entities",
+        "event_clusters",
+        "total_count",
+        "retrieval",
+        "graph",
+        "graph_data",
+        "errors",
+        "warnings"
+      ],
+      "timeline_ms": 721,
+      "timeline_success": true,
+      "normalize_ok": true,
+      "normalize_error": null,
+      "timeline": {
+        "units": 3,
+        "invalid": 0,
+        "withParticipants": 3,
+        "withRoleId": 0,
+        "withParticipantId": 3,
+        "withEventTime": 3,
+        "withPublishedAt": 3,
+        "withSourceName": 3,
+        "withSourceUrl": 0,
+        "withSourceDocId": 3,
+        "withEvidenceText": 3,
+        "withTimeResolution": 3,
+        "withConfidence": 3,
+        "withCluster": 3,
+        "eventTypes": {
+          "disclosure": 2,
+          "business_strategy": 1
+        },
+        "roles": {},
+        "earliest": "2026-11-25T00:00:00Z",
+        "latest": "2026-11-27T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_2f2b0d1a59e44a5d",
+            "event_type": "disclosure",
+            "summary": "海康威视独家回应上海证券报称，取消“996”试行“965”的报道不属实，并表示反对无效“内卷”",
+            "event_time": "2026-11-27T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611273941645175",
+            "has_source_url": false,
+            "evidence_texts": [
+              "对此，海康威视独家回应上海证券报称，此报道不属实。海康威视持续努力营造良好的职场环境，反对以在岗时间替代价值贡献的无效“内卷”。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "海康威视",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "上海证券报",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_325916dc43c00339",
+            "event_type": "business_strategy",
+            "summary": "海康威视内部发布965工作新规通知，引发部分员工抵制，被质疑变相降薪",
+            "event_time": "2026-11-27T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611273941829489",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月27日，记者致电海康威视多家分公司，工作人员表示，内部确实有收到965工作新规通知。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "海康威视",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_6c6987dd27c75208",
+            "event_type": "disclosure",
+            "summary": "11月27日有报道称海康威视下发全员通知，取消“996”（大小周）工作模式，试行“965”工作新规且遭抵制，消息冲上热搜",
+            "event_time": "2026-11-25T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611273941645175",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月27日，有报道称海康威视近日下发全员通知，将取消原有的“996”（大小周）工作模式，试行新的“965”工作新规，此新规遭到抵制。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "海康威视",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "pairs": [
+    {
+      "a": "宁德时代",
+      "b": "特斯拉",
+      "success": true,
+      "normalize_ok": true,
+      "stats": {
+        "units": 18,
+        "invalid": 0,
+        "withParticipants": 18,
+        "withRoleId": 5,
+        "withParticipantId": 18,
+        "withEventTime": 18,
+        "withPublishedAt": 18,
+        "withSourceName": 18,
+        "withSourceUrl": 0,
+        "withSourceDocId": 18,
+        "withEvidenceText": 18,
+        "withTimeResolution": 18,
+        "withConfidence": 18,
+        "withCluster": 18,
+        "eventTypes": {
+          "strategic_cooperation": 1,
+          "meeting": 2,
+          "business_strategy": 3,
+          "sector_performance": 5,
+          "industry_analysis": 1,
+          "disclosure": 2,
+          "stock_price_change": 2,
+          "product_launch": 1,
+          "market_analysis": 1
+        },
+        "roles": {
+          "联合中标方": 2,
+          "苏州市委书记": 1,
+          "苏州市市长": 1,
+          "宁德时代董事长": 1,
+          "概念板块": 1,
+          "产业链板块": 1,
+          "主动ETF第一大重仓股": 1,
+          "升至第7": 1,
+          "上市主体": 1,
+          "标配供应商": 1,
+          "电芯供应商": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-22T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_9671c11cff8ab3a2",
+            "event_type": "strategic_cooperation",
+            "summary": "钠创新能源联合宁德时代中标100MW/200MWh电网侧新型储能项目",
+            "event_time": "2026-12-17T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173957771673",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，钠创新能源联合宁德时代中标100MW/200MWh电网侧新型储能项目。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.9,
+            "participants": [
+              {
+                "mention": "浙江钠创新能源有限公司",
+                "role": "联合中标方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "宁德时代",
+                "role": "联合中标方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_61c3d20e3fe06900",
+            "event_type": "meeting",
+            "summary": "苏州市委书记范波、市长王维会见宁德时代董事长曾毓群一行，并共同出席峰飞绿色航空产业园开工仪式。",
+            "event_time": "2026-12-21T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612213960469897",
+            "has_source_url": false,
+            "evidence_texts": [
+              "苏州市委书记范波，市委副书记、市长王维会见宁德时代董事长曾毓群一行，并共同出席峰飞绿色航空产业园开工仪式。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "范波",
+                "role": "苏州市委书记",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "王维航",
+                "role": "苏州市市长",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "曾毓群",
+                "role": "宁德时代董事长",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "峰飞航空科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_9cd71eea089b3582",
+            "event_type": "business_strategy",
+            "summary": "华境汽车接入宁德时代巧克力换电生态，首款巧克力换电车型计划2027年第二季度亮相",
+            "event_time": "2026-12-01T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612023945133158",
+            "has_source_url": false,
+            "evidence_texts": [
+              "华境汽车接入宁德时代巧克力换电生态，首款巧克力换电车型将于2027年第二季度正式亮相"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "华境汽车",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "a": "宁德时代",
+      "b": "台积电",
+      "success": true,
+      "normalize_ok": true,
+      "stats": {
+        "units": 18,
+        "invalid": 0,
+        "withParticipants": 18,
+        "withRoleId": 5,
+        "withParticipantId": 18,
+        "withEventTime": 18,
+        "withPublishedAt": 18,
+        "withSourceName": 18,
+        "withSourceUrl": 0,
+        "withSourceDocId": 18,
+        "withEvidenceText": 18,
+        "withTimeResolution": 18,
+        "withConfidence": 18,
+        "withCluster": 18,
+        "eventTypes": {
+          "strategic_cooperation": 1,
+          "meeting": 2,
+          "business_strategy": 3,
+          "sector_performance": 5,
+          "industry_analysis": 1,
+          "disclosure": 2,
+          "stock_price_change": 2,
+          "product_launch": 1,
+          "market_analysis": 1
+        },
+        "roles": {
+          "联合中标方": 2,
+          "苏州市委书记": 1,
+          "苏州市市长": 1,
+          "宁德时代董事长": 1,
+          "概念板块": 1,
+          "产业链板块": 1,
+          "主动ETF第一大重仓股": 1,
+          "升至第7": 1,
+          "上市主体": 1,
+          "标配供应商": 1,
+          "电芯供应商": 1
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-22T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_9671c11cff8ab3a2",
+            "event_type": "strategic_cooperation",
+            "summary": "钠创新能源联合宁德时代中标100MW/200MWh电网侧新型储能项目",
+            "event_time": "2026-12-17T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173957771673",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，钠创新能源联合宁德时代中标100MW/200MWh电网侧新型储能项目。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.9,
+            "participants": [
+              {
+                "mention": "浙江钠创新能源有限公司",
+                "role": "联合中标方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "宁德时代",
+                "role": "联合中标方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_61c3d20e3fe06900",
+            "event_type": "meeting",
+            "summary": "苏州市委书记范波、市长王维会见宁德时代董事长曾毓群一行，并共同出席峰飞绿色航空产业园开工仪式。",
+            "event_time": "2026-12-21T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612213960469897",
+            "has_source_url": false,
+            "evidence_texts": [
+              "苏州市委书记范波，市委副书记、市长王维会见宁德时代董事长曾毓群一行，并共同出席峰飞绿色航空产业园开工仪式。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "范波",
+                "role": "苏州市委书记",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "王维航",
+                "role": "苏州市市长",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "曾毓群",
+                "role": "宁德时代董事长",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "峰飞航空科技",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_9cd71eea089b3582",
+            "event_type": "business_strategy",
+            "summary": "华境汽车接入宁德时代巧克力换电生态，首款巧克力换电车型计划2027年第二季度亮相",
+            "event_time": "2026-12-01T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612023945133158",
+            "has_source_url": false,
+            "evidence_texts": [
+              "华境汽车接入宁德时代巧克力换电生态，首款巧克力换电车型将于2027年第二季度正式亮相"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "华境汽车",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "宁德时代",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "a": "比亚迪",
+      "b": "英伟达",
+      "success": true,
+      "normalize_ok": true,
+      "stats": {
+        "units": 7,
+        "invalid": 0,
+        "withParticipants": 7,
+        "withRoleId": 7,
+        "withParticipantId": 7,
+        "withEventTime": 7,
+        "withPublishedAt": 7,
+        "withSourceName": 7,
+        "withSourceUrl": 0,
+        "withSourceDocId": 7,
+        "withEvidenceText": 7,
+        "withTimeResolution": 7,
+        "withConfidence": 7,
+        "withCluster": 7,
+        "eventTypes": {
+          "product_launch": 2,
+          "diplomatic_event": 1,
+          "strategic_cooperation": 1,
+          "non_financial": 1,
+          "financial_performance": 1,
+          "legal_proceeding": 1
+        },
+        "roles": {
+          "参展及产品发布方": 1,
+          "品牌方": 1,
+          "董事长兼总裁所在公司": 1,
+          "比亚迪董事长兼总裁": 1,
+          "匈牙利总理": 1,
+          "闪充站品牌方": 1,
+          "合作方母公司": 1,
+          "运营方": 1,
+          "发文悼念方": 1,
+          "被悼念对象": 1,
+          "销量主体": 1,
+          "胜诉方/获判诉讼费用": 1,
+          "诉讼请求被驳回方": 1,
+          "涉诉产品": 1
+        },
+        "earliest": "2026-11-27T00:00:00Z",
+        "latest": "2026-12-24T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_4ad9d834881288d0",
+            "event_type": "product_launch",
+            "summary": "11月27日，比亚迪携全品牌矩阵亮相2026广州车展，旗下仰望品牌最贵车型——超豪华行政旗舰轿车“鼎曜”限量版全球首秀，限定版定价将超200万元。",
+            "event_time": "2026-11-27T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611273941848939",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月27日，比亚迪携比亚迪（含王朝、海洋）、方程豹、腾势、仰望全品牌矩阵亮相2026广州车展。比亚迪最贵车型——仰望超豪华行政旗舰轿车“鼎曜”限量版全球首秀。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.9,
+            "participants": [
+              {
+                "mention": "比亚迪",
+                "role": "参展及产品发布方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "鼎曜",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Product"
+              },
+              {
+                "mention": "仰望汽车",
+                "role": "品牌方",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_a523234e6dbad35b",
+            "event_type": "diplomatic_event",
+            "summary": "2026年12月2日，比亚迪董事长兼总裁王传福在布达佩斯与匈牙利总理毛焦尔·彼得会面，双方就比亚迪在匈牙利的产业布局、本地化运营、供应链合作及未来发展规划进行交",
+            "event_time": "2026-12-02T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612033946394093",
+            "has_source_url": false,
+            "evidence_texts": [
+              "当地时间2026年12月2日，比亚迪董事长兼总裁王传福在布达佩斯与匈牙利总理毛焦尔·彼得会面。双方围绕比亚迪在匈牙利的产业布局、本地化运营、供应链合作及未来发展规划等议题进行了交流。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "比亚迪",
+                "role": "董事长兼总裁所在公司",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "王传福",
+                "role": "比亚迪董事长兼总裁",
+                "has_id": true,
+                "entity_type": "Person"
+              },
+              {
+                "mention": "毛焦尔·彼得",
+                "role": "匈牙利总理",
+                "has_id": true,
+                "entity_type": "Person"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_26a0c37cb48fa88c",
+            "event_type": "strategic_cooperation",
+            "summary": "比亚迪马来西亚分公司与马来西亚国家石油公司旗下全资清洁能源公司 Gentari Sdn. Bhd.（净达力）合作，正式启用位于吉隆坡国际机场第二航站楼（KLIA",
+            "event_time": "2026-12-09T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612153955857031",
+            "has_source_url": false,
+            "evidence_texts": [
+              "近日，比亚迪马来西亚分公司携手马来西亚国家石油公司（PETRONAS）旗下全资清洁能源解决方案公司 Gentari Sdn. Bhd.（净达力），正式启用位于吉隆坡国际机场第二航站楼（KLIA2）附近 PETRONAS KLIA2 油站的比"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "month",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "比亚迪",
+                "role": "闪充站品牌方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "马来西亚国家石油公司",
+                "role": "合作方母公司",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "a": "立讯精密",
+      "b": "苹果",
+      "success": true,
+      "normalize_ok": true,
+      "stats": {
+        "units": 8,
+        "invalid": 0,
+        "withParticipants": 8,
+        "withRoleId": 4,
+        "withParticipantId": 8,
+        "withEventTime": 8,
+        "withPublishedAt": 8,
+        "withSourceName": 8,
+        "withSourceUrl": 0,
+        "withSourceDocId": 8,
+        "withEvidenceText": 8,
+        "withTimeResolution": 8,
+        "withConfidence": 8,
+        "withCluster": 8,
+        "eventTypes": {
+          "restructuring": 1,
+          "disclosure": 3,
+          "shareholding_change": 1,
+          "investment": 1,
+          "meeting": 1,
+          "stock_price_change": 1
+        },
+        "roles": {
+          "收购方": 1,
+          "股权转让方": 1,
+          "标的公司": 1,
+          "股东": 1,
+          "被减持标的": 1,
+          "指数发布方": 1,
+          "新纳入成份股": 6,
+          "被剔除对象": 2,
+          "指数编制方": 1,
+          "被纳入对象": 2
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-21T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_03fce3f0639c0d52",
+            "event_type": "restructuring",
+            "summary": "立讯精密公告，拟以不超过10亿元收购日丽国际持有的立铠精密5.0923%股权，收购后持股比例增至53.105%，以深化产业链垂直整合。",
+            "event_time": "2026-12-17T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173958076745",
+            "has_source_url": false,
+            "evidence_texts": [
+              "立讯精密(002475.SZ)公告称，拟以不超过10亿元收购日丽国际持有的立铠精密5.0923%股权，收购后公司持股比例增至53.105%。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "立讯精密",
+                "role": "收购方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "日丽国际",
+                "role": "股权转让方",
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "立铠精密",
+                "role": "标的公司",
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_2fb863e374dca569",
+            "event_type": "disclosure",
+            "summary": "立讯精密董事会审议通过议案，拟向中国进出口银行深圳分行等29家银行申请合计1857亿元综合授信额度，期限一年，包括人民币贷款、银行承兑汇票、信用证、保函、远期外",
+            "event_time": "2026-12-17T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612173958076529",
+            "has_source_url": false,
+            "evidence_texts": [
+              "拟向中国进出口银行深圳分行等29家银行申请合计1857亿元的综合授信额度，期限均为一年"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "立讯精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中国进出口银行",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_2acbc6c1f88bc828",
+            "event_type": "disclosure",
+            "summary": "香港交易所公布科技100指数2026年12月半年度指数调整结果，立讯精密、中际旭创、上海曦智科技、Manycore Tech、杭州德适生物科技及长春长光辰芯微电",
+            "event_time": "2026-11-27T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611273941800933",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月27日，香港交易所指数有限公司公布科技100指数2026年12月半年度指数调整结果。立讯精密、中际旭创、上海曦智科技、Manycore Tech、杭州德适生物科技及长春长光辰芯微电子6家公司将获纳入。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "香港交易所",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Organization"
+              },
+              {
+                "mention": "立讯精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中际旭创",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "曦智科技-P",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "长光辰芯",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "a": "工业富联",
+      "b": "英伟达",
+      "success": true,
+      "normalize_ok": true,
+      "stats": {
+        "units": 7,
+        "invalid": 0,
+        "withParticipants": 7,
+        "withRoleId": 2,
+        "withParticipantId": 7,
+        "withEventTime": 7,
+        "withPublishedAt": 7,
+        "withSourceName": 7,
+        "withSourceUrl": 0,
+        "withSourceDocId": 7,
+        "withEvidenceText": 7,
+        "withTimeResolution": 7,
+        "withConfidence": 7,
+        "withCluster": 7,
+        "eventTypes": {
+          "dividend": 2,
+          "stock_price_change": 2,
+          "meeting": 1,
+          "sector_performance": 1,
+          "market_analysis": 1
+        },
+        "roles": {
+          "资金净买入居首": 1,
+          "资金净流入居前": 3,
+          "资金净卖出居首": 1,
+          "资金净流出居前": 3,
+          "净买入居首": 1,
+          "净流入居前": 3,
+          "净卖出超6亿元": 1,
+          "净流出居前": 3
+        },
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-11-27T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_b83a5717419594ab",
+            "event_type": "dividend",
+            "summary": "工业富联发布2026年前三季度利润分配方案，拟每10股派现6.7元（含税），合计派发约132.85亿元",
+            "event_time": "2026-11-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611253938860758",
+            "has_source_url": false,
+            "evidence_texts": [
+              "工业富联（601138）11月24日发布2026年前三季度利润分配方案，拟向全体股东每10股派发现金红利6.7元（含税），合计拟派发现金红利132.85亿元（含税）。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "工业富联",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_7e060a21c7a15cc6",
+            "event_type": "dividend",
+            "summary": "工业富联披露2026年前三季度利润分配方案，拟每10股派发现金红利6.7元（含税），合计拟派发现金红利约132.85亿元，以扣除回购股份后的19,828,258",
+            "event_time": "2026-11-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611243938551666",
+            "has_source_url": false,
+            "evidence_texts": [
+              "工业富联11月24日公告，公司拟向全体股东每10股派发现金红利6.7元（含税）"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "工业富联",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_3b6bf20d9bab0377",
+            "event_type": "stock_price_change",
+            "summary": "2026年11月24日早盘个股主力资金动向：工业富联净买入超19亿元居首，东山精密、中际旭创、寒武纪净流入居前；华东重机遭净卖出超6亿元，超声电子、长鑫科技净流",
+            "event_time": "2026-11-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611243938290181",
+            "has_source_url": false,
+            "evidence_texts": [
+              "个股方面，工业富联主力资金净买入超19亿元位居首位，东山精密、中际旭创、寒武纪获主力资金净流入居前；华东重机遭净卖出超6亿元，超声电子、长鑫科技资金净流出额居前。"
+            ],
+            "time_resolution": "contextual",
+            "time_grain": "day",
+            "confidence": 0.85,
+            "participants": [
+              {
+                "mention": "工业富联",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "东山精密",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中际旭创",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "寒武纪",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "华东重机",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "超声电子",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "a": "三花智控",
+      "b": "特斯拉",
+      "success": true,
+      "normalize_ok": true,
+      "stats": {
+        "units": 5,
+        "invalid": 0,
+        "withParticipants": 5,
+        "withRoleId": 0,
+        "withParticipantId": 5,
+        "withEventTime": 5,
+        "withPublishedAt": 5,
+        "withSourceName": 5,
+        "withSourceUrl": 0,
+        "withSourceDocId": 5,
+        "withEvidenceText": 5,
+        "withTimeResolution": 5,
+        "withConfidence": 5,
+        "withCluster": 5,
+        "eventTypes": {
+          "sector_performance": 5
+        },
+        "roles": {},
+        "earliest": "2026-11-24T00:00:00Z",
+        "latest": "2026-12-21T00:00:00Z",
+        "sample": [
+          {
+            "ku_id": "ku_9115881ded3983f5",
+            "event_type": "sector_performance",
+            "summary": "2026年11月24日早盘，人形机器人板块跳空高开，机器人ETF招商标的指数冲高涨近3%，权重股拓普集团、大族激光涨超4%，三花智控涨超2%，绿的谐波、中控技术",
+            "event_time": "2026-11-24T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611243938263210",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月24日早盘，三大指数系数高开，机器人ETF招商（560770）延续反弹，标的指数冲高涨近3%！权重股拓普集团、大族激光涨超4%，三花智控涨超2%，绿的谐波、中控技术涨近4%。"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.85,
+            "participants": [
+              {
+                "mention": "拓普集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "大族激光",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "三花智控",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "绿的谐波",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中控技术",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_99b7121de7f7f8a7",
+            "event_type": "sector_performance",
+            "summary": "12月16日午后机器人板块持续上扬，机器人ETF招商（560770）标的指数涨超3%，权重股拓普集团涨超8%，三花智控、恒立液压涨超6%，绿的谐波、中控技术涨超",
+            "event_time": "2026-12-16T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202612163956759874",
+            "has_source_url": false,
+            "evidence_texts": [
+              "机器人ETF招商（560770）标的指数直线涨超3%，权重股拓普集团涨超8%，三花智控、恒立液压涨超6%，绿的谐波、中控技术涨超4%"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "拓普集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "三花智控",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "恒立液压",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "绿的谐波",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "中控技术",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          },
+          {
+            "ku_id": "ku_1eb58c61467cd66b",
+            "event_type": "sector_performance",
+            "summary": "11月30日物理AI板块大幅走强，机器人ETF招商标的指数涨近6%，绿的谐波涨超10%，三花智控涨超6%，拓普集团、大族激光涨超7%，近一周累计上涨8.10%",
+            "event_time": "2026-11-30T00:00:00Z",
+            "source_name": "东方财富快讯",
+            "source_doc_id": "em_202611303942681283",
+            "has_source_url": false,
+            "evidence_texts": [
+              "11月30日，物理AI大幅走强！机器人ETF招商（560770）标的指数涨近6%，权重股绿的谐波涨超10%，三花智控涨超6%，拓普集团、大族激光涨超7%，近两个交易日反弹约15%，近一周累计上涨8.10%"
+            ],
+            "time_resolution": "explicit",
+            "time_grain": "day",
+            "confidence": 0.8,
+            "participants": [
+              {
+                "mention": "绿的谐波",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "三花智控",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "拓普集团",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              },
+              {
+                "mention": "大族激光",
+                "role": null,
+                "has_id": true,
+                "entity_type": "Company"
+              }
+            ],
+            "raw_keys": [
+              "ku_id",
+              "unit_kind",
+              "unit_type",
+              "summary",
+              "entities",
+              "source",
+              "evidence",
+              "time",
+              "confidence",
+              "tags",
+              "relation_hints",
+              "cluster_id",
+              "conflict_status",
+              "status"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "summary": {
+    "lookup_ok": 20,
+    "profiles_with_id": 20,
+    "timeline_ok": 20,
+    "timeline_empty": 0,
+    "truncated": 0,
+    "units_total": 425,
+    "units_with_role": 133,
+    "units_with_url": 0,
+    "units_with_time": 425,
+    "units_with_source_name": 425,
+    "units_with_evidence_text": 425,
+    "units_with_doc_id": 425
+  }
+}

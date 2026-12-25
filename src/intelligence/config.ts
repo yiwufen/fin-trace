@@ -1,0 +1,170 @@
+// 情报模块配置 — 全部字段可缺省，旧 config.json 不需要修改即可启动
+// 注意：配置只描述运行参数，KG 地址与密钥仍由 agent/config.ts 统一读取
+
+import { readConfig } from "../agent/config.js";
+
+export interface IntelligenceConfig {
+  enabled: boolean;
+  indirect_enabled: boolean;
+  database_path: string;
+  scheduler: {
+    concurrency: number;
+    tick_interval_ms: number;
+    lease_ms: number;
+    max_attempts: number;
+    budget_per_hour: number;
+    backoff_base_ms: number;
+  };
+  sync: {
+    direct_interval_hours: number;
+    indirect_interval_hours: number;
+    lookback_days: number;
+    initial_lookback_days: number;
+    weekly_lookback_days: number;
+    /** 每个查询窗口覆盖的天数（按日历日对齐）。线上实测窗口越小召回越高，默认每天一窗 */
+    window_days: number;
+    top_k: number;
+    request_timeout_ms: number;
+    max_calls_per_job: number;
+    /** 进入情报流的事件类型允许列表；null 表示不过滤。不影响公司档案的事件缓存 */
+    feed_event_types: string[] | null;
+  };
+  limits: {
+    watchlist_per_user: number;
+    relations_per_entity: number;
+  };
+  search: {
+    min_query_length: number;
+    kg_timeout_ms: number;
+    max_candidates: number;
+    cache_ttl_ms: number;
+  };
+}
+
+export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
+  enabled: true,
+  indirect_enabled: true,
+  database_path: "data/intelligence.db",
+  scheduler: {
+    concurrency: 2,
+    tick_interval_ms: 30_000,
+    lease_ms: 5 * 60_000,
+    max_attempts: 5,
+    // 首次同步约 31 次调用（30 天按天查询），600/小时约可完成 19 家公司的首次同步，或维持数百家公司的例行同步
+    budget_per_hour: 600,
+    backoff_base_ms: 5 * 60_000,
+  },
+  sync: {
+    direct_interval_hours: 6,
+    indirect_interval_hours: 12,
+    lookback_days: 3,
+    initial_lookback_days: 30,
+    weekly_lookback_days: 14,
+    window_days: 1,
+    top_k: 100,
+    request_timeout_ms: 25_000,
+    // 首次同步 31 次 + 触顶拆窗余量
+    max_calls_per_job: 40,
+    // 依据线上实测的事件类型分布：行情、板块、宏观、同场参会类不进入情报流
+    feed_event_types: [
+      "restructuring", "ipo", "shareholding_change", "equity_pledge", "dividend", "company_establishment",
+      "investment", "financial_performance", "product_launch", "business_strategy", "executive_change",
+      "debt_default", "legal_proceeding", "risk_warning", "rating_change", "regulatory_action", "sanction",
+      "policy_announcement", "strategic_cooperation", "disclosure", "unknown",
+    ],
+  },
+  limits: {
+    watchlist_per_user: 10,
+    relations_per_entity: 5,
+  },
+  search: {
+    min_query_length: 2,
+    // 线上 lookup 实测 2.1s–27.9s（含首次连接），8s 会误伤长尾
+    kg_timeout_ms: 20_000,
+    max_candidates: 8,
+    cache_ttl_ms: 5 * 60_000,
+  },
+};
+
+type RawConfig = Record<string, unknown> | undefined;
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function boolOr(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+/** 字符串数组：null 显式表示"不过滤"；非法或空数组回落默认值 */
+function stringListOr(value: unknown, fallback: string[] | null): string[] | null {
+  if (value === null) return null;
+  if (!Array.isArray(value)) return fallback;
+  const list = value
+    .filter((v): v is string => typeof v === "string" && !!v.trim())
+    .map((v) => v.trim());
+  return list.length > 0 ? [...new Set(list)] : fallback;
+}
+
+function section(raw: RawConfig, key: string): Record<string, unknown> {
+  const value = raw?.[key];
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+}
+
+/** 合并 config.json 的 intelligence 节；未知字段忽略，非法数值回落默认值 */
+export function resolveIntelligenceConfig(raw: RawConfig): IntelligenceConfig {
+  const d = DEFAULT_INTELLIGENCE_CONFIG;
+  const scheduler = section(raw, "scheduler");
+  const sync = section(raw, "sync");
+  const limits = section(raw, "limits");
+  const search = section(raw, "search");
+
+  return {
+    enabled: boolOr(raw?.enabled, d.enabled),
+    indirect_enabled: boolOr(raw?.indirect_enabled, d.indirect_enabled),
+    database_path:
+      typeof raw?.database_path === "string" && raw.database_path.trim()
+        ? raw.database_path.trim()
+        : d.database_path,
+    scheduler: {
+      concurrency: numberOr(scheduler.concurrency, d.scheduler.concurrency),
+      tick_interval_ms: numberOr(scheduler.tick_interval_ms, d.scheduler.tick_interval_ms),
+      lease_ms: numberOr(scheduler.lease_ms, d.scheduler.lease_ms),
+      max_attempts: numberOr(scheduler.max_attempts, d.scheduler.max_attempts),
+      budget_per_hour: numberOr(scheduler.budget_per_hour, d.scheduler.budget_per_hour),
+      backoff_base_ms: numberOr(scheduler.backoff_base_ms, d.scheduler.backoff_base_ms),
+    },
+    sync: {
+      direct_interval_hours: numberOr(sync.direct_interval_hours, d.sync.direct_interval_hours),
+      indirect_interval_hours: numberOr(sync.indirect_interval_hours, d.sync.indirect_interval_hours),
+      lookback_days: numberOr(sync.lookback_days, d.sync.lookback_days),
+      initial_lookback_days: numberOr(sync.initial_lookback_days, d.sync.initial_lookback_days),
+      weekly_lookback_days: numberOr(sync.weekly_lookback_days, d.sync.weekly_lookback_days),
+      window_days: numberOr(sync.window_days, d.sync.window_days),
+      top_k: numberOr(sync.top_k, d.sync.top_k),
+      request_timeout_ms: numberOr(sync.request_timeout_ms, d.sync.request_timeout_ms),
+      max_calls_per_job: numberOr(sync.max_calls_per_job, d.sync.max_calls_per_job),
+      feed_event_types: stringListOr(sync.feed_event_types, d.sync.feed_event_types),
+    },
+    limits: {
+      watchlist_per_user: numberOr(limits.watchlist_per_user, d.limits.watchlist_per_user),
+      relations_per_entity: numberOr(limits.relations_per_entity, d.limits.relations_per_entity),
+    },
+    search: {
+      min_query_length: numberOr(search.min_query_length, d.search.min_query_length),
+      kg_timeout_ms: numberOr(search.kg_timeout_ms, d.search.kg_timeout_ms),
+      max_candidates: numberOr(search.max_candidates, d.search.max_candidates),
+      cache_ttl_ms: numberOr(search.cache_ttl_ms, d.search.cache_ttl_ms),
+    },
+  };
+}
+
+/** 从运行配置读取 intelligence 节；配置读取失败时返回默认值，由调用方决定降级 */
+export function getIntelligenceConfig(): IntelligenceConfig {
+  try {
+    const config = readConfig() as unknown as { intelligence?: RawConfig };
+    return resolveIntelligenceConfig(config.intelligence);
+  } catch {
+    return resolveIntelligenceConfig(undefined);
+  }
+}
