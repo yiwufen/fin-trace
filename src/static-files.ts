@@ -3,7 +3,8 @@
 // 路由策略:
 //   1. 路径包含 ".." → 404（路径穿越防护）
 //   2. 精确匹配文件 → 返回文件内容 + MIME type
-//   3. 不存在 → SPA fallback → index.html
+//   3. /assets/ 下不存在的构建产物 → 404（发版后被替换的 hash 分块）
+//   4. 其他不存在 → SPA fallback → index.html
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
@@ -80,6 +81,15 @@ export function handleStatic(req: IncomingMessage, res: ServerResponse): boolean
       "Cache-Control": cacheControl,
     });
     res.end(content);
+    return true;
+  }
+
+  // 构建产物（/assets/ 下带 hash 的 js/css）不存在 → 404，不做 SPA fallback。
+  // 发版后仍开着的旧页面会请求已被替换的分块，若回 index.html，浏览器会按 JS 解析 HTML 而报错，
+  // Service Worker 还会把这个响应对应到分块 URL 缓存起来。404 让动态 import 明确失败，由前端错误边界提示重新加载。
+  if (path.startsWith("/assets/")) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+    res.end("Not Found");
     return true;
   }
 

@@ -129,8 +129,8 @@ export function ExplorationResultInline({ summary, onOpenResearch }: { summary: 
 
   return (
     <div className="bg-white border border-gray-200 rounded-2xl rounded-bl-md p-4 space-y-3">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2 text-xs text-gray-500 min-w-0">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-500 min-w-0">
           <span className="font-medium text-gray-700">{status.title}</span>
           <span>深度 {summary.stats?.steps ?? 0} 步</span>
           <span>·</span>
