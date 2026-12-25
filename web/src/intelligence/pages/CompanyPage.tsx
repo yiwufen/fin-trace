@@ -247,6 +247,7 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
               const isOpen = expanded === event.ku_id;
               return (
                 <Card key={event.ku_id} className="p-3.5">
+                  {/* 只有标题区是按钮：展开内容放在按钮外，避免 <button> 内嵌 <button> 与 <a> */}
                   <button type="button" className="w-full text-left" onClick={() => setExpanded(isOpen ? null : event.ku_id)}>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
                       <span>{event.event_time ? eventTimeLabel(event) : "时间缺失"}</span>
@@ -254,27 +255,27 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
                       <span className="font-mono">KU {event.ku_id}</span>
                     </div>
                     <p className="text-sm text-gray-800 mt-1.5 leading-snug">{event.summary || "（缺少摘要）"}</p>
-                    {isOpen && (
-                      <div className="mt-3 space-y-2">
-                        {event.description && event.description !== event.summary && (
-                          <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap">{event.description}</p>
-                        )}
-                        {event.participants.length > 0 && (
-<p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
-                        )}
-                        <p className="text-xs text-gray-400">
-                          来源：{event.source_name ?? "上游未提供"}
-                          {event.source_url && <a href={event.source_url} target="_blank" rel="noreferrer" className="ml-2 text-blue-600 underline underline-offset-2">原文链接</a>}
-                          {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
-                        </p>
-                        <div className="pt-1">
-                          <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event), `调查：${companyLabel}`)}>
-                            就此事件生成调查草稿
-                          </Button>
-                        </div>
-                      </div>
-                    )}
                   </button>
+                  {isOpen && (
+                    <div className="mt-3 space-y-2">
+                      {event.description && event.description !== event.summary && (
+                        <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap">{event.description}</p>
+                      )}
+                      {event.participants.length > 0 && (
+<p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
+                      )}
+                      <p className="text-xs text-gray-400">
+                        来源：{event.source_name ?? "上游未提供"}
+                        {event.source_url && <a href={event.source_url} target="_blank" rel="noreferrer" className="ml-2 text-blue-600 underline underline-offset-2">原文链接</a>}
+                        {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
+                      </p>
+                      <div className="pt-1">
+                        <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event), `调查：${companyLabel}`)}>
+                          就此事件生成调查草稿
+                        </Button>
+                      </div>
+                    </div>
+                    )}
                 </Card>
               );
             })}

@@ -47,7 +47,7 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 |---|---|---|
 | 服务端 | `src/intelligence/`（`kg/`、`db/`、`services/`、`jobs/`、`handler.ts`、`index.ts`、`config.ts`） | 账号路由 `requireUser` 之后接入，路径相对 `/api/account`：`intelligence/status`、`entities/search`、`entities/:id[/status\|events\|relations\|sync]`、`watchlist[/:id]`、`feed[/unread-count\|/read-all\|/:id\|/:id/evidence\|/:id/read\|/:id/save]`、`saved`；会话改名 `PATCH sessions/:id` |
 | 存储 | `src/intelligence/db/` | SQLite，迁移版本 6（v4 为 `events` 增加来源文档、原文句、时间精度与置信度列；v5 为 `events` 增加 `sort_at`、为 `watchlists` 增加 `baseline_ms` 并回填，情报流与公司档案按事件时间倒序，未读基线按毫秒比较；v6 为 `watchlists` 增加 `display_name`，保存关注时搜索命中的名称） |
-| 前端 | `web/src/workspace/`、`web/src/intelligence/` | 路由 `/app`（情报）、`/app/watchlist`、`/app/saved`、`/app/settings`、`/app/company/:id`、`/app/intelligence/:id`、`/app/research[/:id]`（调查，UserApp 常驻隐藏，切页不打断运行中的探索） |
+| 前端 | `web/src/workspace/`、`web/src/intelligence/` | 路由 `/app`（情报）、`/app/watchlist`、`/app/saved`、`/app/settings`、`/app/company/:id`、`/app/intelligence/:id`、`/app/research[/:id]`（调查，UserApp 常驻隐藏，切页不打断运行中的探索）；根路由按入口 `lazy()`，情报六页在外壳内按路由 `lazy()`，聊天区首次进入调查才挂载（v3.0.1） |
 | 引导 | `web/src/components/OnboardingPage.tsx`、`UserGate.tsx` | 模块可用时引导首步为"关注第一家公司" |
 | 脚本 | `scripts/intelligence/validate-kg.ts`、`build-review-sheet.ts`、`score-review.ts` | 线上 KG 只读验证（报告写入 `docs/intelligence/kg-validation-data.json`）、人工核验样本生成与评分（样本在 `review/`） |
 | 测试 | `tests/unit/intelligence-core.test.ts`、`intelligence-sync.test.ts`、`intelligence-indirect.test.ts`、`intelligence-web.test.ts` | 已接入根 `test:unit`，不联网 |
@@ -69,8 +69,9 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 | 项目 | 结果 |
 |---|---|
 | `npm run typecheck` | 通过 |
-| `npm test` | 全部通过（沙箱外执行）。情报四套件 25 + 27 + 14 + 16 项（core / sync / indirect / web），deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
-| `npm run build` | 通过。主包 573.80 kB、gzip 165.77 kB，Vite 提示超过 500 kB |
+| `npm test` | 全部通过（沙箱外执行）。情报四套件 25 + 27 + 14 + 16 项（core / sync / indirect / web），web-route-split 6 项，deploy-script 13 项；`deploy-script` 在沙箱内因 Git bash 的 msys 崩溃无法运行 |
+| `npm run build` | 通过。v3.0.0 主包 573.80 kB、gzip 165.77 kB（Vite 提示超过 500 kB）；v3.0.1 按路由拆分后主包 205.96 kB、gzip 64.62 kB，最大分块 MessageBubble 163.33 kB，其余 2～47 kB |
+| 按路由拆分（v3.0.1） | 落地页首屏约 215 kB（index + Landing），案例区再加载约 172 kB，调查工作台只在打开时加载；`/app` 首屏约 254 kB，空闲后预取其余情报页与聊天区；`/app/research` 直开与分享页约 420 kB；`/admin` 只带后台与聊天区。浏览器复检（1280px 与 390px）：落地页、登录、情报六页、公司档案草稿、证据、收藏、设置、回放会话、工作台、后台、分享页均正常，控制台无报错；服务端 `/assets/*` 缺失 404、真实分块 200、`/app` 与 `/s/abc` 回退 200。未测：离线实机、Safari 的 `requestIdleCallback` 回退、CDN 边缘缓存 |
 | 进程强杀恢复 | 独立实例同步中途强杀，重启后租约到期的下一个 tick 重新领取并完成，15 条事件与 5 条情报与另一实例一致 |
 | 关闭模块 | 健康检查、注册、会话、A2A 均 200；`/me` 返回 `intelligence_enabled=false`；情报接口 503；`/app` 回退为原聊天界面（账号、剩余次数、会话列表、输入框，无情报导航），`/onboarding` 首步为原"装到桌面"引导，1280px 目检布局正常 |
 | 禁用账号 | 接口 401；对账后该公司待执行任务被清掉 |
@@ -88,6 +89,8 @@ Phase 0～4 已实现并通过确定性测试与浏览器目检，Phase 5 完成
 ## 发版
 
 版本号已在 PR #44 改为 3.0.0（`ce650dd`），合并后在 main 上打 `v3.0.0`，流程与以往一致，见[部署指南](../deploy.md)。现有 `config.json` 没有 `intelligence` 节时使用代码默认值，模块默认开启；开关是全局的，没有账号白名单，发版后对所有账号生效。需要先控制范围时，发版前在 `config.json` 设 `intelligence.enabled=false`，试用范围确定后再打开并重启容器（打开后所有账号可见）。
+
+v3.0.1 是路由拆分补丁：PR 合并后在 main 打 `v3.0.1`，流程相同。拆分范围、体积与复检记录见 [validation-report.md](./validation-report.md) 第 2、7 节。
 
 ## 每阶段如何交接
 

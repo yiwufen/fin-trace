@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
+import { lazy, Suspense, useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
   StepEvent, ToolStartEvent, ExplorationSummary,
@@ -9,7 +9,9 @@ import {
   getUserSessionStatus, sendUserChat, createUserSSEConnection,
   type AccountUser, type UserSessionSummary,
 } from "../api";
-import { ChatView } from "./ChatView";
+// 聊天区按需加载：它带 Markdown 渲染与调查工作台，分块约 200 kB。只在聊天路由首次显示时下载，
+// 之后保持挂载（外壳隐藏而非卸载），工作台弹层与追问草稿的状态都不丢。
+const ChatView = lazy(() => import("./ChatView").then((m) => ({ default: m.ChatView })));
 
 /**
  * 用户会话界面（登录后访问 /app）。
@@ -35,13 +37,20 @@ interface Props {
   onSessionChange?: (sessionId: string) => void;
   /** 情报工作空间开启时，在会话栏与移动端顶栏提供"返回情报"入口 */
   workspaceBack?: { label: string; onClick: () => void };
+  /** 当前是否处于聊天路由。首次为 true 时才加载并挂载聊天区，之后保持挂载 */
+  active: boolean;
 }
 
-export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ requestedSessionId, onSessionChange, workspaceBack }: Props, ref) {
+export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ requestedSessionId, onSessionChange, workspaceBack, active }: Props, ref) {
   const [user, setUser] = useState<AccountUser | null>(null);
   const [sessions, setSessions] = useState<UserSessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  // 聊天区首次进入聊天路由才挂载，之后不再卸载（隐藏期间 SSE 由本组件的 sessionsRef 维持）
+  const [chatMounted, setChatMounted] = useState(active);
+  useEffect(() => {
+    if (active) setChatMounted(true);
+  }, [active]);
 
   // 每会话状态 — source of truth
   const sessionsRef = useRef<Map<string, SessionData>>(new Map());
@@ -607,19 +616,25 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
             </button>
           )}
         </div>
-        <ChatView
-          // 按会话重挂载：输入框草稿、工作台弹层不跨会话残留
-          key={activeSessionId ?? "none"}
-          sessionId={activeSessionId ?? ""}
-          messages={viewMessages}
-          isProcessing={viewProcessing}
-          segments={viewSegments}
-          onSend={exhausted ? () => {} : handleSend}
-          onStop={handleStop}
-          reconnecting={reconnectingBanner}
-          draft={externalDraft}
-          onDraftConsumed={consumeExternalDraft}
-        />
+        {chatMounted ? (
+          <Suspense fallback={<ChatLoading />}>
+            <ChatView
+              // 按会话重挂载：输入框草稿、工作台弹层不跨会话残留
+              key={activeSessionId ?? "none"}
+              sessionId={activeSessionId ?? ""}
+              messages={viewMessages}
+              isProcessing={viewProcessing}
+              segments={viewSegments}
+              onSend={exhausted ? () => {} : handleSend}
+              onStop={handleStop}
+              reconnecting={reconnectingBanner}
+              draft={externalDraft}
+              onDraftConsumed={consumeExternalDraft}
+            />
+          </Suspense>
+        ) : (
+          <ChatLoading />
+        )}
         {reconnectingBanner && (
           <div className="border-t border-amber-200 bg-amber-50 px-4 py-2 shrink-0">
             <div className="max-w-3xl mx-auto flex items-center gap-2 text-xs text-amber-700">
@@ -649,6 +664,15 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     </div>
   );
 });
+
+/** 聊天区分块加载期间（以及尚未进入过聊天路由时）的占位 */
+function ChatLoading() {
+  return (
+    <div className="flex-1 flex items-center justify-center text-sm text-gray-400">
+      加载中...
+    </div>
+  );
+}
 
 function formatTime(iso: string): string {
   const d = new Date(iso);

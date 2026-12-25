@@ -1,17 +1,46 @@
 // 账号工作空间路由 — /app 下的情报页面与调查（聊天）共用一个常驻 UserApp
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { getMe } from "../api";
 import { UserApp, type UserAppHandle } from "../components/UserApp";
 import { navigate, useBrowserPath } from "../intelligence/hooks";
-import { FeedPage } from "../intelligence/pages/FeedPage";
-import { WatchlistPage } from "../intelligence/pages/WatchlistPage";
-import { CompanyPage } from "../intelligence/pages/CompanyPage";
-import { ItemPage } from "../intelligence/pages/ItemPage";
-import { SavedPage } from "../intelligence/pages/SavedPage";
-import { SettingsPage } from "../intelligence/pages/SettingsPage";
 import { Shell } from "./Shell";
 import { MeContext, WorkspaceContext, useMe, type MeResponse, type WorkspaceActions } from "./context";
+import { RouteErrorBoundary } from "../components/RouteErrorBoundary";
+
+// 情报页按路由拆分：进入某个页面时才下载它的代码。外壳（导航、标题、返回）先渲染，内容区在分块加载期间显示占位。
+const FeedPage = lazy(() => import("../intelligence/pages/FeedPage").then((m) => ({ default: m.FeedPage })));
+const WatchlistPage = lazy(() => import("../intelligence/pages/WatchlistPage").then((m) => ({ default: m.WatchlistPage })));
+const CompanyPage = lazy(() => import("../intelligence/pages/CompanyPage").then((m) => ({ default: m.CompanyPage })));
+const ItemPage = lazy(() => import("../intelligence/pages/ItemPage").then((m) => ({ default: m.ItemPage })));
+const SavedPage = lazy(() => import("../intelligence/pages/SavedPage").then((m) => ({ default: m.SavedPage })));
+const SettingsPage = lazy(() => import("../intelligence/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+
+function PageLoading() {
+  return <div className="py-16 text-center text-sm text-gray-400">加载中...</div>;
+}
+
+/**
+ * 情报页都不大：首屏渲染完后在空闲时预取其余页面的分块，之后切页即时。
+ * 聊天区（带 Markdown 与调查工作台，分块较大）一并预取，从情报页点"深入调查"时不必再等下载。
+ * 分块经 Service Worker 缓存，离线也可打开。
+ */
+function prefetchIntelligencePages(): void {
+  const warm = () => {
+    void import("../components/ChatView");
+    void import("../intelligence/pages/FeedPage");
+    void import("../intelligence/pages/WatchlistPage");
+    void import("../intelligence/pages/CompanyPage");
+    void import("../intelligence/pages/ItemPage");
+    void import("../intelligence/pages/SavedPage");
+    void import("../intelligence/pages/SettingsPage");
+  };
+  if ("requestIdleCallback" in window) {
+    window.requestIdleCallback(warm, { timeout: 3000 });
+  } else {
+    setTimeout(warm, 1500);
+  }
+}
 
 export type Route =
   | { name: "feed" }
@@ -87,6 +116,11 @@ export function AppShell(): ReactNode {
     }
   }, []);
 
+  // 空闲时预取其余情报页的分块（模块关闭时不显示这些页面，不预取）
+  useEffect(() => {
+    if (intelligenceOn) prefetchIntelligencePages();
+  }, [intelligenceOn]);
+
   const actions = useMemo<WorkspaceActions>(() => ({
     navigate, startResearch, researchBusy, refreshMe,
   }), [startResearch, researchBusy, refreshMe]);
@@ -112,10 +146,11 @@ export function AppShell(): ReactNode {
     <MeContext.Provider value={me}>
       <WorkspaceContext.Provider value={actions}>
         <div className="h-dvh">
-          {/* 常驻聊天：隐藏而非卸载，保证 SSE 与调查继续（T16） */}
+          {/* 常驻聊天：隐藏而非卸载，保证 SSE 与调查继续（T16）；聊天区代码在首次进入聊天路由时才加载 */}
           <div className={showChat ? "h-full" : "hidden"} aria-hidden={!showChat}>
             <UserApp
               ref={userAppRef}
+              active={showChat}
               requestedSessionId={requestedSessionId}
               onSessionChange={onSessionChange}
               workspaceBack={intelligenceOn ? { label: "返回情报", onClick: () => navigate("/app") } : undefined}
@@ -123,7 +158,9 @@ export function AppShell(): ReactNode {
           </div>
           {!showChat && (
             <Shell pathname={pathname} title={title} back={back}>
-              {page}
+              <RouteErrorBoundary>
+                <Suspense fallback={<PageLoading />}>{page}</Suspense>
+              </RouteErrorBoundary>
             </Shell>
           )}
         </div>
