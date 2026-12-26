@@ -34,7 +34,7 @@ jobs:
             || { echo "::error::invalid image tag: $IMAGE_TAG"; exit 1; }
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Resolve rollback image digest
         id: image
@@ -49,7 +49,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Rollback on server
-        uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f # v1.2.2
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
           TAG: ${{ inputs.image_tag }}
           DIGEST: ${{ steps.image.outputs.digest }}
