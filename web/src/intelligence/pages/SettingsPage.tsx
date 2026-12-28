@@ -1,38 +1,24 @@
-// 设置页 — 模块状态、提醒偏好、额度与账号
+// 设置页 — 模块状态、额度与账号（单公司提醒开关集中在关注页）
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import { accountLogout } from "../../api";
-import type { IntelligenceStatus, WatchlistEntry, WatchlistResponse } from "../types";
-import { watchLabel } from "../format";
-import { Badge, Button, ErrorState, Loading, SectionTitle, Toggle } from "../components/ui";
+import type { IntelligenceStatus } from "../types";
+import { Badge, Button, ErrorState, Loading, SectionTitle } from "../components/ui";
 import { useMe, useWorkspace } from "../../workspace/context";
 
 export function SettingsPage(): ReactNode {
   const me = useMe();
   const { refreshMe } = useWorkspace();
   const [status, setStatus] = useState<IntelligenceStatus | null>(null);
-  const [watchlist, setWatchlist] = useState<WatchlistResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     intelligenceApi.status().then(setStatus).catch((err) => setError(errorMessage(err, "状态读取失败")));
-    intelligenceApi.watchlist().then(setWatchlist).catch((err) => setError(errorMessage(err, "关注列表读取失败")));
   }, []);
 
   useEffect(() => { void refreshMe(); }, [refreshMe]);
-
-  const patchSettings = useCallback(async (entry: WatchlistEntry, patch: Partial<WatchlistEntry["settings"]>) => {
-    const previous = entry.settings;
-    setWatchlist((prev) => prev ? { ...prev, items: prev.items.map((w) => w.entity_id === entry.entity_id ? { ...w, settings: { ...w.settings, ...patch } } : w) } : prev);
-    try {
-      await intelligenceApi.patchWatch(entry.entity_id, patch);
-    } catch (err) {
-      setWatchlist((prev) => prev ? { ...prev, items: prev.items.map((w) => w.entity_id === entry.entity_id ? { ...w, settings: previous } : w) } : prev);
-      setError(errorMessage(err, "偏好保存失败"));
-    }
-  }, []);
 
   const logout = useCallback(async () => {
     if (!window.confirm("确认登出？")) return;
@@ -81,29 +67,6 @@ export function SettingsPage(): ReactNode {
             {status.message && <p className="text-gray-500">{status.message}</p>}
             <p className="text-xs text-gray-400">数据来自知识图谱缓存；上游未提供原文链接时只能核对图谱记录，不能视为完整覆盖。</p>
           </div>
-        )}
-      </section>
-
-      <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
-        <SectionTitle>提醒偏好</SectionTitle>
-        {!watchlist ? <Loading /> : watchlist.items.length === 0 ? (
-          <p className="text-xs text-gray-400">还没有关注公司。</p>
-        ) : (
-          <ul className="divide-y divide-gray-100">
-            {watchlist.items.map((entry) => (
-              <li key={entry.entity_id} className="flex flex-wrap items-center gap-4 py-2.5">
-                <span className="text-sm text-gray-800 flex-1 min-w-0 truncate">{watchLabel(entry)}</span>
-                <label className="flex items-center gap-2 text-xs text-gray-600">
-                  <Toggle checked={entry.settings.notify_direct} onChange={(v) => void patchSettings(entry, { notify_direct: v })} label="直接提醒" />
-                  直接
-                </label>
-                <label className={`flex items-center gap-2 text-xs ${indirectOn ? "text-gray-600" : "text-gray-300"}`}>
-                  <Toggle checked={entry.settings.notify_indirect && indirectOn} disabled={!indirectOn} onChange={(v) => void patchSettings(entry, { notify_indirect: v })} label="间接提醒" />
-                  间接
-                </label>
-              </li>
-            ))}
-          </ul>
         )}
       </section>
     </div>

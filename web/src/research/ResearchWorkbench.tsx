@@ -5,6 +5,7 @@ import {
   buildEvidenceIndex,
   buildResearchPaths,
   createFindingFollowUpPrompt,
+  defaultPathSelection,
   formatEventDate,
   getInvestigationStatus,
   CATEGORY_LABELS,
@@ -93,18 +94,14 @@ export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
     if (!path) return;
     setActivePathIndex(index);
     setTab("paths");
-    if (path.edges[0]) {
-      setSelection({ type: "edge", pathIndex: index, edgeIndex: 0 });
-    } else if (path.nodes[0]) {
-      setSelection({ type: "node", pathIndex: index, nodeIndex: 0 });
-    }
+    const nextSelection = defaultPathSelection(index, path);
+    if (nextSelection) setSelection(nextSelection);
   }
 
   function changePath(index: number) {
-    const path = paths[index];
     setActivePathIndex(index);
-    if (path?.edges[0]) setSelection({ type: "edge", pathIndex: index, edgeIndex: 0 });
-    else if (path?.nodes[0]) setSelection({ type: "node", pathIndex: index, nodeIndex: 0 });
+    const nextSelection = defaultPathSelection(index, paths[index]);
+    if (nextSelection) setSelection(nextSelection);
   }
 
   function followFinding(findingId: string) {

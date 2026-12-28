@@ -83,6 +83,7 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     created_at: row.created_at,
     read_at: row.read_at,
     saved_at: row.saved_at,
+    is_unwatched: row.is_unwatched === 1,
     paths,
     event,
   };
@@ -257,6 +258,7 @@ export function getEvidence(
   if (row.kind === "indirect") limitations.push("这是关联线索，不是已证实的直接影响");
   if (item.event.participants.length === 0) limitations.push("事件参与方信息缺失");
   if (!config.indirect_enabled && row.kind === "indirect") limitations.push("间接提醒已关闭，仅保留历史记录");
+  if (row.is_unwatched === 1) limitations.push("已取消关注该公司，这条情报来自收藏，不会继续更新");
 
   return {
     evidence: {
@@ -355,6 +357,7 @@ export function itemRecordFromFeed(item: FeedItem): IntelligenceItemRecord {
     created_at: item.created_at,
     read_at: item.read_at,
     saved_at: item.saved_at,
+    is_unwatched: item.is_unwatched,
     paths: item.paths,
   };
 }

@@ -1,7 +1,8 @@
 // 情报工作空间外壳 — 桌面左侧导航，移动端底部标签栏
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { useUnreadCount } from "../intelligence/hooks";
 import { useMe, useWorkspace } from "./context";
+import { scrollWorkspaceToTop } from "./scroll";
 
 export type RouteName = "feed" | "watchlist" | "company" | "item" | "saved" | "settings" | "chat";
 
@@ -71,9 +72,14 @@ export function Shell({ children, pathname, title, back }: {
   const unread = useUnreadCount(true);
   const active = navKeyForPath(pathname);
 
+  // 路由变化后把内部滚动容器回到顶部，覆盖导航、返回、以及条目之间切换
+  useEffect(() => {
+    scrollWorkspaceToTop();
+  }, [pathname]);
+
   const goWithScroll = (path: string) => {
     go(path);
-    window.scrollTo({ top: 0 });
+    scrollWorkspaceToTop();
   };
 
   return (
@@ -124,7 +130,10 @@ export function Shell({ children, pathname, title, back }: {
 
       {/* 主内容 */}
       <main className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-10 flex items-center gap-2 px-4 md:px-6 h-14 bg-white/95 backdrop-blur border-b border-gray-200 shrink-0">
+        <header
+          className="sticky top-0 z-10 flex items-center gap-2 px-4 md:px-6 min-h-14 bg-white/95 backdrop-blur border-b border-gray-200 shrink-0"
+          style={{ paddingTop: "env(safe-area-inset-top, 0px)" }}
+        >
           {back ? (
             // 返回入口在桌面端与移动端都显示（公司档案、证据详情等子页按来源路径回退）
             <button
@@ -150,7 +159,7 @@ export function Shell({ children, pathname, title, back }: {
             {me.user.display_name || me.user.email}
           </div>
         </header>
-        <div className="flex-1 min-h-0 overflow-y-auto pb-20 md:pb-8">{children}</div>
+        <div data-workspace-scroll className="flex-1 min-h-0 overflow-y-auto pb-20 md:pb-8">{children}</div>
       </main>
 
       {/* 移动端底部标签栏 */}

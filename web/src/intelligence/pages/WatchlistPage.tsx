@@ -346,7 +346,7 @@ export function WatchlistPage(): ReactNode {
               const presentation = syncBadgePresentation(status);
               const isBusy = busyId === entry.entity_id;
               const line = syncStatusLine(status);
-              const showLine = !!line || !!status?.syncing || status?.status === "initializing" || status?.status === "empty" || (status?.status === "failed" && !!status.message);
+              const showLine = !!line || !!status?.syncing || status?.status === "initializing" || status?.status === "empty";
               return (
                 <article key={entry.entity_id} className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
                   <div className="flex items-start justify-between gap-3">
@@ -364,7 +364,6 @@ export function WatchlistPage(): ReactNode {
                     {status?.syncing && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
                     {status?.status === "initializing" && !status.syncing && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
                     {status?.status === "empty" && <span className="block text-gray-400 mt-0.5">{presentation.hint}</span>}
-                    {status?.status === "failed" && status.message && <span className="block text-red-600 mt-0.5">{status.message}</span>}
                   </p>
                   )}
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-2 mt-3 pt-3 border-t border-gray-100">

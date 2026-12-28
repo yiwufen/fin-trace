@@ -75,14 +75,16 @@ function parseJsonStringArray(raw: string | null | undefined): string[] {
   }
 }
 
+/** 提醒偏好：缺失字段、空值或损坏 JSON 按默认开启处理；只有显式 false 才算关闭 */
 function parseSettings(raw: string | null | undefined): WatchSettings {
-  const fallback: WatchSettings = { notify_direct: true, notify_indirect: false };
+  const fallback: WatchSettings = { notify_direct: true, notify_indirect: true };
   if (!raw) return fallback;
   try {
-    const parsed = JSON.parse(raw) as Partial<WatchSettings>;
+    const parsed = JSON.parse(raw) as Partial<WatchSettings> | null;
+    if (!parsed || typeof parsed !== "object") return fallback;
     return {
       notify_direct: typeof parsed.notify_direct === "boolean" ? parsed.notify_direct : true,
-      notify_indirect: typeof parsed.notify_indirect === "boolean" ? parsed.notify_indirect : false,
+      notify_indirect: typeof parsed.notify_indirect === "boolean" ? parsed.notify_indirect : true,
     };
   } catch {
     return fallback;
@@ -338,6 +340,28 @@ export function listWatcherIds(db: IntelligenceDatabase, entityId: string): stri
     .map((r) => r.user_id);
 }
 
+export interface WatchPreferenceRow {
+  user_id: string;
+  entity_id: string;
+  settings: WatchSettings;
+}
+
+/** 关注项的提醒偏好（所有用户或指定公司）；settings 经容错解析，供调度器与同步服务判断是否需要投递 */
+export function listWatchPreferences(db: IntelligenceDatabase, entityId?: string): WatchPreferenceRow[] {
+  const rows = entityId
+    ? db.all<{ user_id: string; entity_id: string; settings: string }>(
+      "SELECT user_id, entity_id, settings FROM watchlists WHERE entity_id = ?", entityId,
+    )
+    : db.all<{ user_id: string; entity_id: string; settings: string }>(
+      "SELECT user_id, entity_id, settings FROM watchlists",
+    );
+  return rows.map((row) => ({
+    user_id: row.user_id,
+    entity_id: row.entity_id,
+    settings: parseSettings(row.settings),
+  }));
+}
+
 /**
  * 同步结束后，把这家公司名下晚于本次同步开始时间的个人基线下压到同步开始时间（尚未建立基线的关注一并建立）。
  * 本次同步写入的情报对等待结果的用户是新情报，应当计为未读：包括首次建档、重试前失败的那次已入库的部分，
@@ -517,6 +541,11 @@ export function cancelUnwatchedPendingJobs(db: IntelligenceDatabase, entityId: s
 /** 取消某实体全部待执行任务（运行中的让本轮结束）；用于只剩禁用账号关注的公司 */
 export function cancelPendingJobs(db: IntelligenceDatabase, entityId: string): void {
   db.run("DELETE FROM sync_jobs WHERE entity_id = ? AND status = 'pending'", entityId);
+}
+
+/** 取消某实体某类型的待执行任务（运行中的让本轮结束）；提醒开关关闭后不再排队对应任务 */
+export function cancelPendingJobsOfType(db: IntelligenceDatabase, entityId: string, type: string): void {
+  db.run("DELETE FROM sync_jobs WHERE entity_id = ? AND type = ? AND status = 'pending'", entityId, type);
 }
 
 export function pendingJobCount(db: IntelligenceDatabase): number {
@@ -725,6 +754,39 @@ const FEED_GROUP_KEY = "COALESCE(ev.cluster_id, 'ku:' || ev.ku_id)";
  */
 const FEED_UNREAD = "(st.read_at IS NULL AND (w.baseline_ms IS NULL OR i.created_at >= w.baseline_ms))";
 
+interface KindVisibility {
+  direct: string[];
+  indirect: string[];
+}
+
+/**
+ * 按本人各公司的提醒开关汇总可见实体的 ID。
+ * 通知偏好存在 JSON 列里，这里用 JS 解析（损坏或缺失按默认开启），避免在 SQL 里 json_extract 遇到坏数据抛错
+ */
+function listKindVisibility(db: IntelligenceDatabase, userId: string): KindVisibility {
+  const visibility: KindVisibility = { direct: [], indirect: [] };
+  for (const watch of listWatchPreferences(db)) {
+    if (watch.user_id !== userId) continue;
+    if (watch.settings.notify_direct) visibility.direct.push(watch.entity_id);
+    if (watch.settings.notify_indirect) visibility.indirect.push(watch.entity_id);
+  }
+  return visibility;
+}
+
+/** 拼接情报类型与目标公司的可见性条件；两类提醒都关闭时返回恒假条件 */
+function kindVisibilitySql(alias: string, visibility: KindVisibility, params: SqlParam[]): string {
+  const clauses: string[] = [];
+  if (visibility.direct.length > 0) {
+    clauses.push(`(${alias}.kind = 'direct' AND ${alias}.target_entity_id IN (${visibility.direct.map(() => "?").join(",")}))`);
+    params.push(...visibility.direct);
+  }
+  if (visibility.indirect.length > 0) {
+    clauses.push(`(${alias}.kind = 'indirect' AND ${alias}.target_entity_id IN (${visibility.indirect.map(() => "?").join(",")}))`);
+    params.push(...visibility.indirect);
+  }
+  return clauses.length > 0 ? `(${clauses.join(" OR ")})` : "0";
+}
+
 export interface FeedCursor {
   sortAt: number;
   createdAt: number;
@@ -741,6 +803,8 @@ export interface FeedItemRow extends ItemRow {
   target_entity_name: string;
   target_canonical_name: string;
   read_at: number | null; saved_at: number | null;
+  /** 1 表示该条来自已取消关注公司的历史收藏（仅为兼容 SQLite 输出保留数字类型） */
+  is_unwatched: number;
   ku_id: string; event_type: string; event_summary: string; event_description: string;
   event_time: string | null; published_at: string | null; first_seen_at: number;
   cluster_id: string | null; source_name: string | null; source_url: string | null;
@@ -748,10 +812,11 @@ export interface FeedItemRow extends ItemRow {
   sort_at: number;
 }
 
-/** 按事件发生时间倒序；同一毫秒批量入库的情报再按入库时间和 id 稳定排序 */
+/** 按事件发生时间倒序；同一毫秒批量入库的情报再按入库时间和 id 稳定排序；被本人关闭对应提醒的公司不进入情报流 */
 export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[] {
   const params: SqlParam[] = [q.userId, q.userId];
-  const where: string[] = [];
+  const visibility: KindVisibility = listKindVisibility(db, q.userId);
+  const where: string[] = [kindVisibilitySql("i", visibility, params)];
   if (q.kind) {
     where.push("i.kind = ?");
     params.push(q.kind);
@@ -761,12 +826,12 @@ export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[]
     where.push(`(${FEED_SORT_AT} < ? OR (${FEED_SORT_AT} = ? AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))))`);
     params.push(q.cursor.sortAt, q.cursor.sortAt, q.cursor.createdAt, q.cursor.createdAt, q.cursor.id);
   }
-  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  const whereSql = `WHERE ${where.join(" AND ")}`;
   params.push(q.limit);
 
   return db.all<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at,
+            st.read_at, st.saved_at, 0 AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -782,9 +847,10 @@ export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[]
   );
 }
 
+/** 收藏独立于关注与提醒偏好：取消关注后仍保留历史收藏，并标记公司已取消关注 */
 export function querySaved(db: IntelligenceDatabase, userId: string, limit: number, cursor: { saved_at: number; id: string } | null): FeedItemRow[] {
-  const params: SqlParam[] = [userId, userId, userId];
-  let where = "st.saved_at IS NOT NULL AND w.user_id = ?";
+  const params: SqlParam[] = [userId, userId];
+  let where = "st.saved_at IS NOT NULL";
   if (cursor) {
     where += " AND (st.saved_at < ? OR (st.saved_at = ? AND i.id < ?))";
     params.push(cursor.saved_at, cursor.saved_at, cursor.id);
@@ -792,13 +858,13 @@ export function querySaved(db: IntelligenceDatabase, userId: string, limit: numb
   params.push(limit);
   return db.all<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at,
+            st.read_at, st.saved_at, CASE WHEN w.user_id IS NULL THEN 1 ELSE 0 END AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
      FROM intelligence_items i
      JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     LEFT JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN entities e ON e.id = i.target_entity_id
      JOIN events ev ON ev.ku_id = i.event_id
      WHERE ${where}
@@ -808,28 +874,32 @@ export function querySaved(db: IntelligenceDatabase, userId: string, limit: numb
   );
 }
 
+/** 当前关注或已收藏的情报可查看证据；取消关注后收藏仍可完整查看 */
 export function getItemVisibleToUser(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow | null {
   return db.get<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at,
+            st.read_at, st.saved_at, CASE WHEN w.user_id IS NULL THEN 1 ELSE 0 END AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
      FROM intelligence_items i
-     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     LEFT JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN entities e ON e.id = i.target_entity_id
      JOIN events ev ON ev.ku_id = i.event_id
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE i.id = ?`,
+     WHERE i.id = ? AND (w.user_id IS NOT NULL OR st.saved_at IS NOT NULL)`,
     userId, userId, itemId,
   ) ?? null;
 }
 
-/** 某条情报所在事件的其余记录：同一事件 ID，或上游聚类 ID 相同；只返回该用户关注范围内的记录，按事件时间倒序 */
+/** 某条情报所在事件的其余记录：同一事件 ID，或上游聚类 ID 相同；只返回该用户关注范围内且提醒开关允许的记录，按事件时间倒序 */
 export function listSiblingRows(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow[] {
+  const params: SqlParam[] = [userId, itemId, userId, itemId];
+  const visibility: KindVisibility = listKindVisibility(db, userId);
+  const visibilitySql = kindVisibilitySql("i", visibility, params);
   return db.all<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at,
+            st.read_at, st.saved_at, 0 AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -840,9 +910,10 @@ export function listSiblingRows(db: IntelligenceDatabase, userId: string, itemId
      JOIN events origin ON origin.ku_id = (SELECT event_id FROM intelligence_items WHERE id = ?)
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
      WHERE i.id != ?
+       AND ${visibilitySql}
        AND (i.event_id = origin.ku_id OR (origin.cluster_id IS NOT NULL AND ev.cluster_id = origin.cluster_id))
      ORDER BY sort_at DESC, i.created_at DESC, i.id DESC`,
-    userId, itemId, userId, itemId,
+    ...params,
   );
 }
 
@@ -885,27 +956,31 @@ export function listPaths(db: IntelligenceDatabase, itemIds: string[]): Map<stri
   return map;
 }
 
-/** 未读数按"事件"计：同一事件的多条记录只算一条，与情报流卡片的归并方式一致 */
+/** 未读数按"事件"计：同一事件的多条记录只算一条，与情报流卡片的归并方式一致；被关闭提醒的公司不计入 */
 export function countUnread(db: IntelligenceDatabase, userId: string): number {
+  const params: SqlParam[] = [userId, userId];
+  const visibilitySql = kindVisibilitySql("i", listKindVisibility(db, userId), params);
   const row = db.get<{ n: number }>(
     `SELECT COUNT(DISTINCT ${FEED_GROUP_KEY}) AS n
      FROM intelligence_items i
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN events ev ON ev.ku_id = i.event_id
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD}`,
-    userId, userId,
+     WHERE ${FEED_UNREAD} AND ${visibilitySql}`,
+    ...params,
   );
   return row?.n ?? 0;
 }
 
 export function listUnreadItemIds(db: IntelligenceDatabase, userId: string): string[] {
+  const params: SqlParam[] = [userId, userId];
+  const visibilitySql = kindVisibilitySql("i", listKindVisibility(db, userId), params);
   return db.all<{ id: string }>(
     `SELECT i.id FROM intelligence_items i
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD}`,
-    userId, userId,
+     WHERE ${FEED_UNREAD} AND ${visibilitySql}`,
+    ...params,
   ).map((r) => r.id);
 }
 
@@ -930,7 +1005,10 @@ export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: s
     userId, itemId, now,
   );
   // 同一事件会为每家关注公司各生成一条情报，上游还会把同一件事收录成多条记录（同一 cluster_id）：
-  // 情报流把它们合并成一张卡片，读过卡片即整组已读，避免未读数虚高。只写 read_at，不动已有的收藏状态
+  // 情报流把它们合并成一张卡片，读过卡片即整组已读，避免未读数虚高。只写 read_at，不动已有的收藏状态；
+  // 被本人关闭提醒的公司对应记录不在当前情报流里，保持未读，重新开启后仍会提醒
+  const params: SqlParam[] = [userId, now, itemId, userId, itemId];
+  const visibilitySql = kindVisibilitySql("sibling", listKindVisibility(db, userId), params);
   db.run(
     `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at)
      SELECT ?, sibling.id, ?, NULL
@@ -940,10 +1018,11 @@ export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: s
      JOIN events sibling_event ON sibling_event.ku_id = sibling.event_id
      JOIN watchlists w ON w.entity_id = sibling.target_entity_id AND w.user_id = ?
      WHERE sibling.id != ?
+       AND ${visibilitySql}
        AND (sibling.event_id = origin.event_id
             OR (origin_event.cluster_id IS NOT NULL AND sibling_event.cluster_id = origin_event.cluster_id))
      ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
-    userId, now, itemId, userId, itemId,
+    ...params,
   );
 }
 

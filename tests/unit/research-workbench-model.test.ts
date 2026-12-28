@@ -5,10 +5,16 @@ import type { ExplorationSummary } from "../../web/src/types.ts";
 import {
   buildEvidenceIndex,
   buildResearchPaths,
+  composeSuggestedFollowUp,
+  createFindingFollowUpPrompt,
   createRelationFollowUpPrompt,
+  defaultPathSelection,
   findPathEdge,
   findPathNode,
   getInvestigationStatus,
+  suggestFindingQuestions,
+  suggestOverviewQuestions,
+  suggestRelationQuestions,
   type ResearchPath,
 } from "../../web/src/research/model.ts";
 
@@ -206,4 +212,74 @@ test("关系追问包含两端 KU、关系理由及事实与预测核验要求",
   assert.match(prompt, /因果推断与预测/);
   assert.match(prompt, /不要把选中关系视为已确认事实/);
   assert.doesNotMatch(prompt, /https?:\/\//);
+});
+
+test("每条发现推荐追问都保留发现与全部证据 KU，不覆盖成裸问题", () => {
+  const summary = legacySummary();
+  const finding: ExplorationSummary["findings"][number] = {
+    id: "finding-context",
+    category: "chain",
+    statement: "甲公司对乙公司的供应关系可能受到影响",
+    confidence: "medium",
+    evidence: ["ku-a", "ku-b"],
+    entities_involved: ["甲公司", "乙公司"],
+    relation_to_goal: "回答本次供应链风险问题",
+    discovered_at_step: 2,
+  };
+  const context = createFindingFollowUpPrompt(summary, finding);
+  for (const suggestion of suggestFindingQuestions()) {
+    const question = composeSuggestedFollowUp(context, suggestion);
+    assert.ok(question.endsWith(suggestion), "推荐问题本身仍在末尾");
+    assert.ok(question.includes(finding.statement), "保留当前选中的发现");
+    assert.ok(question.includes("ku-a") && question.includes("ku-b"), "保留发现的全部 KU ID");
+  }
+  for (const suggestion of suggestOverviewQuestions()) {
+    assert.equal(composeSuggestedFollowUp("", suggestion), suggestion, "没有发现或关系上下文时保持原问题");
+  }
+});
+
+test("每条关系推荐追问都保留关系路径、关系理由与两端 KU", () => {
+  const path = buildResearchPaths(sample)[0] as ResearchPath;
+  const edge = path.edges[0];
+  assert.ok(edge);
+  const context = createRelationFollowUpPrompt(sample, path, edge);
+  for (const suggestion of suggestRelationQuestions(path, edge)) {
+    const question = composeSuggestedFollowUp(context, suggestion);
+    assert.equal(question, `${context}\n\n${suggestion}`);
+    assert.ok(question.includes(path.nodes.find((node) => node.index === edge.from_idx)!.event.ku_id));
+    assert.ok(question.includes(path.nodes.find((node) => node.index === edge.to_idx)!.event.ku_id));
+    assert.ok(question.includes(edge.reasoning), "保留模型关系理由");
+    assert.ok(!question.endsWith(context), "推荐问题没有被上下文覆盖");
+  }
+  assert.equal(composeSuggestedFollowUp(context, context), context, "点击带上下文按钮时不重复拼接");
+});
+
+test("路径默认选中第一条有效边的真实 index，而不是过滤后仍写死 0", () => {
+  const summary = legacySummary();
+  summary.event_threads[0].relationships = [
+    { from_idx: 0, to_idx: 99, type: "temporal", reasoning: "首条无效，会被过滤" },
+    { from_idx: 1, to_idx: 0, type: "temporal", reasoning: "有效边保留原始 index 1" },
+  ];
+  const path = buildResearchPaths(summary)[0];
+  assert.equal(path.edges.length, 1);
+  assert.equal(path.edges[0].index, 1);
+  const edgeSelection = defaultPathSelection(0, path);
+  assert.deepEqual(edgeSelection, { type: "edge", pathIndex: 0, edgeIndex: 1 });
+  assert.equal(edgeSelection?.type === "edge" ? edgeSelection.edgeIndex : -1, 1);
+  assert.equal(findPathEdge(path, edgeSelection?.type === "edge" ? edgeSelection.edgeIndex : -1)?.reasoning, "有效边保留原始 index 1");
+
+  const nodeOnly = { ...path, edges: [] };
+  assert.deepEqual(defaultPathSelection(2, nodeOnly), { type: "node", pathIndex: 2, nodeIndex: nodeOnly.nodes[0].index });
+  assert.equal(defaultPathSelection(0, undefined), null);
+});
+
+test("证据面板只暴露一个追问动作，无回填回调时复制按钮不重复", () => {
+  const source = readFileSync(new URL("../../web/src/research/ResearchEvidencePanel.tsx", import.meta.url), "utf8");
+  assert.match(source, /setQuestion\(composeSuggestedFollowUp\(prompt, value\)\)/);
+  assert.match(source, /suggested\.map\(\(item\) =>[\s\S]*?onClick=\{\(\) => applySuggested\(item\)\}/);
+  const actionClassAt = source.lastIndexOf('className="research-button"');
+  const actions = source.slice(source.lastIndexOf("<button", actionClassAt));
+  assert.equal((actions.match(/<button\b/g) ?? []).length, 1, "主追问区只能渲染一个动作按钮");
+  assert.doesNotMatch(source, /复制问题/);
+  assert.match(source, /onFollowUp \? "回填到原会话" : copied \? "已复制" : "复制追问内容"/);
 });

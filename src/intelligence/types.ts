@@ -109,6 +109,8 @@ export interface IntelligenceItemRecord {
   created_at: number;
   read_at: number | null;
   saved_at: number | null;
+  /** 这条情报所属公司已被本人取消关注（仅可能出现在收藏与证据中） */
+  is_unwatched: boolean;
   paths: IntelligencePathRecord[];
 }
 

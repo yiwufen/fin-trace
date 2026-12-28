@@ -2,11 +2,14 @@ import { useMemo, useState, type Ref } from "react";
 import type { EvidenceRecord, ExplorationSummary } from "../types";
 import {
   buildEvidenceIndex,
+  composeSuggestedFollowUp,
   createFindingFollowUpPrompt,
   createRelationFollowUpPrompt,
   findPathEdge,
   findPathNode,
   formatEventDate,
+  suggestFindingQuestions,
+  suggestOverviewQuestions,
   suggestRelationQuestions,
   CONFIDENCE_LABELS,
   RELATION_LABELS,
@@ -59,18 +62,8 @@ export function ResearchEvidencePanel({
     : Array.isArray(path?.source_finding_ids) ? path.source_finding_ids : [];
   const suggested = useMemo(() => {
     if (path && edge) return suggestRelationQuestions(path, edge);
-    if (finding) {
-      return [
-        "这些证据中，哪些直接支持结论，哪些只是实体或时间上的关联？",
-        "有哪些相反证据会削弱这条发现？",
-        "结论中哪些是已发生事实，哪些是预测或推断？",
-      ];
-    }
-    return [
-      "本次调查最重要的证据缺口是什么？",
-      "哪些结论只是时序相邻，不能视为因果？",
-      "哪些实体或时间范围仍未覆盖？",
-    ];
+    if (finding) return suggestFindingQuestions();
+    return suggestOverviewQuestions();
   }, [path, edge, finding]);
   const prompt = edge && path
     ? createRelationFollowUpPrompt(summary, path, edge)
@@ -79,7 +72,8 @@ export function ResearchEvidencePanel({
       : "";
 
   function applySuggested(value: string) {
-    setQuestion(value);
+    // 推荐追问只提供问题本身，回填时补上当前选中发现/关系的完整上下文（含 KU ID）
+    setQuestion(composeSuggestedFollowUp(prompt, value));
     setTab("assistant");
   }
 
@@ -226,13 +220,8 @@ export function ResearchEvidencePanel({
             disabled={!question.trim()}
             onClick={() => onFollowUp ? onFollowUp(question.trim()) : copyQuestion()}
           >
-            {onFollowUp ? "回填到原会话" : "复制追问内容"}
+            {onFollowUp ? "回填到原会话" : copied ? "已复制" : "复制追问内容"}
           </button>
-          {!onFollowUp && (
-            <button className="research-button research-button-secondary" disabled={!question.trim()} onClick={copyQuestion}>
-              {copied ? "已复制" : "复制问题"}
-            </button>
-          )}
         </div>
       )}
     </aside>

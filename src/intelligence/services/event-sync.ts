@@ -5,13 +5,14 @@ import type { IntelligenceDatabase } from "../db/database.js";
 import {
   getSyncState, listEventsForEntity, listNewEventIdsForEntity,
   lowerWatchBaselinesToSyncStart, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
-  nowIso, type ItemUpsert,
+  listWatchPreferences, nowIso, type ItemUpsert,
 } from "../db/repositories.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
 import { normalizeKgPayload, type NormalizedUnit } from "../kg/normalize.js";
 import { participantMatchesEntity, resolveParticipant } from "../kg/entity-resolver.js";
 import type { EntityRecord, SyncStatusKind } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
+import { needsDirectSync } from "./watchlist.js";
 
 const DAY_MS = 86_400_000;
 const WEEK_MS = 7 * DAY_MS;
@@ -43,6 +44,8 @@ export interface SyncOutcome {
   error?: string;
   /** 建议的下一次运行时间：失败或有未查完的区间时是退避重试，否则是常规周期 */
   nextRunAt: number;
+  /** 所有关注者都关闭了需要的提醒，本次同步未写入或调用 KG */
+  skippedByPreference?: boolean;
 }
 
 interface Window {
@@ -245,10 +248,28 @@ function previousCoverageFrom(state: { coverage_from: string | null } | null, st
 
 /** 直接事件同步。返回结果不抛异常；失败时保留旧数据并记录限制 */
 export async function syncDirectEntity(
-  deps: SyncDeps, entity: EntityRecord, options: { initial?: boolean; createDirectItems?: boolean } = {},
+  deps: SyncDeps,
+  entity: EntityRecord,
+  options: { initial?: boolean; createDirectItems?: boolean; respectWatchPreferences?: boolean } = {},
 ): Promise<SyncOutcome> {
   const now = deps.now?.() ?? Date.now();
   const config = deps.config;
+  // 内部同步关联公司事件（createDirectItems=false）不是投递给关注者，必须绕过个人提醒偏好。
+  if (options.respectWatchPreferences !== false) {
+    const preferences = listWatchPreferences(deps.db, entity.id).map((pref) => pref.settings);
+    if (preferences.length > 0 && !needsDirectSync(preferences, config)) {
+      return {
+        status: "empty",
+        newEvents: 0,
+        newItems: 0,
+        calls: 0,
+        truncated: false,
+        limitations: ["直接与间接提醒均已关闭，本次同步已跳过"],
+        nextRunAt: now + config.sync.direct_interval_hours * 3_600_000,
+        skippedByPreference: true,
+      };
+    }
+  }
   const previous = getSyncState(deps.db, entity.id);
   const isInitial = options.initial ?? (!previous || !previous.last_success_at);
   // 跨过自然周后的第一次例行同步扩大回查范围，补上迟到的旧事件（上游常在事件发生数日后才收录）

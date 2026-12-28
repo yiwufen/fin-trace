@@ -20,7 +20,27 @@ export interface WatchResult {
   created?: boolean;
 }
 
-const DEFAULT_SETTINGS: WatchSettings = { notify_direct: true, notify_indirect: false };
+const DEFAULT_SETTINGS: WatchSettings = { notify_direct: true, notify_indirect: true };
+
+/**
+ * 某家公司是否还需要直接事件同步。间接提醒也依赖直接同步缓存关联事件和发现关系，
+ * 因此开启间接提醒时即使关闭直接提醒，仍需要运行事件同步。
+ */
+export function needsDirectSync(
+  preferences: readonly WatchSettings[],
+  config: Pick<IntelligenceConfig, "indirect_enabled">,
+): boolean {
+  return preferences.some((pref) => pref.notify_direct
+    || (config.indirect_enabled && pref.notify_indirect));
+}
+
+/** 某家公司是否还需要关系发现与间接提醒同步。 */
+export function needsRelationSync(
+  preferences: readonly WatchSettings[],
+  config: Pick<IntelligenceConfig, "indirect_enabled">,
+): boolean {
+  return config.indirect_enabled && preferences.some((pref) => pref.notify_indirect);
+}
 
 function toEntry(row: ReturnType<typeof listWatches>[number]): WatchlistEntry {
   return {
