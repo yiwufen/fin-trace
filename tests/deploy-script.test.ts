@@ -146,7 +146,7 @@ function linesContaining(text: string, fragment: string): string[] {
   return text.split(/\r?\n/).filter((line) => line.includes(fragment));
 }
 
-await test("工作流只构建一次，扫描解包布局并推送同一归档", () => {
+await test("工作流只构建一次，扫描解包布局并推送同一归档（pull-only，不走 SSH 推部署）", () => {
   const workflow = readFileSync(join(ROOT, ".github", "workflows", "deploy.yml"), "utf8");
   assert.equal((workflow.match(/uses: docker\/build-push-action@/g) ?? []).length, 1);
   assert.ok(!workflow.includes("push: true"));
@@ -156,7 +156,13 @@ await test("工作流只构建一次，扫描解包布局并推送同一归档",
   assert.ok(workflow.includes('test -s "$OCI_LAYOUT/index.json"'));
   assert.ok(workflow.includes("skopeo copy --all --preserve-digests --digestfile"));
   assert.ok(workflow.includes("digest: ${{ steps.publish.outputs.digest }}"));
-  assert.ok(workflow.includes('bash scripts/deploy.sh --tag "${TAG}" --digest "${DIGEST}"'));
+  assert.ok(workflow.includes("bash scripts/deploy.sh --tag ${TAG} --digest ${DIGEST}"));
+  assert.ok(!workflow.includes("appleboy/ssh-action"), "pull-only 模式下 Release 不应再 SSH 推部署");
+  assert.ok(!workflow.includes("secrets.SSH_HOST"), "pull-only 模式下 Release 不应依赖 SSH_HOST");
+  assert.ok(
+    !existsSync(join(ROOT, ".github", "workflows", "rollback.yml")),
+    "SSH 回滚工作流已下线，回滚改为在个人主机本地执行 scripts/deploy.sh --rollback",
+  );
 });
 
 await test("CI 使用与 Release 相同的 OCI 归档解包扫描路径", () => {
@@ -166,32 +172,14 @@ await test("CI 使用与 Release 相同的 OCI 归档解包扫描路径", () => 
   assert.equal((workflow.match(/input: \$\{\{ env\.OCI_LAYOUT \}\}/g) ?? []).length, 1);
 });
 
-await test("Release 与 Rollback 共用生产并发组并传递 digest", () => {
-  const release = readFileSync(join(ROOT, ".github", "workflows", "deploy.yml"), "utf8");
-  const rollback = readFileSync(join(ROOT, ".github", "workflows", "rollback.yml"), "utf8");
-  assert.ok(release.includes("group: production-deploy"));
-  assert.ok(rollback.includes("group: production-deploy"));
-  assert.ok(rollback.includes("docker buildx imagetools inspect"));
-  assert.ok(rollback.includes('--tag "${TAG}" --digest "${DIGEST}" --rollback'));
-});
-
-await test("发布与回滚的 ssh 超时覆盖脚本内最坏拉取耗时", () => {
-  for (const file of ["deploy.yml", "rollback.yml"]) {
-    const workflow = readFileSync(join(ROOT, ".github", "workflows", file), "utf8");
-    assert.ok(/\bcommand_timeout: 40m/.test(workflow), `${file} command_timeout 须覆盖 3 次拉取加 up --wait`);
-    assert.ok(/timeout-minutes: 45/.test(workflow), `${file} job 超时须大于 command_timeout`);
-  }
-});
-await test("发布与回滚在调用部署脚本前始终同步 main", () => {
-  for (const file of ["deploy.yml", "rollback.yml"]) {
-    const workflow = readFileSync(join(ROOT, ".github", "workflows", file), "utf8");
-    assert.ok(
-      /cd ~\/fin-trace\s+git pull --ff-only origin main\s+bash scripts\/deploy\.sh/.test(workflow),
-      `${file} 必须先同步 main，再调用部署脚本`,
-    );
-    assert.ok(!workflow.includes("bootstrap:"), `${file} 不应按脚本是否存在决定是否同步`);
-    assert.ok(!workflow.includes("if [ ! -f scripts/deploy.sh ]"), `${file} 不应保留条件 bootstrap`);
-  }
+await test("docker-compose.yml 镜像名拼写正确并支持通过 .env 覆盖入口网络", () => {
+  const compose = readFileSync(join(ROOT, "docker-compose.yml"), "utf8");
+  assert.ok(
+    compose.includes("${IMAGE_REFERENCE:-ghcr.io/yiwufen/fin-trace:${IMAGE_TAG:-latest}}"),
+    "镜像回退地址应为 ghcr.io/yiwufen/fin-trace",
+  );
+  assert.ok(compose.includes("name: ${INGRESS_NETWORK:-edge-net}"), "应支持通过 INGRESS_NETWORK 覆盖外部网络名");
+  assert.ok(compose.includes("BASE_URL=${BASE_URL:-https://fin.yiyiyiwufeng.cn}"), "应支持通过 BASE_URL 覆盖外网地址");
 });
 
 await test("正常发布按 digest 拉取并使用目标 tag 的配置", () => {

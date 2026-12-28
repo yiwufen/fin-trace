@@ -3,39 +3,39 @@
 ## 架构
 
 ```
-GitHub Actions (美国)                         百度服务器 (北京)
-┌───────────────────────────────┐            ┌──────────────────────────────┐
-│ 验证: push main / PR           │            │ 运行（edge 入口层 + 应用）     │
-│  typecheck + 单元测试          │            │                              │
-│  docker build + Trivy 扫描     │            │  edge-caddy (~/edge/)        │
-│                               │            │    │ edge-net: fin-trace:3001  │
-│ 发布: push tag vX.Y.Z          │    SSH     │    ▼                         │
-│  tag-on-main 校验              │──触发──→   │  fin-trace (:3001)           │
-│  typecheck + 单元测试          │            │    ├─ /api/health            │
-│  单次构建 OCI 归档             │            │    └─ data/ (volume)         │
-│  Trivy CRITICAL 扫描(阻断)     │            │                              │
-│  Skopeo 保留 digest 推送       │            │  edge-cloudflared            │
-│  bash scripts/deploy.sh        │            │    └─ Cloudflare Tunnel      │
-│    目标 tag 配置快照            │            │                              │
-│    digest pull→健康检查         │            │ 镜像: GHCR public             │
-└───────────────────────────────┘            └──────────────────────────────┘
+GitHub Actions (发布构建)                     个人主机（与 news 同机，NAT 后无公网 SSH）
+┌───────────────────────────────┐            ┌───────────────────────────────────────┐
+│ 验证: push main / PR           │            │ 每日定时拉取（或随时手动触发）          │
+│  typecheck + 单元测试          │            │  host-auto-updater.timer (03:30)      │
+│  docker build + Trivy 扫描     │            │    └→ host_updater.py (通用更新器)     │
+│                               │   GHCR     │        ├─ 查 origin/main 最新 vX.Y.Z  │
+│ 发布: push tag vX.Y.Z          │──拉取──→   │        ├─ HEAD 校验镜像已发布并取 digest│
+│  tag-on-main 校验              │  (Pull)    │        └─ bash scripts/deploy.sh      │
+│  typecheck + 单元测试          │            │            ├─ 目标 tag 配置快照       │
+│  单次构建 OCI 归档             │            │            ├─ digest pull → 健康检查  │
+│  Trivy CRITICAL 扫描(阻断)     │            │            └─ 失败自动回滚            │
+│  Skopeo 保留 digest 推送       │            │                                       │
+│  输出 tag + digest 发布摘要    │            │ 运行: fin-trace (:3001, 127.0.0.1)     │
+└───────────────────────────────┘            │   ├─ /api/health  └─ data/ (volume)   │
+                                             └───────────────────────────────────────┘
 ```
 
-**核心原则**：build once, deploy many —— 镜像只在 CI 构建一次，扫描与推送使用同一个 OCI 归档，服务器按 digest 拉取运行。**打 tag 即发布**。
+**核心原则**：build once, deploy many —— 镜像只在 CI 构建一次，扫描与推送使用同一个 OCI 归档，个人主机按 digest 拉取运行。**打 tag 发布镜像，主机每日定时拉取生效（也可随时一键立即拉取）**。
 
-- 镜像：`ghcr.io/yiwufen/fin-trace@sha256:...`（`:vX.Y.Z` 与 `:latest` 指向同一 digest；GHCR package 为 public，服务器匿名拉取；带 provenance + SBOM；Trivy 扫描归档解包出的 OCI layout 通过后才推送）
-- 服务器 dockerd 走代理（`127.0.0.1:7890`）拉取 ghcr.io
-- **tag 必须打在 main 分支的提交上**（`deploy.yml` 校验 tag commit 是 main 祖先；服务器 `git pull origin main` 只同步部署工具，Compose 配置取目标 tag 的提交快照）
+- 镜像：`ghcr.io/yiwufen/fin-trace@sha256:...`（`:vX.Y.Z` 与 `:latest` 指向同一 digest；GHCR package 为 public，主机匿名拉取；带 provenance + SBOM；Trivy 扫描归档解包出的 OCI layout 通过后才推送）
+- **CI 不再 SSH 推部署**：原百度云服务器（`182.61.1.77`）已停用，个人主机位于 NAT 后无公网 SSH 入口，改为由主机侧通用更新器（见 `news` 仓库 `deploy/updater/`）统一拉取 `fin-trace` 与 `news`
+- **tag 必须打在 main 分支的提交上**（`deploy.yml` 与 `host_updater.py` 均校验 tag commit 是 main 祖先；主机 `git pull origin main` 只同步部署脚本，Compose 配置取目标 tag 的提交快照）
 - 版本号 `vX.Y.Z`：X 破坏性变更、Y 功能、Z 修复
-- 入口层：Caddy 与 Cloudflare Tunnel 属于独立的 `edge` 项目（`~/edge/`，容器 `edge-caddy` / `edge-cloudflared`），通过 external 网络 `edge-net` 反代 `fin-trace:3001`。fin-trace 只使用 `edge-net`。
+- 入口网络：`docker-compose.yml` 通过外部网络 `INGRESS_NETWORK`（默认 `edge-net`，可在主机 `.env` 覆盖，例如与 `news` 同网络时设为 `knowledge-net`）接入反代/入口层；端口只绑 `127.0.0.1:3001`
 
 ## CI/CD 流水线
 
 | Workflow | 触发 | 作用 |
 |----------|------|------|
 | `ci.yml` | push main / PR | 质量门禁：`npm ci` → typecheck → 单元测试 → buildx OCI 构建 → 解包 OCI layout → Trivy 扫描（应用依赖 CRITICAL 阻断，与发布同一规则；不推送） |
-| `deploy.yml` | push tag `vX.Y.Z` | 发布：tag-on-main + 版本一致性校验 → 测试 → 单次构建 OCI 归档 → Trivy 扫描（应用依赖阻断 / OS 报告）→ Skopeo 保留 digest 推送同一归档（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ SSH 按 digest 部署 → 健康检查/自动回滚 |
-| `rollback.yml` | 手动 `workflow_dispatch` | 解析旧 tag 的 digest，连同该 tag 的配置快照重新部署（不构建、不扫描）；与 Release 共用 `production-deploy` 并发组 |
+| `deploy.yml` | push tag `vX.Y.Z` | 发布（pull-only）：tag-on-main + 版本一致性校验 → 测试 → 单次构建 OCI 归档 → Trivy 扫描（应用依赖阻断 / OS 报告）→ Skopeo 保留 digest 推送同一归档（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ 输出带 digest 与立即拉取命令的 Job Summary |
+
+> 原 `rollback.yml`（SSH 触发百度云回滚）已随百度云下线移除；回滚改为在个人主机本地执行 `scripts/deploy.sh --rollback`（见下方「回滚」节）。
 
 发布质量门禁：
 
@@ -49,74 +49,78 @@ GitHub Actions (美国)                         百度服务器 (北京)
 ### 配置快照与版本记录
 
 - Release 只构建一个 OCI 归档，Trivy 扫描该归档解包出的 OCI layout，Skopeo 推送原归档。`SOURCE_DATE_EPOCH` 用于稳定构建时间戳，扫描与发布的一致性由 digest 校验保证。
-- 服务器通过 `git archive` 把目标 tag 的已提交内容导出到 `.deploy/releases/<commit>/`，Compose 使用 `--project-directory ~/fin-trace`，因此 `data/` 与 `config.json` 仍来自部署目录，不混入 tag 外文件。
-- `.env` 保存 `IMAGE_TAG` 与 `IMAGE_REFERENCE`。新 Compose 按 `IMAGE_REFERENCE` 拉取；回滚旧 tag 时仍使用旧 Compose，并通过 `IMAGE_TAG=vX.Y.Z@sha256:...` 固定 digest。
-- Release 与 Rollback 的 GitHub Actions 并发组均为 `production-deploy`。服务器手工操作仍应避免与工作流同时执行。
+- 主机通过 `git archive` 把目标 tag 的已提交内容导出到 `.deploy/releases/<commit>/`，Compose 使用 `--project-directory ~/fin-trace`，因此 `data/`、`config.json` 与 `.env` 仍来自部署目录，不混入 tag 外文件。
+- `.env` 保存 `IMAGE_TAG`、`IMAGE_REFERENCE` 以及主机级覆盖变量（如 `INGRESS_NETWORK`、`BASE_URL`、`FIN_TRACE_UID`、`FIN_TRACE_GID`）；`scripts/deploy.sh` 写入版本记录时会自动保留其余自定义键。
 
-## 初次部署
+## 迁移到个人主机（初次部署）
 
-> 本节为一次性迁移 / 全新服务器初始化指南，**已于 2026-08-16 全部执行完毕**（v1.0.0 上线）；日常操作见下方"日常发布"。勿无脑重跑 §1——下方 drop-in 是覆盖写，会抹掉服务器现有 `NO_PROXY` 中的 `baidubce.com` 项。
+### 1. 准备目录与配置
 
-### 1. 服务器一次性配置
-
-dockerd 代理（拉取 ghcr.io 用）+ 下线旧本地 registry。
-
-本服务器现状（2026-08-15 已配）：`/etc/systemd/system/docker.service.d/http-proxy.conf` 已存在且生效，`NO_PROXY=localhost,127.0.0.1,baidubce.com`——代理部分**无需执行**；下方片段仅用于全新服务器：
+在个人主机（与 `news` 同机）上克隆仓库并准备数据与配置：
 
 ```bash
-ssh deployer@182.61.1.77
-
-# dockerd 代理（仅全新服务器需要；本服务器已配置，勿覆盖）
-sudo mkdir -p /etc/systemd/system/docker.service.d
-sudo tee /etc/systemd/system/docker.service.d/proxy.conf > /dev/null <<'EOF'
-[Service]
-Environment="HTTP_PROXY=http://127.0.0.1:7890"
-Environment="HTTPS_PROXY=http://127.0.0.1:7890"
-Environment="NO_PROXY=localhost,127.0.0.1"
-EOF
-sudo systemctl daemon-reload
-sudo systemctl restart docker   # ⚠ 所有容器短暂中断，选低峰执行
-
-# 下线本地 registry（镜像分发已迁移 GHCR；已执行）
-# git 走代理（服务器无法直连 GitHub）
-export http_proxy=http://127.0.0.1:7890
-export https_proxy=http://127.0.0.1:7890
-export no_proxy=localhost,127.0.0.1
+git clone https://github.com/yiwufen/fin-trace.git ~/fin-trace
 cd ~/fin-trace
-git pull origin main
-docker rm -f fin-trace-registry
-# registry-data/ registry-auth/ 目录暂保留，确认稳定后可手动清理
+
+# 1. 恢复备份的 data/ 与 config.json（或首次初始化）
+mkdir -p data
+cp config.example.json config.json
+# 编辑 config.json：填入 LLM API key；若与 news 同处一个 Docker 网络，
+# 可将 mcp.servers.knowledge-graph.url 指向内网 http://knowledge-mcp:8000/mcp
+
+# 2. 确认 data/ 权限与容器运行 UID 一致（默认 1000:1000）
+id -u && id -g
+# 若主机用户非 1000:1000，可在 .env 中写入 FIN_TRACE_UID / FIN_TRACE_GID
+
+# 3. 按主机实际入口网络写入 .env（不入 git，更新脚本会自动保留这些键）
+cat >> .env <<'EOF'
+INGRESS_NETWORK=knowledge-net
+# BASE_URL=https://fin.yiyiyiwufeng.cn
+EOF
 ```
 
-### 2. GitHub Secrets
+> 确保 `.env` 中配置的外部网络已存在（例如 `docker network inspect knowledge-net`），且入口层已配好 `fin-trace:3001` 路由。
 
-仓库 **Settings → Secrets and variables → Actions**：
-
-| Secret | 值 |
-|--------|-----|
-| `SSH_HOST` | `182.61.1.77` |
-| `SSH_USER` | `deployer` |
-| `SSH_PRIVATE_KEY` | CI 专用密钥对的私钥内容（`ssh-keygen -t ed25519 -C "fin-trace-ci"` 生成，公钥在服务器 `~/.ssh/authorized_keys`） |
-
-GHCR 推送用 `GITHUB_TOKEN`（workflow 内置 `packages: write`），无需配置。**删除** 旧的 `REGISTRY_USER` / `REGISTRY_PASSWORD`。
-
-### 3. 启动服务（首次）
+### 2. 首次拉起服务
 
 ```bash
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose up -d'
+cd ~/fin-trace
+# 使用通用更新器拉取最新已发布 tag 并完成首次部署（推荐）：
+python3 ~/knowledge/repo/deploy/updater/host_updater.py \
+  --config ~/ops/updater-apps.json \
+  --app fin-trace
+
+# 或手工指定已发布 tag 与 digest：
+# bash scripts/deploy.sh --tag v3.0.2 --digest sha256:...
 ```
 
-首次启动需在首个 release tag 推送之后执行（此前 GHCR 上尚无 latest 镜像）；存量服务器迁移无需此步。
+### 3. 启用每日定时自动更新
+
+通用更新器与 systemd 单元维护在 `news` 仓库的 `deploy/updater/`（统一纳管 `fin-trace` 与 `news`，完整安装步骤见该目录 `README.md`）：
+
+```bash
+mkdir -p ~/ops
+cp ~/knowledge/repo/deploy/updater/apps.example.json ~/ops/updater-apps.json
+# 按本机实际路径核对 updater-apps.json 中的 fin-trace / news 条目
+python3 ~/knowledge/repo/deploy/updater/host_updater.py --config ~/ops/updater-apps.json --dry-run
+
+sudo cp ~/knowledge/repo/deploy/updater/host-auto-updater.service /etc/systemd/system/
+sudo cp ~/knowledge/repo/deploy/updater/host-auto-updater.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now host-auto-updater.timer
+```
 
 ### 4. 获取 admin_token
 
 首次启动自动生成，写入 `data/settings.json`（不打印到日志）：
 
 ```bash
-ssh deployer@182.61.1.77 'grep admin_token ~/fin-trace/data/settings.json'
+grep admin_token ~/fin-trace/data/settings.json
 ```
 
-浏览器访问 `https://fin.yiyiyiwufeng.cn/admin`，输入令牌登录管理后台。
+### 5. 清理旧 GitHub Secrets（可选）
+
+原百度云的 `SSH_HOST` / `SSH_USER` / `SSH_PRIVATE_KEY` Secrets 已不再被任何 workflow 引用，可在仓库 **Settings → Secrets and variables → Actions** 中清理。GHCR 推送使用内置 `GITHUB_TOKEN`。
 
 ## 日常发布
 
@@ -125,35 +129,47 @@ ssh deployer@182.61.1.77 'grep admin_token ~/fin-trace/data/settings.json'
 ```bash
 # 1. 改动在 feature 分支提交；发布前在同一 PR 执行 npm version X.Y.Z --no-git-tag-version
 #    （deploy.yml 要求 tag 与 package.json version 一致）→ PR 合并进 main
-# 2. 同步本地 main，打 tag 触发部署
+# 2. 同步本地 main，打 tag 触发镜像构建与发布
 git checkout main && git pull origin main
 git tag vX.Y.Z main && git push origin vX.Y.Z
 ```
 
-CI 自动完成：
+发布与生效分为两段：
 
-1. 校验 tag commit 在 main 上，且 `vX.Y.Z` 与 `package.json` 的 `version` 一致（否则立即失败）
-2. typecheck + 单元测试
-3. buildx 单次构建带 provenance/SBOM 的 OCI 归档 → 解包为 OCI layout 后由 Trivy 扫描（应用依赖 CRITICAL 且已有修复才阻断；OS 包仅报告）
-4. 扫描通过后用 Skopeo 保留 digest 推送同一归档到 GHCR（`:vX.Y.Z` + `:latest`，附 provenance/SBOM）
-5. SSH 服务器先执行 `git pull --ff-only origin main` 同步部署工具，再调用 `bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...`；Release 与 Rollback 都在调用脚本前同步，避免旧脚本不识别新参数
-6. 部署脚本：预检 → `git pull --ff-only` 同步工具 → 生成目标 tag 配置快照 → 按 digest 拉取（失败自动重试，最多 3 次）并校验 Compose → 原子写 `.env` → `up -d --wait` → `/api/health` → 校验运行镜像 ID
-7. 切换后失败：自动回滚到部署前的 digest 与 Compose 配置快照（仅当旧 tag 也是 `vX.Y.Z`）；配置校验失败发生在写 `.env` 之前，不会留下错误版本记录
+1. **GitHub Actions（自动）**：校验 tag 在 main 且与 `package.json` 版本一致 → typecheck + 单元测试 → 单次构建 OCI 归档 → Trivy 扫描 → Skopeo `--preserve-digests` 推送 `:vX.Y.Z` 与 `:latest` 到 GHCR。
+2. **个人主机（自动定时 / 随时手动）**：
+   - 默认每天 `03:30`（± 10 分钟）由 `host-auto-updater.timer` 触发 `host_updater.py` 检查新 tag、探测 GHCR 拿到精确 `sha256` digest，并调用 `bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...`（未通过 Trivy 扫描或尚在构建的 tag 会自动跳过）。
+   - 如需立即生效，在个人主机执行：
+     ```bash
+     python3 ~/knowledge/repo/deploy/updater/host_updater.py \
+       --config ~/ops/updater-apps.json \
+       --app fin-trace
+     ```
+     或直接复制 GitHub Actions Job Summary 中输出的 `scripts/deploy.sh --tag ... --digest ...` 命令执行。
 
-**Trivy 阻断处理**：日志会列出包名 / CVE / 修复版本。在分支执行 `npm audit fix`（或升级对应依赖）→ `npm audit --omit=dev` 清零 → PR 合并（CI 用同一规则扫描）→ `npm version` 升版 → 打**新** tag。已推送的 tag 不要复用或强推；2026-12-21 之前发布的镜像是在推送后才扫描，`v1.2.2` 是唯一一个带已知 CRITICAL 进入 GHCR 的版本（未部署），可删除。
+**Trivy 阻断处理**：日志会列出包名 / CVE / 修复版本。在分支执行 `npm audit fix`（或升级对应依赖）→ `npm audit --omit=dev` 清零 → PR 合并（CI 用同一规则扫描）→ `npm version` 升版 → 打**新** tag。已推送的 tag 不要复用或强推；被阻断的 tag 不会进入 GHCR，主机更新器也会自动跳过它。
 
 注意 Trivy 扫描的是**整个镜像**：基础镜像自带的 npm/corepack 捆绑依赖也会计入 `library` 类型，且它们只能等 Node 官方发新版才能修复。本仓库因此在运行时镜像中移除了 npm/corepack（见 `Dockerfile`）；若将来再出现来自 `/usr/local/lib/node_modules/` 的阻断，优先移除或升级基础镜像，而不是加 ignore。
 
-**package 可见性**：公开仓库经 Actions 推送的 GHCR package **自动 public**（2026-08-16 v1.0.0 首发实测），服务器匿名拉取，无需手动设置。仅当仓库转为私有后，才需在 GitHub UI 将 package 保持 public（或给服务器配置 ghcr 登录）。
+**package 可见性**：公开仓库经 Actions 推送的 GHCR package **自动 public**，主机匿名拉取，无需手动设置。仅当仓库转为私有后，才需在 GitHub UI 将 package 保持 public（或给主机配置 `docker login ghcr.io`）。
 
 ## 回滚
 
-优先使用 GitHub Actions 的 **Rollback** workflow（`rollback.yml`）：填入旧 tag（如 `v1.2.0`）即可，不重新构建。
-
-手动回滚（等价）：
+在个人主机本地执行（不重新构建，使用目标 tag 的 Compose 配置快照并自动解析 digest）：
 
 ```bash
-ssh deployer@182.61.1.77 'cd ~/fin-trace && bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:... --rollback'
+cd ~/fin-trace
+# 1. 先创建冻结标记，防止次日 03:30 定时更新把版本自动升回故障版
+touch ~/fin-trace/.deploy-hold
+
+# 2. 回滚到已知可用版本
+bash scripts/deploy.sh --tag vX.Y.Z --rollback
+```
+
+修复问题并发布新版本后，删除冻结标记恢复自动更新：
+
+```bash
+rm -f ~/fin-trace/.deploy-hold
 ```
 
 - `--rollback` 表示人工回滚：使用目标 tag 的配置快照，仍执行 digest 拉取、健康检查与镜像 ID 校验；失败时不再自动重启上一版，但会恢复部署前的 `.env`，避免版本记录指向未确认版本。
@@ -164,24 +180,21 @@ ssh deployer@182.61.1.77 'cd ~/fin-trace && bash scripts/deploy.sh --tag vX.Y.Z 
 
 ```bash
 # 应用容器状态 / 日志 / 重启
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose ps'
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose logs -f fin-trace'
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose restart fin-trace'
+cd ~/fin-trace && docker compose ps
+cd ~/fin-trace && docker compose logs -f fin-trace
+cd ~/fin-trace && docker compose restart fin-trace
 
-# 当前运行版本
-ssh deployer@182.61.1.77 'cat ~/fin-trace/.env'
-ssh deployer@182.61.1.77 'curl -fsS http://127.0.0.1:3001/api/health'
+# 当前运行版本与健康检查
+cat ~/fin-trace/.env
+curl -fsS http://127.0.0.1:3001/api/health
 
-# 入口层（Caddy 属 edge 项目）
-ssh deployer@182.61.1.77 'docker logs edge-caddy'
-ssh deployer@182.61.1.77 'docker logs edge-cloudflared'
-ssh deployer@182.61.1.77 'docker restart edge-caddy'   # 应用 Caddyfile 变更
-ssh deployer@182.61.1.77 'docker network inspect edge-net'
+# 通用更新器状态与日志
+systemctl list-timers host-auto-updater.timer
+journalctl -u host-auto-updater.service -n 100 --no-pager
+sudo systemctl start host-auto-updater.service   # 手动立即巡检全部应用
 ```
 
-`docker network inspect edge-net` 应看到 `fin-trace` / `lura-web` / `edge-caddy` / `edge-cloudflared` 四个成员。
-
-**端口**：compose 只把 3001 绑到 `127.0.0.1`，公网流量一律经 `edge-caddy`（Cloudflare Tunnel）进入；不要改回 `0.0.0.0:3001`。
+**端口**：compose 只把 3001 绑到 `127.0.0.1`，公网流量一律经入口反代进入；不要改回 `0.0.0.0:3001`。
 
 ## 生产加固
 
@@ -199,64 +212,63 @@ ssh deployer@182.61.1.77 'docker network inspect edge-net'
 ## 数据备份
 
 ```bash
-ssh deployer@182.61.1.77 'tar czf - ~/fin-trace/data' > fin-trace-data-backup-$(date +%F).tar.gz
+tar czf fin-trace-data-backup-$(date +%F).tar.gz -C ~/fin-trace data
 ```
 
 `data/` 自 V3.0 起含 SQLite 数据库 `intelligence.db`（WAL 模式，运行时旁边会有 `-wal` / `-shm` 文件），保存关注的公司、事件缓存、情报、已读与收藏。上面的命令会把整个目录一起打包，但服务运行中打包不保证数据库快照一致。发版或回退前需要可恢复的一致备份时，先停服务再打包，打完立即启动：
 
 ```bash
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose stop fin-trace && tar czf - data > /tmp/fin-trace-data.tgz; docker compose start fin-trace; cat /tmp/fin-trace-data.tgz; rm -f /tmp/fin-trace-data.tgz' > fin-trace-data-backup-$(date +%F).tar.gz
+cd ~/fin-trace && docker compose stop fin-trace && tar czf ~/fin-trace-data-backup-$(date +%F).tar.gz data; docker compose start fin-trace
 ```
 
 ## 环境参考
 
 | 项目 | 值 |
 |------|-----|
-| 服务器 | 182.61.1.77 (百度云, 3.8 GB) |
-| 用户 | deployer (uid 1000) |
-| 代理 | 127.0.0.1:7890（dockerd systemd drop-in） |
-| 项目路径 | ~/fin-trace/（compose/配置载体，不再构建） |
-| 镜像 | ghcr.io/yiwufen/fin-trace（public，provenance/SBOM） |
-| 入口层 | ~/edge/（edge-caddy / edge-cloudflared，external 网络 edge-net） |
-| 域名 | https://fin.yiyiyiwufeng.cn（Caddy → fin-trace:3001） |
-| Admin token | 见服务器 `~/fin-trace/data/settings.json`（**不要写入文档/git**） |
+| 主机 | 个人主机（与 `news` 同机，NAT 后无公网 SSH） |
+| 用户 | 默认 `deployer`（uid 1000；若主机用户不同，在 `.env` 中通过 `FIN_TRACE_UID`/`FIN_TRACE_GID` 覆盖） |
+| 项目路径 | `~/fin-trace/`（compose/配置载体，不再构建） |
+| 镜像 | `ghcr.io/yiwufen/fin-trace`（public，provenance/SBOM） |
+| 入口网络 | `docker-compose.yml` 通过 `.env` 的 `INGRESS_NETWORK` 接入（默认 `edge-net`，可按主机入口层改为 `knowledge-net` 等） |
+| 自动更新 | `news/deploy/updater/host_updater.py` + `host-auto-updater.timer`（每日 03:30 定时拉取，支持随时手动触发） |
+| Admin token | 见主机 `~/fin-trace/data/settings.json`（**不要写入文档/git**） |
 
 ## Web 前端与账户系统
 
 - **无独立前端服务**：镜像构建已包含 web 前端（Dockerfile 多阶段构建中执行 `npm run build -w web`），由同一容器托管
 - **账户注册需邀请码**：邀请码在管理后台（`/admin`）维护，存于 `data/settings.json` 的 `web.invite_codes`
 - **用户数据**：`data/users.json`；备份 `data/` 目录即覆盖会话、设置（admin_token/邀请码）、分享令牌、用户与情报数据库 `data/intelligence.db`
-- **健康检查**：容器 HEALTHCHECK + CI 部署脚本均使用 `/api/health`（旧镜像回退 `/`）
+- **健康检查**：容器 HEALTHCHECK + 部署脚本均使用 `/api/health`（旧镜像回退 `/`）
 - **Service Worker 更新**：注册 URL 为 `/sw.js?v=<package.json version>`，每个版本都是全新的缓存 key，浏览器与 CDN 边缘都必然回源拿最新 `sw.js`。源站虽对 `sw.js` 返回 `no-cache`，但 Cloudflare 的 Browser Cache TTL 会按 `.js` 扩展名把响应头改写成 `max-age=14400`，不能依赖源站头。`CACHE_VERSION` 只在需要丢弃旧缓存内容时才升
 
 ## 踩坑记录
 
 ### ghcr.io 拉取失败
 
-pull 走 dockerd 代理（systemd drop-in）。失败时依次检查：`systemctl show docker --property=Environment`（代理是否生效）、`curl -x http://127.0.0.1:7890 -sI https://ghcr.io/v2/`（代理规则是否放行 GitHub CDN）。
+如果个人主机无法直连 `ghcr.io`，需给 dockerd 配置代理（systemd drop-in），并在 `host-auto-updater.service` 中配置 `HTTPS_PROXY` 环境变量。失败时依次检查：`systemctl show docker --property=Environment`、`curl -sI https://ghcr.io/v2/`。
 
-`scripts/deploy.sh` 对 `docker pull` 与切换前的 `compose pull` 做有限次重试（`RETRY_ATTEMPTS`，默认 3 次；退避 `RETRY_BASE_DELAY` × 次序，默认 15s / 30s）。已观察到的失败形态有 TLS handshake timeout、拉到一半 EOF、以及对真实存在的 digest 报 not found（代理链路假阴性，本机匿名 HEAD 同一 digest 返回 200）。重试耗尽才视为失败，此时仍发生在写 `.env` 之前，线上不受影响。Release / Rollback 的 ssh `command_timeout` 为 40 分钟，覆盖最坏情况（3 次拉取 + `up --wait` 180s + 健康检查），不要调回 10 分钟。
+`scripts/deploy.sh` 对 `docker pull` 与切换前的 `compose pull` 做有限次重试（`RETRY_ATTEMPTS`，默认 3 次；退避 `RETRY_BASE_DELAY` × 次序，默认 15s / 30s）。已观察到的失败形态有 TLS handshake timeout、拉到一半 EOF、以及对真实存在的 digest 报 not found（代理链路假阴性，本机匿名 HEAD 同一 digest 返回 200）。重试耗尽才视为失败，此时仍发生在写 `.env` 之前，线上不受影响。
 
-### 服务器 checkout 必须保持干净
+### 主机 checkout 必须保持干净
 
-部署脚本的预检会拒绝脏工作区（`git status --porcelain --untracked-files=no` 非空即失败）。2026-08-16 首次部署曾因服务器手改 `docker-compose.yml` 阻塞 `git pull`；2026-12-21 入口层迁移时也出现过同样的本地改动。处理原则：
+部署脚本的预检会拒绝脏工作区（`git status --porcelain --untracked-files=no` 非空即失败）。处理原则：
 
-1. 确认仓库已包含等价改动（本仓库 compose 已指向 `edge-net`）
+1. 确认仓库已包含等价改动（网络名、外网 URL、UID 等主机差异统一放 `.env`，不手改 `docker-compose.yml`）
 2. `git status` 确认改动归属
-3. `git checkout -- <file>` 丢弃服务器手改，再重新执行部署
+3. `git checkout -- <file>` 丢弃本地手改，再重新执行部署
 
-服务器上的配置修改一律提交进仓库、随 release 下发，不在服务器上手改。服务器 `main` 保留最新部署工具；实际运行配置来自 `.deploy/releases/<commit>/` 的目标 tag 快照，二者用途不同。
+仓库内配置的修改一律提交进仓库、随 release 下发，不在主机上手改。主机 `main` 保留最新部署工具；实际运行配置来自 `.deploy/releases/<commit>/` 的目标 tag 快照，二者用途不同。
 
 ### 部署失败 / 健康检查失败
 
 `scripts/deploy.sh` 会打印容器日志并自动回滚到部署前的 digest 与配置快照（仅当旧 tag 为 `vX.Y.Z`）。若自动回滚也失败，脚本会恢复部署前的 `.env`；此时仍须立即检查实际运行容器：
 
 ```bash
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose logs --tail 100 fin-trace'
-ssh deployer@182.61.1.77 'cd ~/fin-trace && docker compose ps'
+cd ~/fin-trace && docker compose logs --tail 100 fin-trace
+cd ~/fin-trace && docker compose ps
 ```
 
-修复后重新打 tag，或用 `Rollback` workflow 部署已知可用版本。**不要**在服务器上手工 `docker compose up` 绕过脚本，否则 `.env` 与实际运行版本可能不一致。
+修复后重新打 tag，或先 `touch ~/fin-trace/.deploy-hold` 再本地执行 `bash scripts/deploy.sh --tag vX.Y.Z --rollback` 回滚到已知可用版本。**不要**在主机上手工 `docker compose up` 绕过脚本，否则 `.env` 与实际运行版本可能不一致。
 
 ### 历史遗留：本地 Registry（已于 2026-08 下线）
 

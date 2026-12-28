@@ -1,23 +1,24 @@
 # fin-trace — production service definition
 #
-# 部署流程（push tag vX.Y.Z 触发 GitHub Actions Release）:
+# 部署流程（push tag vX.Y.Z 触发 GitHub Actions Release，主机拉取部署）:
 #   CI: typecheck + unit tests + 单次 OCI 构建 → Trivy → 按 digest 推送 GHCR
-#   → SSH 服务器: bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...
+#   → 个人主机每日定时（或手动）通过通用更新器 host_updater.py 检查新 tag 与 GHCR digest
+#     并调用 bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...
 #     （目标 tag 配置快照 → digest pull → up -d --wait → /api/health → 失败自动回滚）
 #
 # scripts/deploy.sh 将 IMAGE_TAG 与 IMAGE_REFERENCE 写入 .env（gitignored）；发布按 digest 固定镜像。
 # 未提供 IMAGE_REFERENCE 时兼容旧的 IMAGE_TAG；latest 仅用于首次启动。
-# GHCR package 为 public，服务器匿名拉取（dockerd 走代理）。
+# GHCR package 为 public，主机匿名拉取。
 #
-# 入口层：Caddy 属外部 edge 项目（~/edge/，容器 edge-caddy），通过 external
-# 网络 edge-net 反代 fin-trace:3001。本服务只使用 edge-net，不加入其他共享网络。
+# 入口层：通过外部 Docker 网络与反代/入口层对接，网络名可在主机 .env 中用
+# INGRESS_NETWORK 覆盖（默认 edge-net，迁移到 news 所在主机时可按需设为 knowledge-net 等）。
 
 services:
   fin-trace:
-    image: ${IMAGE_REFERENCE:-ghcr.io/yiyufen/fin-trace:${IMAGE_TAG:-latest}}
+    image: ${IMAGE_REFERENCE:-ghcr.io/yiwufen/fin-trace:${IMAGE_TAG:-latest}}
     container_name: fin-trace
     restart: unless-stopped
-    user: "1000:1000"
+    user: "${FIN_TRACE_UID:-1000}:${FIN_TRACE_GID:-1000}"
     init: true
     read_only: true
     tmpfs:
@@ -26,12 +27,12 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    # 仅本机健康检查使用；公网流量一律经 edge-caddy，不直接暴露 3001
+    # 仅本机健康检查使用；公网流量一律经入口反代，不直接暴露 3001
     ports:
       - "127.0.0.1:3001:3001"
     environment:
       - NODE_ENV=production
-      - BASE_URL=https://fin.yiyiyiwufeng.cn
+      - BASE_URL=${BASE_URL:-https://fin.yiyiyiwufeng.cn}
       - HEADLESS=true
       - PORT=3001
     volumes:
@@ -65,8 +66,9 @@ services:
     cpus: 1.5
     pids_limit: 256
     networks:
-      - edge-net
+      - ingress
 
 networks:
-  edge-net:
+  ingress:
     external: true
+    name: ${INGRESS_NETWORK:-edge-net}
