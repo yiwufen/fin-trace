@@ -134,6 +134,11 @@ export async function handleIntelligenceRequest(
       });
       return true;
     }
+    try {
+      module.scheduler?.reconcile();
+    } catch (err) {
+      log.warn({ err: err instanceof Error ? err.message : String(err) }, "关注后同步任务对账失败");
+    }
     send(res, result.created ? 201 : 200, { ok: true, entry: result.entry, created: !!result.created });
     return true;
   }
@@ -144,11 +149,26 @@ export async function handleIntelligenceRequest(
     if (method === "PATCH") {
       const body = await readJson(req);
       const result = patchWatchSettings(db, userId, entityId, body);
+      // 提醒开关立即影响调度：关闭后取消对应待执行任务，重新开启后补回任务
+      if (result.ok) {
+        try {
+          module.scheduler?.reconcile();
+        } catch (err) {
+          log.warn({ err: err instanceof Error ? err.message : String(err) }, "提醒偏好更新后任务对账失败");
+        }
+      }
       send(res, result.ok ? 200 : 404, result.ok ? { ok: true } : { error: result.message });
       return true;
     }
     if (method === "DELETE") {
-      removeWatch(db, userId, entityId);
+      const removed = removeWatch(db, userId, entityId);
+      if (removed) {
+        try {
+          module.scheduler?.reconcile();
+        } catch (err) {
+          log.warn({ err: err instanceof Error ? err.message : String(err) }, "取消关注后同步任务对账失败");
+        }
+      }
       send(res, 200, { ok: true });
       return true;
     }

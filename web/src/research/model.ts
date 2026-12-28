@@ -39,6 +39,35 @@ export interface ResearchSelection {
   edgeIndex: number;
 }
 
+/** 路径默认选中：优先第一条有效边（用原始 index，过滤无效边后不再连续），否则首个事件节点 */
+export type ResearchPathSelection =
+  | { type: "node"; pathIndex: number; nodeIndex: number }
+  | { type: "edge"; pathIndex: number; edgeIndex: number };
+
+export function defaultPathSelection(
+  pathIndex: number,
+  path: ResearchPath | undefined,
+): ResearchPathSelection | null {
+  const firstEdge = path?.edges[0];
+  if (firstEdge) return { type: "edge", pathIndex, edgeIndex: firstEdge.index };
+  const firstNode = path?.nodes[0];
+  if (firstNode) return { type: "node", pathIndex, nodeIndex: firstNode.index };
+  return null;
+}
+
+/**
+ * 推荐追问需要保留当前选中发现/关系的完整上下文（含 KU ID）：
+ * 上下文为空时原样返回问题；问题已包含上下文（如点击「基于这条发现继续追问」）时不重复拼入
+ */
+export function composeSuggestedFollowUp(contextPrompt: string, suggestion: string): string {
+  const context = contextPrompt.trim();
+  const question = suggestion.trim();
+  if (!context) return question;
+  if (!question) return context;
+  if (question.includes(context)) return question;
+  return `${context}\n\n${question}`;
+}
+
 /** 按原始 index 查找路径中的关系边。过滤无效边后 index 不连续，不能按数组位置取。 */
 export function findPathEdge(
   path: ResearchPath | undefined,
@@ -287,6 +316,22 @@ export function createFindingFollowUpPrompt(summary: ExplorationSummary, finding
     `证据 KU：${(finding.evidence ?? []).join("、")}`,
     "请核验证据与结论的语义支持关系，补充反例或相反证据，并区分事实、推断与预测。",
   ].join("\n");
+}
+
+export function suggestFindingQuestions(): string[] {
+  return [
+    "这些证据中，哪些直接支持结论，哪些只是实体或时间上的关联？",
+    "有哪些相反证据会削弱这条发现？",
+    "结论中哪些是已发生事实，哪些是预测或推断？",
+  ];
+}
+
+export function suggestOverviewQuestions(): string[] {
+  return [
+    "本次调查最重要的证据缺口是什么？",
+    "哪些结论只是时序相邻，不能视为因果？",
+    "哪些实体或时间范围仍未覆盖？",
+  ];
 }
 
 export function suggestRelationQuestions(path: ResearchPath, edge: ResearchPathEdge): string[] {

@@ -69,6 +69,7 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
       <div className="flex flex-wrap items-center gap-1.5">
         <Badge tone={kind.tone}>{kind.label}</Badge>
         <Badge tone={impact.tone}>{impact.label}</Badge>
+        {item.is_unwatched && <Badge tone="gray">已取消关注</Badge>}
         {unread && <span className="text-[11px] text-blue-600">未读</span>}
       </div>
 

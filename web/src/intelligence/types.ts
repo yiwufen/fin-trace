@@ -145,6 +145,8 @@ export interface FeedItem {
   created_at: number;
   read_at: number | null;
   saved_at: number | null;
+  /** 所属公司已被本人取消关注（仅可能出现在收藏与证据详情中） */
+  is_unwatched: boolean;
   paths: IntelligencePathRecord[];
   event: EventRecord;
   /** 这张卡片涉及的全部关注公司（含代表条目的公司）；只有一家时省略 */

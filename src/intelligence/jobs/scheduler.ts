@@ -4,8 +4,11 @@
 import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  cancelPendingJobs, claimJob, completeJob, ensureJob, failJobWithBackoff, getSyncState, pullPendingJobForward, renewLease,
+  cancelPendingJobs, cancelPendingJobsOfType, claimJob, completeJob, ensureJob, failJobWithBackoff, getSyncState,
+  listWatchPreferences, pullPendingJobForward, renewLease,
 } from "../db/repositories.js";
+import type { WatchSettings } from "../types.js";
+import { needsDirectSync, needsRelationSync } from "../services/watchlist.js";
 import { KgBudget } from "../kg/gateway.js";
 import type { IntelligenceConfig } from "../config.js";
 import { runSyncJob, type JobExecutionResult } from "./sync-job.js";
@@ -37,7 +40,8 @@ export function scheduleAfterSyncResult(
     : config.sync.direct_interval_hours;
   const nextRun = result.nextRunAt ?? now + intervalHours * 3_600_000;
   completeJob(db, job.id, "done", nextRun, null);
-  ensureJob(db, job.entity_id, job.type, nextRun, now);
+  // 按当前提醒偏好无需执行的任务只结束本轮，不续排；开关重新开启后由对账补回
+  if (!result.idle) ensureJob(db, job.entity_id, job.type, nextRun, now);
 }
 
 export interface SchedulerDeps {
@@ -105,22 +109,35 @@ export class IntelligenceScheduler {
     // 只为至少有一个未禁用关注者的公司调度；只剩禁用账号关注的公司取消待执行任务，不再消耗 KG 预算
     const activeUsers = this.listActiveUserIds();
     const watched = new Set<string>();
-    const activeEntities = new Set<string>();
-    for (const row of this.db.all<{ entity_id: string; user_id: string }>("SELECT entity_id, user_id FROM watchlists")) {
+    const activePrefs = new Map<string, WatchSettings[]>();
+    for (const row of listWatchPreferences(this.db)) {
       watched.add(row.entity_id);
-      if (activeUsers.has(row.user_id)) activeEntities.add(row.entity_id);
+      if (!activeUsers.has(row.user_id)) continue;
+      const prefs = activePrefs.get(row.entity_id) ?? [];
+      prefs.push(row.settings);
+      activePrefs.set(row.entity_id, prefs);
     }
     for (const entityId of watched) {
-      if (!activeEntities.has(entityId)) cancelPendingJobs(this.db, entityId);
+      if (!activePrefs.has(entityId)) cancelPendingJobs(this.db, entityId);
     }
 
-    for (const entityId of activeEntities) {
+    // 提醒开关决定调度：直接同步只在有人需要直接提醒（或其间接提醒需要事件缓存）时执行；
+    // 关系同步只在有人开启间接提醒时执行。关闭后取消对应待执行任务，重新开启后由对账补回
+    for (const [entityId, prefs] of activePrefs) {
       const state = getSyncState(this.db, entityId);
       const next = Math.min(state?.next_run_at ?? now, now);
-      ensureJob(this.db, entityId, "direct", next, now);
-      if (this.config.indirect_enabled) {
+      const wantsRelation = needsRelationSync(prefs, this.config);
+      const wantsDirect = needsDirectSync(prefs, this.config);
+      if (wantsDirect) {
+        ensureJob(this.db, entityId, "direct", next, now);
+      } else {
+        cancelPendingJobsOfType(this.db, entityId, "direct");
+      }
+      if (wantsRelation) {
         const indirectNext = Math.min(next + this.config.sync.indirect_interval_hours * 3_600_000, now);
         ensureJob(this.db, entityId, "relation", indirectNext, now);
+      } else {
+        cancelPendingJobsOfType(this.db, entityId, "relation");
       }
     }
   }

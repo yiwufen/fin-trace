@@ -123,7 +123,7 @@ export function OnboardingPage() {
         </div>
 
         {isFollow ? (
-          <FollowStep onDone={() => setStep(step + 1)} onSkip={finish} />
+          <FollowStep onDone={() => setStep(step + 1)} onSkip={() => setStep(step + 1)} />
         ) : (
           <>
             <div className="flex justify-center mb-4">

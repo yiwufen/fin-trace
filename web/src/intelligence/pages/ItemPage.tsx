@@ -10,6 +10,7 @@ import {
 import { currentPath, notifyUnreadChanged } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
 import { companyPath, itemPath, withFrom } from "../../workspace/back";
+import { scrollWorkspaceToTop } from "../../workspace/scroll";
 import { RelatedRecords } from "../components/FeedCard";
 import { Badge, Button, ErrorState, Loading, SectionTitle } from "../components/ui";
 
@@ -67,7 +68,7 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
   useEffect(() => {
     setReadMarked(false);
     void load();
-    window.scrollTo({ top: 0 });
+    scrollWorkspaceToTop();
   }, [itemId]); // 仅在切换情报时加载；readMarked 变化不重新拉取
 
   const toggleSave = useCallback(async () => {
@@ -121,6 +122,7 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
         <div className="flex flex-wrap items-center gap-1.5">
           <Badge tone={kind.tone}>{kind.label}</Badge>
           <Badge tone={impact.tone}>{impact.label}</Badge>
+          {item.is_unwatched && <Badge tone="gray">已取消关注</Badge>}
         </div>
         <h2 className="text-base sm:text-lg font-semibold text-gray-900 leading-snug mt-2">{headline}</h2>
         <p className="text-sm text-gray-500 mt-1.5">

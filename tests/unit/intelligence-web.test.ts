@@ -47,7 +47,7 @@ function feedItem(overrides: Partial<FeedItem> = {}, eventOverrides: Partial<Eve
     id: "item_draft_1", target_entity_id: "ent_1", target_entity_name: "隆基绿能", event_id: "ku_draft_1",
     kind: "direct", title: "隆基绿能多名高管辞职", summary: "隆基绿能多名高管辞职",
     relevance_reason: "事件参与方包含「隆基绿能」", impact_status: "unknown",
-    created_at: Date.now() - 1000, read_at: null, saved_at: null, paths: [],
+    created_at: Date.now() - 1000, read_at: null, saved_at: null, is_unwatched: false, paths: [],
     event: event(eventOverrides),
     ...overrides,
   };

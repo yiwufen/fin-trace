@@ -6,7 +6,7 @@ import type { IntelligenceDatabase } from "../db/database.js";
 import {
   addRelationEvidence, attachPath, getEntity, listCooccurringEntities,
   listEventsForEntity, listEventsForEntitySince, listExplicitRelationsFrom, listExplicitRelationsTo,
-  listRelationsForEntity, touchRelationSync, upsertIntelligenceItem, upsertRelation,
+  listRelationsForEntity, listWatchPreferences, touchRelationSync, upsertIntelligenceItem, upsertRelation,
 } from "../db/repositories.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
 import { normalizeKgPayload, type NormalizedParticipant, type NormalizedUnit } from "../kg/normalize.js";
@@ -14,6 +14,7 @@ import { participantMatchesEntity, resolveParticipant } from "../kg/entity-resol
 import type { EntityRecord, EventRecord, RelationRecord } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 import { syncDirectEntity, type SyncDeps } from "./event-sync.js";
+import { needsRelationSync } from "./watchlist.js";
 
 const DAY_MS = 86_400_000;
 
@@ -270,6 +271,12 @@ export async function syncRelations(
   if (!config.indirect_enabled) {
     return { relations: 0, newItems: 0, calls: 0, skipped: 0, limitations: ["间接提醒已关闭"] };
   }
+  // 防御性检查：调度器已按开关取消任务，直接调用时再确认没有出现「所有关注者都关了间接提醒」仍投递的情况
+  // 没有任何关注记录时（如内部工具直接触发）沿用原有行为
+  const preferences = listWatchPreferences(deps.db, entity.id).map((pref) => pref.settings);
+  if (preferences.length > 0 && !needsRelationSync(preferences, config)) {
+    return { relations: 0, newItems: 0, calls: 0, skipped: 0, limitations: ["所有关注者均已关闭间接提醒"] };
+  }
 
   discoverRelationsFromEvents(deps, entity, now);
   const traced = await traceRelations(deps, entity, now);
@@ -293,7 +300,10 @@ export async function syncRelations(
     if (!related) continue;
 
     // 同步关联公司的事件，但不为它生成直接情报（它可能没有关注者）
-    const outcome = await syncDirectEntity(deps, related, { createDirectItems: false });
+    const outcome = await syncDirectEntity(deps, related, {
+      createDirectItems: false,
+      respectWatchPreferences: false,
+    });
     if (outcome.status === "failed") {
       limitations.add(`「${related.canonical_name}」事件同步失败`);
       continue;
