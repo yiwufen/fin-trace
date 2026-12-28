@@ -5,7 +5,8 @@ import { intelligenceApi, errorMessage } from "../api";
 import type { FeedItem, FeedResponse, IntelligenceKind } from "../types";
 import { buildResearchDraft, coverageLine, syncStatusPresentation } from "../format";
 import { useMe, useWorkspace } from "../../workspace/context";
-import { notifyUnreadChanged, useInterval } from "../hooks";
+import { currentPath, notifyUnreadChanged, useInterval } from "../hooks";
+import { itemPath, withFrom } from "../../workspace/back";
 import { FeedCard } from "../components/FeedCard";
 import { Button, EmptyState, ErrorState, Loading, Badge } from "../components/ui";
 
@@ -72,7 +73,7 @@ export function FeedPage(): ReactNode {
     })();
   }, 60_000);
 
-  const openItem = useCallback((id: string) => navigate(`/app/intelligence/${encodeURIComponent(id)}`), [navigate]);
+  const openItem = useCallback((id: string) => navigate(withFrom(itemPath(id), currentPath())), [navigate]);
 
   const research = useCallback(async (item: FeedItem) => {
     setResearchId(item.id);

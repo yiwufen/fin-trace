@@ -4,7 +4,9 @@ import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { FeedItem, SavedResponse } from "../types";
 import { buildResearchDraft } from "../format";
+import { currentPath } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
+import { itemPath, withFrom } from "../../workspace/back";
 import { FeedCard } from "../components/FeedCard";
 import { Button, EmptyState, ErrorState, Loading } from "../components/ui";
 
@@ -83,7 +85,7 @@ export function SavedPage(): ReactNode {
                 key={item.id}
                 item={item}
                 compact
-                onOpen={(id) => navigate(`/app/intelligence/${encodeURIComponent(id)}`)}
+                onOpen={(id) => navigate(withFrom(itemPath(id), currentPath()))}
                 onResearch={research}
                 onToggleSave={removeSave}
                 researchBusy={researchBusy && researchId === item.id}

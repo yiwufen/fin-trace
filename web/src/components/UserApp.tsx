@@ -9,6 +9,8 @@ import {
   getUserSessionStatus, sendUserChat, createUserSSEConnection,
   type AccountUser, type UserSessionSummary,
 } from "../api";
+import { intelligenceApi } from "../intelligence/api";
+import { watchLabel } from "../intelligence/format";
 // 聊天区按需加载：它带 Markdown 渲染与调查工作台，分块约 200 kB。只在聊天路由首次显示时下载，
 // 之后保持挂载（外壳隐藏而非卸载），工作台弹层与追问草稿的状态都不丢。
 const ChatView = lazy(() => import("./ChatView").then((m) => ({ default: m.ChatView })));
@@ -66,6 +68,19 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   // 来自情报页的调查草稿：只预填输入框，确认发送才扣次数
   const [externalDraft, setExternalDraft] = useState("");
   const consumeExternalDraft = useCallback(() => setExternalDraft(""), []);
+  // 已关注公司名：进入聊天路由时刷新，用于生成聊天空态的场景卡片（未开启情报模块或失败时保留兜底示例）
+  const [watchedCompanies, setWatchedCompanies] = useState<string[]>([]);
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    intelligenceApi.watchlist()
+      .then((result) => {
+        if (cancelled) return;
+        setWatchedCompanies(result.items.map((entry) => watchLabel(entry)));
+      })
+      .catch(() => { /* 情报模块未开启或请求失败：使用通用示例 */ });
+    return () => { cancelled = true; };
+  }, [active]);
 
   interface SessionData {
     messages: ChatMessage[];
@@ -630,6 +645,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
               reconnecting={reconnectingBanner}
               draft={externalDraft}
               onDraftConsumed={consumeExternalDraft}
+              watchedCompanies={watchedCompanies}
             />
           </Suspense>
         ) : (

@@ -7,8 +7,9 @@ import {
   buildResearchDraft, feedCompaniesLabel, feedHeadline, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
       eventTimeLabel, eventTypeLabel, participantRoleLabel, sameText, verificationPresentation,
 } from "../format";
-import { notifyUnreadChanged } from "../hooks";
+import { currentPath, notifyUnreadChanged } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
+import { companyPath, itemPath, withFrom } from "../../workspace/back";
 import { RelatedRecords } from "../components/FeedCard";
 import { Badge, Button, ErrorState, Loading, SectionTitle } from "../components/ui";
 
@@ -30,7 +31,7 @@ function EventLink({ url, name }: { url: string | null; name: string | null }): 
   return <span className="text-gray-500">{name || "上游未提供"}<span className="text-gray-400">（无原文链接）</span></span>;
 }
 
-export function ItemPage({ itemId }: { itemId: string }): ReactNode {
+export function ItemPage({ itemId, back }: { itemId: string; back?: { label: string; path: string } }): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
   const [evidence, setEvidence] = useState<EvidenceResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -90,10 +91,11 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
 
   if (loading && !evidence) return <Loading label="正在核对证据…" />;
   if (error && !evidence) {
+    const fallbackBack = back ?? { label: "情报", path: "/app" };
     return (
       <div className="max-w-3xl mx-auto px-4 py-6">
         <ErrorState message={error.status === 404 ? "这条情报不存在，或当前账号无权查看。" : error.message} onRetry={() => void load()} />
-        <div className="text-center mt-6"><Button variant="secondary" onClick={() => navigate("/app")}>返回情报</Button></div>
+        <div className="text-center mt-6"><Button variant="secondary" onClick={() => navigate(fallbackBack.path)}>返回{fallbackBack.label}</Button></div>
       </div>
     );
   }
@@ -112,13 +114,9 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
   } : null);
 
   // 移动端底部留白：末尾的操作栏是 sticky，留白不够时最后一张卡片滚到底仍会被它盖住
+  // 返回入口统一由工作台外壳标题栏提供（桌面与移动端都有，按来源路径回到收藏 / 情报 / 公司档案等）
   return (
     <div className="max-w-3xl mx-auto px-4 md:px-6 pt-4 pb-24 md:py-6 space-y-5">
-      <button type="button" onClick={() => navigate("/app")} className="hidden md:inline-flex items-center gap-1 text-xs text-gray-500 hover:text-gray-700">
-        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
-        返回情报
-      </button>
-
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
         <div className="flex flex-wrap items-center gap-1.5">
           <Badge tone={kind.tone}>{kind.label}</Badge>
@@ -127,7 +125,7 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
         <h2 className="text-base sm:text-lg font-semibold text-gray-900 leading-snug mt-2">{headline}</h2>
         <p className="text-sm text-gray-500 mt-1.5">
           关注公司{" "}
-          <button type="button" onClick={() => navigate(`/app/company/${encodeURIComponent(target.id)}`)} className="font-medium text-gray-800 hover:text-blue-700">
+          <button type="button" onClick={() => navigate(withFrom(companyPath(target.id), currentPath()))} className="font-medium text-gray-800 hover:text-blue-700">
             {feedCompaniesLabel(item)}
           </button>
         </p>
@@ -135,7 +133,7 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
           {formatDateTime(item.created_at)} 进入情报 · KU {event.ku_id}
           {event.source_doc_id && <span> · 上游文档 {event.source_doc_id}</span>}
         </p>
-        <RelatedRecords related={item.related} onOpen={(id) => navigate(`/app/intelligence/${encodeURIComponent(id)}`)} />
+        <RelatedRecords related={item.related} onOpen={(id) => navigate(withFrom(itemPath(id), currentPath()))} />
       </section>
 
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
@@ -230,7 +228,7 @@ export function ItemPage({ itemId }: { itemId: string }): ReactNode {
       <div className="sticky bottom-16 md:static bg-white border border-gray-200 rounded-xl p-3 shadow-sm flex flex-wrap items-center gap-2">
         <Button variant="primary" loading={researchBusy} onClick={() => void research()} title="生成调查草稿，确认发送后才扣次数">深入调查</Button>
         <Button variant="secondary" loading={saveBusy} onClick={() => void toggleSave()}>{saved ? "已收藏" : "收藏"}</Button>
-        <Button variant="ghost" onClick={() => navigate(`/app/company/${encodeURIComponent(target.id)}`)}>公司档案</Button>
+        <Button variant="ghost" onClick={() => navigate(withFrom(companyPath(target.id), currentPath()))}>公司档案</Button>
         <span className="text-[11px] text-gray-400 ml-auto">深入调查只预填草稿，确认发送才扣次数</span>
       </div>
     </div>
