@@ -1,14 +1,15 @@
 name: Release
 
-# 发布流程：push tag vX.Y.Z 触发。
+# 发布流程：push tag vX.Y.Z 触发（pull-only 发布）。
 #   1. 校验 tag 打在 main 提交上，且与 package.json 的 version 一致
 #   2. typecheck + 单元测试
 #   3. 构建一次 OCI 归档（含 provenance + SBOM）→ 解包扫描 OCI layout
 #      → 扫描通过后用 Skopeo 保留 digest 推送同一归档到 GHCR（:vX.Y.Z 与 :latest）
-#   4. SSH 服务器按 digest 部署目标 tag 的配置快照
+#   4. 个人主机通过每日定时任务（host-auto-updater.timer → host_updater.py）
+#      或手工运行 scripts/deploy.sh 按 digest 拉取并部署目标 tag 的配置快照
 #
 # 扫描与推送之间不重新构建；GHCR 与运行中的镜像都由 digest 固定。
-# 服务器 dockerd 走代理（127.0.0.1:7890）；GHCR package 为 public，匿名拉取。
+# GHCR package 为 public，个人主机匿名拉取；CI 不再通过 SSH 连接已下线的百度云服务器。
 
 on:
   push:
@@ -20,7 +21,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: production-deploy
+  group: production-release
   cancel-in-progress: false
 
 env:
@@ -174,28 +175,20 @@ jobs:
           echo "digest=$local_digest" >> "$GITHUB_OUTPUT"
           echo "published scanned OCI digest: $local_digest"
 
-  deploy:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    environment: production
-    steps:
-      - name: Deploy on server
-        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+      - name: Publish release summary
         env:
           TAG: ${{ github.ref_name }}
-          DIGEST: ${{ needs.release.outputs.digest }}
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          # 服务器经代理拉 GHCR 单次可能接近 10 分钟；deploy.sh 内部最多尝试 3 次（退避 15s/30s），
-          # 加上 up --wait 180s 与健康检查，最坏约 35 分钟。超时须留足，否则脚本在切换前被掐断。
-          timeout: 40m
-          command_timeout: 40m
-          envs: TAG,DIGEST
-          script: |
-            set -euo pipefail
-            cd ~/fin-trace
-            git pull --ff-only origin main
-            bash scripts/deploy.sh --tag "${TAG}" --digest "${DIGEST}"
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          {
+            echo "### Published Release: \`${TAG}\`"
+            echo ""
+            echo "- Image: \`${IMAGE}@${DIGEST}\`"
+            echo "- Tags: \`${IMAGE}:${TAG}\`, \`${IMAGE}:latest\`"
+            echo ""
+            echo "个人主机将通过每日 \`host-auto-updater.timer\` 自动拉取更新；如需立即生效，在主机上执行："
+            echo '```bash'
+            echo "cd ~/fin-trace && git pull --ff-only origin main && bash scripts/deploy.sh --tag ${TAG} --digest ${DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+

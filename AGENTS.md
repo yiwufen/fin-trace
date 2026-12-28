@@ -78,41 +78,38 @@ Verification tooling:
 - `scripts/` — deployment automation (`deploy.sh` runs on the server; never edit deploy logic inline in workflows)
 - `skills/` — cross-platform skill definitions (e.g. `fin-trace.md`)
 - `docs/` — deployment guide (`deploy.md`), dsh plugin release guide (`plugin-release.md`), ops runbook, intelligence module plan and validation (`docs/intelligence/`, `README.md` is its index), historical specs/plans (`docs/superpowers/`)
-- `.github/workflows/` — CI/CD pipeline (`ci.yml` quality gate, `deploy.yml` release, `rollback.yml` manual rollback, plugin lanes)
+- `.github/workflows/` — CI/CD pipeline (`ci.yml` quality gate, `deploy.yml` pull-only release to GHCR, plugin lanes)
 
 ## Deployment Architecture
 
 ```
-GitHub Actions                       百度服务器 182.61.1.77（edge 入口层）
-push tag vX.Y.Z ─→ tag/版本校验       git pull（仅同步部署工具）
-                    typecheck+tests   目标 tag 的 Compose 配置快照
-                    单次 OCI 构建      bash scripts/deploy.sh --tag --digest
-                    解包扫描 OCI layout     digest pull + up -d --wait
-                    Skopeo 保留 digest ─SSH─→ /api/health + 镜像 ID 校验
-                    推送同一归档      失败回滚旧 digest + 旧配置
+GitHub Actions                       个人主机（与 news 同机，NAT 后无公网 SSH）
+push tag vX.Y.Z ─→ tag/版本校验       host-auto-updater.timer (每日 03:30)
+                    typecheck+tests   └→ host_updater.py (见 news/deploy/updater/)
+                    单次 OCI 构建         git fetch + GHCR HEAD 校验 digest
+                    解包扫描 OCI layout   git pull origin main（同步部署脚本）
+                    Skopeo 保留 digest    bash scripts/deploy.sh --tag --digest
+                    推送同一归档到 GHCR    目标 tag 快照 + digest pull + up -d --wait
+                                          /api/health + 镜像 ID 校验（失败自动回滚）
 push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy）
 
 镜像: ghcr.io/yiwufen/fin-trace@sha256:...（:vX.Y.Z 与 :latest 指向同一 digest，package public，provenance/SBOM）
-环境: deployer@182.61.1.77, ~/fin-trace/（配置载体，不构建）, 3.8 GB 内存
+环境: 个人主机 ~/fin-trace/（配置载体，不构建；原百度云 182.61.1.77 已停用）
 ```
 
 ### 部署关键约束
 
-- **build once, deploy many** — Release 只构建一个 OCI 归档，Trivy 扫描该归档解包出的 OCI layout 后，由 Skopeo 以 `--preserve-digests` 推送同一产物；扫描与推送之间不重新构建，服务器只按 digest 拉取
-- **tag 打在 main 提交上** — `deploy.yml` 校验 tag commit 是 main 祖先；Release 与 Rollback 都在调用 `deploy.sh` 前执行 `git pull --ff-only origin main`，确保服务器使用当前部署脚本；实际 Compose 配置从目标 tag 的提交快照生成
+- **build once, deploy many** — Release 只构建一个 OCI 归档，Trivy 扫描该归档解包出的 OCI layout 后，由 Skopeo 以 `--preserve-digests` 推送同一产物；扫描与推送之间不重新构建，主机只按 digest 拉取
+- **pull-only 部署** — 个人主机无公网 SSH 入口，GitHub Actions 不再 SSH 推部署；主机侧通过 `news/deploy/updater/host_updater.py`（`systemd timer` 每日定时 + 支持随时手动触发）统一拉取 `fin-trace` 与 `news`
+- **tag 打在 main 提交上** — `deploy.yml` 与 `host_updater.py` 均校验 tag commit 是 main 祖先；部署前先执行 `git pull --ff-only origin main` 同步最新部署脚本；实际 Compose 配置从目标 tag 的提交快照生成
 - **tag 必须与 `package.json` version 一致** — `deploy.yml` 校验 `vX.Y.Z == v<version>`；发布前在 PR 中 `npm version X.Y.Z --no-git-tag-version`，避免版本号漂移
-- **服务器无法直连外网** — dockerd 走代理 `127.0.0.1:7890` 拉取 ghcr.io（systemd drop-in，已配置）；重启 docker 会中断所有容器
-- **服务器 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；配置修改一律提交进仓库、随 release 下发，不在服务器上手改
-- **GHCR package 为 public** — 服务器匿名拉取，无服务器侧凭据；镜像不含密钥（config/data 均为 volume 挂载，`.dockerignore` 排除）
-- **入口层已独立为 edge 项目** — Caddy 在 `~/edge/`（容器 `edge-caddy`），全站共享网络为 `edge-net`（external）；fin-trace compose 只加入 `edge-net`，Caddy 路由 `fin-trace:3001` 不变
-- **宿主机端口只绑 127.0.0.1** — 公网流量一律经 edge-caddy / Cloudflare Tunnel，禁止直接暴露 3001
+- **主机 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；仓库级配置修改提交进仓库，主机差异（`INGRESS_NETWORK`、`BASE_URL`、`FIN_TRACE_UID/GID`）放 `.env`，不在主机上手改追踪文件
+- **GHCR package 为 public** — 主机匿名拉取；镜像不含密钥（config/data 均为 volume 挂载，`.dockerignore` 排除）
+- **宿主机端口只绑 127.0.0.1** — 禁止直接暴露 3001；默认接入共享外部入口网络 `edge-net`（`edge-caddy` / `edge-cloudflared` 在 `~/edge/`；与 `knowledge-net` 的 Neo4j 隔离，同时可经 `edge-net` 直连 `http://knowledge-mcp:8000/mcp`；需要时可通过 `.env` 的 `INGRESS_NETWORK` 覆盖）
 - **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制；运行时镜像移除 npm/corepack（Trivy 会扫描其捆绑依赖，曾因此阻断发布）
 - **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布单次构建 OCI 归档 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后原样推送 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
 - **部署脚本统一入口** — `scripts/deploy.sh`：预检 → 目标 tag 配置快照 → digest pull → compose 校验/拉取 → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前的 digest 与配置快照
-- **回滚 = 重部署旧 tag 的 digest 与配置** — 优先使用 GitHub Actions `Rollback` workflow（自动解析 digest）；手动执行 `bash scripts/deploy.sh --tag <旧版> --digest <sha256:...> --rollback`。Release 与 Rollback 共用 `production-deploy` 并发组
-- **旧 Registry 数据目录不可 `--delete` 同步** — `registry-data/`、`registry-auth/` 需排除（本地 registry 已于 2026-08 下线，目录待清理）
-- **Caddy 修改后必须 `docker restart edge-caddy`** — `caddy reload` 有 bind mount 缓存（Caddy 属外部 `edge` 项目部署，在 `~/edge/`，不在本仓库）
-- **CI 用独立 SSH 密钥对** — `ssh-keygen -t ed25519 -C "fin-trace-ci"` 生成，公钥写入 `authorized_keys`，私钥存 GitHub Secrets
+- **本地回滚 + 冻结保护** — 个人主机执行 `touch ~/fin-trace/.deploy-hold && bash scripts/deploy.sh --tag <旧版> --rollback`（`.deploy-hold` 防止次日定时任务自动升级回去，问题修复后删除）
 - 完整部署文档：`docs/deploy.md`
 - `config.json` — runtime configuration (gitignored; see `config.example.json`，首次启动会自动生成)
 - `data/` — runtime data: sessions, `settings.json`（含 admin_token/invite_codes）, `users.json`, share tokens (gitignored)
