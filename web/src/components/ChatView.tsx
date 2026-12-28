@@ -1,10 +1,11 @@
-import { useCallback, useRef, useEffect, useState } from "react";
+import { useCallback, useMemo, useRef, useEffect, useState } from "react";
 import type { ChatMessage, TurnSegment, ToolSegment } from "../types";
 import { MessageBubble, ExplorationResultInline } from "./MessageBubble";
 import { ChatInput } from "./ChatInput";
 import { StreamingText } from "./StreamingText";
 import { StepProgress } from "./StepProgress";
 import { ResearchWorkbench } from "../research/ResearchWorkbench";
+import { buildChatSuggestions, type ChatSuggestion } from "./chatSuggestions";
 
 interface Props {
   sessionId: string;
@@ -18,6 +19,8 @@ interface Props {
   /** 外部（情报页）回填的调查草稿，只预填不发送 */
   draft?: string;
   onDraftConsumed?: () => void;
+  /** 用户已关注的公司名（由 UserApp 读取关注列表传入），用于生成空态场景卡片 */
+  watchedCompanies?: string[];
 }
 
 export function ChatView({
@@ -29,11 +32,21 @@ export function ChatView({
   reconnecting,
   draft,
   onDraftConsumed,
+  watchedCompanies,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [researchSummary, setResearchSummary] = useState<import("../types").ExplorationSummary | null>(null);
   const [researchDraft, setResearchDraft] = useState("");
+  // 每点一次场景卡片都递增，保证连续点同一张卡片也能重新填入输入框
+  const [draftSeq, setDraftSeq] = useState(0);
   const effectiveDraft = researchDraft || draft || "";
+  const suggestions = useMemo<ChatSuggestion[]>(() => buildChatSuggestions(watchedCompanies ?? []), [watchedCompanies]);
+  const personalized = useMemo(() => (watchedCompanies ?? []).some((name) => name.trim().length > 0), [watchedCompanies]);
+  const pickSuggestion = useCallback((prompt: string) => {
+    setResearchSummary(null);
+    setResearchDraft(prompt);
+    setDraftSeq((n) => n + 1);
+  }, []);
   const consumeResearchDraft = useCallback(() => {
     if (researchDraft) setResearchDraft("");
     onDraftConsumed?.();
@@ -58,7 +71,7 @@ export function ChatView({
     <div className="flex-1 flex flex-col min-h-0">
       <div ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain scrollbar-none">
         {!hasMessages && !isProcessing ? (
-          <EmptyState />
+          <EmptyState suggestions={suggestions} personalized={personalized} onPick={pickSuggestion} />
         ) : (
           <div className="max-w-3xl mx-auto px-4 py-4 space-y-4">
             {/* 历史消息 */}
@@ -102,7 +115,7 @@ export function ChatView({
         )}
       </div>
 
-      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} onDraftConsumed={consumeResearchDraft} />
+      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} draftKey={draftSeq} onDraftConsumed={consumeResearchDraft} />
       {researchSummary && (
         <ResearchWorkbench
           summary={researchSummary}
@@ -114,10 +127,14 @@ export function ChatView({
   );
 }
 
-function EmptyState() {
+function EmptyState({ suggestions, personalized, onPick }: {
+  suggestions: ChatSuggestion[];
+  personalized: boolean;
+  onPick: (prompt: string) => void;
+}) {
   return (
-    <div className="flex-1 flex items-center justify-center h-full">
-      <div className="text-center space-y-3">
+    <div className="min-h-full flex flex-col items-center justify-center px-4 py-6 sm:py-10">
+      <div className="w-full max-w-xl text-center space-y-2.5">
         <div className="flex justify-center">
           <svg className="w-12 h-12" viewBox="0 0 48 48" fill="none" aria-hidden="true">
             <rect width="48" height="48" rx="10" fill="#863bff" />
@@ -125,12 +142,36 @@ function EmptyState() {
           </svg>
         </div>
         <h2 className="text-lg font-semibold text-gray-700">Graph Explorer</h2>
-        <p className="text-sm text-gray-400 max-w-sm">
+        <p className="text-sm text-gray-400 max-w-md mx-auto">
           描述你想探索的问题，Agent 会在金融知识图谱上进行多跳推理
         </p>
-        <div className="text-xs text-gray-300 space-y-1 pt-2">
-          <p>例如："芯片管制对英伟达供应链的影响"</p>
-          <p>例如："宁德时代的欧洲布局和台积电的关系"</p>
+      </div>
+
+      <div className="w-full max-w-xl mt-5">
+        <p className="mb-2 text-center text-xs text-gray-400">
+          {personalized
+            ? "根据你关注的公司生成 · 点击卡片自动填入输入框，可修改后发送"
+            : "试试这些研究场景 · 点击卡片自动填入输入框，可修改后发送"}
+        </p>
+        <div className="grid gap-2 sm:grid-cols-3" aria-label="示例场景">
+          {suggestions.map((card) => (
+            <button
+              key={card.id}
+              type="button"
+              onClick={() => onPick(card.prompt)}
+              data-testid="chat-suggestion"
+              className="group flex w-full min-w-0 flex-col items-start gap-1 rounded-xl border border-gray-200 bg-white p-3 text-left shadow-sm transition hover:border-blue-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <span className="inline-flex items-center rounded-md bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
+                {card.badge}
+              </span>
+              <span className="w-full break-words text-sm font-medium leading-snug text-gray-800 group-hover:text-blue-700">
+                {card.title}
+              </span>
+              <span className="text-xs leading-relaxed text-gray-400">{card.description}</span>
+              <span className="mt-auto pt-1 text-[11px] font-medium text-blue-600">点击填入 →</span>
+            </button>
+          ))}
         </div>
       </div>
     </div>

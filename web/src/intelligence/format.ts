@@ -1,7 +1,7 @@
 // 展示用格式化与标签 — 不生成任何后端未提供的事实
 import type {
-  EvidenceResponse, EventRecord, FeedCoverage, FeedItem, ImpactStatus, IntelligenceKind, RelationRecord, RelationVerification,
-  SyncStatus, SyncStatusKind,
+  EntityCandidate, EvidenceResponse, EventRecord, FeedCoverage, FeedItem, ImpactStatus, IntelligenceKind, RelationRecord,
+  RelationVerification, SyncStatus, SyncStatusKind,
 } from "./types";
 
 export type Tone = "green" | "blue" | "gray" | "amber" | "red" | "violet";
@@ -166,6 +166,107 @@ export function entityTypeLabel(type: string | null): string {
     person: "人物", fund: "基金", government: "政府机构", product: "产品", industry: "行业",
   };
   return known[type.toLowerCase()] ?? type;
+}
+
+// ─── 搜索候选排序：同名候选优先突出上市主体（仅用现有候选字段做启发式判断，不改后端契约）───
+
+function normalizeEntityName(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+}
+
+/** 候选与搜索词是否精确一致（档案名或任一别名，忽略大小写、全半角与空白） */
+export function isExactEntityMatch(candidate: Pick<EntityCandidate, "name" | "aliases">, query: string): boolean {
+  const key = normalizeEntityName(query);
+  if (!key) return false;
+  return normalizeEntityName(candidate.name) === key || candidate.aliases.some((alias) => normalizeEntityName(alias) === key);
+}
+
+/**
+ * 从现有候选字段推断「上市主体」可能性：
+ * 强信号 — 证券代码（如 601012.SH / 000725 / 00700.HK）、A/B 股简称（如 京东方A）、上游标注的上市公司类型；
+ * 形态信号 — 短品牌名、股份有限公司更可能是发行主体；有限公司、分支机构、销售服务类子公司降权。
+ */
+export function listedEntityScore(candidate: Pick<EntityCandidate, "name" | "aliases" | "entity_type" | "kg_entity_id" | "resolution_status">): number {
+  const type = (candidate.entity_type ?? "").trim().toLowerCase();
+  // 人物、产品、行业、地点等非公司主体不参与上市主体优先
+  if (type && /person|people|individual|product|industry|sector|concept|theme|event|location|place|policy|regulation/.test(type)) return 0;
+  const name = candidate.name.trim();
+  if (!name) return 0;
+  const names = [name, ...candidate.aliases.map((alias) => alias.trim())].filter(Boolean);
+  let score = 0;
+  // 证券代码：带交易所后缀，或作为独立名称 / 别名出现的 6 位代码
+  if (names.some((n) => /\b\d{6}\.(?:SH|SZ|BJ)\b/i.test(n) || /\b\d{5}\.HK\b/i.test(n) || /^\d{6}$/.test(n))) score += 6;
+  // A/B 股简称（如 京东方A、万科A）或风险警示股（ST / *ST）
+  if (/^\*?ST/i.test(name) || /[\u4e00-\u9fff][AB]$/.test(name)) score += 5;
+  // 上游若直接在 entity_type 标注上市 / 公众公司，视为强信号
+  if (/listed|public|上市公司/i.test(type)) score += 5;
+  // 名称形态
+  if (/股份有限公司/.test(name)) score += 2;
+  else if (/有限责任公司|有限公司/.test(name)) score -= 2;
+  if (/[（(][^）)]{1,12}[）)]/.test(name)) score -= 1;
+  if (/分公司|子公司|销售|服务|贸易|供应链|实业|投资|管理|咨询|研究院|事务所/.test(name)) score -= 2;
+  const hasCorporateSuffix = /公司|集团|银行|大学|学院|医院|协会|学会|基金会|中心|研究院|研究所|事务所|合作社|工作室|委员会|交易所|厂/.test(name);
+  if (!hasCorporateSuffix) score += 3;
+  // 身份已核验且带图谱 ID 的候选优先于未核验的
+  if (candidate.resolution_status === "verified" && candidate.kg_entity_id) score += 1;
+  return score;
+}
+
+export interface RankedCandidate {
+  candidate: EntityCandidate;
+  exactMatch: boolean;
+  listedScore: number;
+  /** 同名候选中得分最高且明显领先的可关注主体，界面展示「上市主体」标识 */
+  listedHighlight: boolean;
+}
+
+const LISTED_HIGHLIGHT_MIN_SCORE = 4;
+
+/**
+ * 候选排序：可关注 → 精确匹配 → 上市主体可能性高 → 原顺序（稳定）；
+ * 同名候选（精确命中同一搜索词，或档案名相同）≥2 时，仅给得分最高且严格领先的可关注候选打「上市主体」标。
+ */
+export function rankEntityCandidates(candidates: readonly EntityCandidate[], query: string): RankedCandidate[] {
+  const rows = candidates.map((candidate, index) => ({
+    candidate,
+    index,
+    exactMatch: isExactEntityMatch(candidate, query),
+    listedScore: listedEntityScore(candidate),
+  }));
+  const ranked = [...rows].sort((a, b) =>
+    Number(b.candidate.subscribable) - Number(a.candidate.subscribable)
+    || Number(b.exactMatch) - Number(a.exactMatch)
+    || b.listedScore - a.listedScore
+    || a.index - b.index,
+  );
+  const groups = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const keys = new Set<string>([`name:${normalizeEntityName(row.candidate.name)}`]);
+    if (row.exactMatch) keys.add("exact-query");
+    for (const key of keys) {
+      const group = groups.get(key) ?? [];
+      group.push(row);
+      groups.set(key, group);
+    }
+  }
+  const highlights = new Set<number>();
+  for (const group of groups.values()) {
+    if (new Set(group.map((row) => row.candidate.id)).size < 2) continue;
+    const members = group.filter((row) => row.candidate.subscribable);
+    if (members.length === 0) continue;
+    const sorted = [...members].sort((a, b) => b.listedScore - a.listedScore || a.index - b.index);
+    const best = sorted[0];
+    const second = sorted[1];
+    if (best.listedScore < LISTED_HIGHLIGHT_MIN_SCORE) continue;
+    if (second && second.listedScore >= best.listedScore) continue;
+    highlights.add(best.index);
+  }
+  return ranked.map((row) => ({
+    candidate: row.candidate,
+    exactMatch: row.exactMatch,
+    listedScore: row.listedScore,
+    listedHighlight: highlights.has(row.index),
+  }));
 }
 
 const RELATION_LABELS: Record<string, string> = {

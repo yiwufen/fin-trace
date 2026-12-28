@@ -65,23 +65,11 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
 
   return (
     <article className={`bg-white border border-gray-200 rounded-xl shadow-sm ${compact ? "p-3.5" : "p-4 sm:p-5"} ${unread ? "border-l-2 border-l-blue-500" : ""}`}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone={kind.tone}>{kind.label}</Badge>
-          <Badge tone={impact.tone}>{impact.label}</Badge>
-          {unread && <span className="text-[11px] text-blue-600">未读</span>}
-        </div>
-        <button
-          type="button"
-          onClick={() => onToggleSave(item)}
-          disabled={saveBusy}
-          aria-label={item.saved_at ? "取消收藏" : "收藏"}
-          className={`shrink-0 p-1.5 rounded-lg hover:bg-gray-100 transition-colors ${item.saved_at ? "text-amber-500" : "text-gray-300"}`}
-        >
-          <svg className="w-4 h-4" fill={item.saved_at ? "currentColor" : "none"} stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" />
-          </svg>
-        </button>
+      {/* 收藏入口只保留底部操作栏一处，避免卡片上出现两个收藏按钮 */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge tone={kind.tone}>{kind.label}</Badge>
+        <Badge tone={impact.tone}>{impact.label}</Badge>
+        {unread && <span className="text-[11px] text-blue-600">未读</span>}
       </div>
 
       <button type="button" onClick={() => onOpen(item.id)} className="block text-left mt-2 w-full group">

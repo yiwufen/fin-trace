@@ -8,10 +8,12 @@ interface Props {
   onStop?: () => void;
   /** 外部回填的追问草稿，只填入输入框，不自动发送 */
   draft?: string;
+  /** 草稿序号：重复点击同一场景卡片 / 同一草稿时递增，确保输入框被重新填充 */
+  draftKey?: number;
   onDraftConsumed?: () => void;
 }
 
-export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, onDraftConsumed }: Props) {
+export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, draftKey, onDraftConsumed }: Props) {
   const [text, setText] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -29,7 +31,7 @@ export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, o
       onDraftConsumed?.();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [draft, onDraftConsumed]);
+  }, [draft, draftKey, onDraftConsumed]);
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();

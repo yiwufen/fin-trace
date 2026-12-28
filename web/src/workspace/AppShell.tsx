@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { getMe } from "../api";
 import { UserApp, type UserAppHandle } from "../components/UserApp";
 import { navigate, useBrowserPath } from "../intelligence/hooks";
+import { resolveBackTarget } from "./back";
 import { Shell } from "./Shell";
 import { MeContext, WorkspaceContext, useMe, type MeResponse, type WorkspaceActions } from "./context";
 import { RouteErrorBoundary } from "../components/RouteErrorBoundary";
@@ -134,8 +135,18 @@ export function AppShell(): ReactNode {
   switch (route.name) {
     case "feed": page = <FeedPage />; break;
     case "watchlist": page = <WatchlistPage />; break;
-    case "company": page = <CompanyPage entityId={route.id} />; title = "公司档案"; back = { label: "关注", path: "/app/watchlist" }; break;
-    case "item": page = <ItemPage itemId={route.id} />; title = "证据详情"; back = { label: "情报", path: "/app" }; break;
+    case "company":
+      // 优先回到来源页（如从证据详情点进来就返回证据详情），没有来源时回到关注页
+      back = resolveBackTarget(path, "/app/watchlist");
+      page = <CompanyPage entityId={route.id} back={back} />;
+      title = "公司档案";
+      break;
+    case "item":
+      // 优先回到来源页（如从收藏页点进来就返回收藏页），没有来源时回到情报首页
+      back = resolveBackTarget(path, "/app");
+      page = <ItemPage itemId={route.id} back={back} />;
+      title = "证据详情";
+      break;
     case "saved": page = <SavedPage />; break;
     case "settings": page = <SettingsPage />; break;
     default: break;

@@ -1,17 +1,30 @@
-// 关注页 — 搜索候选、确认身份、关注/取消、提醒偏好与同步进度
-import { useCallback, useEffect, useState } from "react";
+// 关注页 — 搜索候选、确认身份、连续关注/取消、提醒偏好与同步进度
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { EntityCandidate, EntitySearchResponse, WatchlistEntry, WatchlistResponse } from "../types";
 import {
-  entityTypeLabel, formatRelative, resolutionPresentation, syncBadgePresentation, syncStatusLine, watchLabel,
+  entityTypeLabel, formatRelative, rankEntityCandidates, resolutionPresentation, syncBadgePresentation, syncStatusLine, watchLabel,
 } from "../format";
-import { useDebouncedValue, useInterval } from "../hooks";
+import { currentPath, useDebouncedValue, useInterval } from "../hooks";
 import { useMe, useWorkspace } from "../../workspace/context";
+import { companyPath, withFrom } from "../../workspace/back";
 import { Badge, Button, EmptyState, ErrorState, Loading, Toggle, inputClass } from "../components/ui";
 
 /** kind=syncing 的提示在同步结束后自动清除，避免与「已更新」徽标并存 */
 type Notice = { tone: "ok" | "error"; text: string; kind?: "syncing" } | null;
+
+/** 关注成功后的轻量 Toast：含直达公司档案入口，数秒后自动消失 */
+type WatchToast = {
+  id: number;
+  tone: "ok" | "error";
+  text: string;
+  href?: string;
+} | null;
+
+type CandidateFilter = "all" | "unwatched" | "watched";
+
+const TOAST_MS = 6000;
 
 export function WatchlistPage(): ReactNode {
   const { navigate } = useWorkspace();
@@ -22,6 +35,8 @@ export function WatchlistPage(): ReactNode {
   const [listError, setListError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [toast, setToast] = useState<WatchToast>(null);
+  const toastSeq = useRef(0);
 
   // 搜索
   const [query, setQuery] = useState("");
@@ -29,6 +44,7 @@ export function WatchlistPage(): ReactNode {
   const [search, setSearch] = useState<EntitySearchResponse | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [candidateFilter, setCandidateFilter] = useState<CandidateFilter>("all");
 
   const loadWatchlist = useCallback(async () => {
     try {
@@ -47,6 +63,15 @@ export function WatchlistPage(): ReactNode {
 
   useEffect(() => { void loadWatchlist(); }, [loadWatchlist]);
 
+  // Toast 自动消失：新 Toast 会重置计时
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => {
+      setToast((prev) => (prev && prev.id === toast.id ? null : prev));
+    }, TOAST_MS);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
   const hasInitializing = !!watchlist?.items.some((w) => !w.sync_status || w.sync_status.status === "initializing");
   // 同步进行中（用户点过「立即同步」或例行同步正在跑）加密轮询，完成后状态自动切回
   const hasSyncing = !!watchlist?.items.some((w) => w.sync_status?.syncing);
@@ -63,6 +88,11 @@ export function WatchlistPage(): ReactNode {
     return () => { cancelled = true; };
   }, [debounced]);
 
+  const watchedIds = useMemo(
+    () => new Set((watchlist?.items ?? []).map((entry) => entry.entity_id)),
+    [watchlist],
+  );
+
   const watch = useCallback(async (candidate: EntityCandidate) => {
     if (!candidate.subscribable) return;
     setBusyId(candidate.id);
@@ -71,23 +101,35 @@ export function WatchlistPage(): ReactNode {
       // search.query 是产生这批候选的搜索词：命中别名时服务端把它记为这家公司的显示名
       const result = await intelligenceApi.watch(candidate.id, search?.query);
       const label = result.entry ? watchLabel(result.entry) : candidate.name;
-      setNotice({ tone: "ok", text: result.created ? `已关注「${label}」，正在建立档案` : `你已经在关注「${label}」` });
-      setQuery("");
-      setSearch(null);
+      // 留在关注页继续添加：清掉旧 Toast，弹出带档案入口的新 Toast；搜索词与候选列表保留
+      setToast({
+        id: ++toastSeq.current,
+        tone: "ok",
+        text: result.created ? `已关注「${label}」，正在建立档案` : `你已经在关注「${label}」`,
+        href: withFrom(companyPath(candidate.id), currentPath()),
+      });
       await loadWatchlist();
-      void navigate(`/app/company/${encodeURIComponent(candidate.id)}`);
     } catch (err) {
-      setNotice({ tone: "error", text: errorMessage(err, "关注失败") });
+      setToast({ id: ++toastSeq.current, tone: "error", text: errorMessage(err, "关注失败") });
     } finally {
       setBusyId(null);
     }
-  }, [loadWatchlist, navigate, search]);
+  }, [loadWatchlist, search]);
+
+  const clearSearch = useCallback(() => {
+    setQuery("");
+    setSearch(null);
+    setSearchError(null);
+    setSearching(false);
+    setCandidateFilter("all");
+  }, []);
 
   const unwatch = useCallback(async (entry: WatchlistEntry) => {
     if (!window.confirm(`取消关注「${watchLabel(entry)}」？已收藏的情报会保留，后续不再提醒。`)) return;
     setBusyId(entry.entity_id);
     try {
       await intelligenceApi.unwatch(entry.entity_id);
+      setCandidateFilter("all");
       await loadWatchlist();
     } catch (err) {
       setNotice({ tone: "error", text: errorMessage(err, "取消关注失败") });
@@ -129,17 +171,34 @@ export function WatchlistPage(): ReactNode {
 
   const limit = watchlist?.limit ?? 10;
   const count = watchlist?.count ?? 0;
-  // 可关注的候选排前面，人物、产品等不支持的类型不占第一眼的位置（稳定排序，组内保持上游顺序）
-  const candidates = search ? [...search.candidates].sort((a, b) => Number(!!b.subscribable) - Number(!!a.subscribable)) : [];
-  const subscribableCount = candidates.filter((candidate) => candidate.subscribable).length;
+  const remaining = watchlist?.remaining ?? 0;
+  const limitReached = !!watchlist && remaining <= 0;
+  // 候选排序：可关注优先；同名候选中上市主体（基于现有字段启发式）排前并标识
+  const ranked = useMemo(
+    () => rankEntityCandidates(search?.candidates ?? [], search?.query ?? ""),
+    [search],
+  );
+  const watchedCandidateCount = ranked.filter((row) => watchedIds.has(row.candidate.id)).length;
+  // 已关注的候选都被取消时自动回到「全部」，避免筛选停在空列表
+  const activeFilter: CandidateFilter = watchedCandidateCount === 0 ? "all" : candidateFilter;
+  const candidates = ranked.filter((row) => {
+    if (activeFilter === "all") return true;
+    const watched = watchedIds.has(row.candidate.id);
+    return activeFilter === "watched" ? watched : !watched;
+  });
+  const subscribableCount = ranked.filter((row) => row.candidate.subscribable).length;
   // 候选全部是人物、产品等不支持的类型时直接说明原因，不让用户逐个去试；混合结果只提示一次
-  const allBlocked = candidates.length > 0 && subscribableCount === 0;
+  const allBlocked = ranked.length > 0 && subscribableCount === 0;
   const blockedMessage = allBlocked
     ? ""
-    : candidates.length > subscribableCount ? `另有 ${candidates.length - subscribableCount} 个候选是人物、产品等类型，暂不支持关注` : "";
+    : ranked.length > subscribableCount ? `另有 ${ranked.length - subscribableCount} 个候选是人物、产品等类型，暂不支持关注` : "";
   const searchMessage = allBlocked ? "没有找到可关注的公司：目前只支持关注公司与机构" : (search?.message ?? "");
+  const openProfile = useCallback((entityId: string) => {
+    navigate(withFrom(companyPath(entityId), currentPath()));
+  }, [navigate]);
 
   return (
+    <>
     <div className="max-w-3xl mx-auto px-4 md:px-6 py-4 md:py-6 space-y-6">
       <section className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
         <div className="flex items-baseline justify-between gap-3">
@@ -153,31 +212,84 @@ export function WatchlistPage(): ReactNode {
           <input
             type="search"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { setQuery(e.target.value); setCandidateFilter("all"); }}
             placeholder="输入公司全称或简称，例如：宁德时代"
-            className={`${inputClass} pl-9`}
+            className={`${inputClass} pl-9 pr-24 [&::-webkit-search-cancel-button]:appearance-none`}
             autoComplete="off"
           />
-          {searching && <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-400">搜索中…</span>}
+          <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            {searching && <span className="text-xs text-gray-400">搜索中…</span>}
+            {query && (
+              <button
+                type="button"
+                onClick={clearSearch}
+                className="rounded-md px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-gray-800 transition-colors"
+                aria-label="清空搜索"
+              >
+                清空
+              </button>
+            )}
+          </div>
         </div>
+        {limitReached && (
+          <p className="mt-2 text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-2">
+            关注已达上限（{limit} 家），取消部分关注后可继续添加。
+          </p>
+        )}
         {searchError && <p className="text-xs text-red-600 mt-2">{searchError}</p>}
         {search && !searching && (
           <div className="mt-3 space-y-2">
+            {ranked.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <p className="text-xs text-gray-400">
+                  共 {ranked.length} 个候选{watchedCandidateCount > 0 ? `，其中 ${watchedCandidateCount} 个已关注` : ""}
+                </p>
+                {watchedCandidateCount > 0 && ranked.length > 1 && (
+                  <div className="inline-flex rounded-lg bg-gray-100 p-0.5" role="tablist" aria-label="筛选候选">
+                    {([["all", "全部"], ["unwatched", "未关注"], ["watched", "已关注"]] as const).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeFilter === value}
+                        onClick={() => setCandidateFilter(value)}
+                        className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
+                          activeFilter === value ? "bg-white text-gray-800 font-medium shadow-sm" : "text-gray-500 hover:text-gray-700"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {searchMessage && (
               <p className={`text-xs ${search.ambiguous || search.degraded || allBlocked ? "text-amber-700 bg-amber-50 rounded-lg px-3 py-2" : "text-gray-500"}`}>{searchMessage}</p>
             )}
             {blockedMessage && (
               <p className="text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-2">{blockedMessage}</p>
             )}
-            {candidates.length === 0 ? (
+            {ranked.length === 0 ? (
               <p className="text-xs text-gray-400 px-1 py-2">未找到匹配的公司，请尝试全称或更准确的简称。</p>
-            ) : candidates.map((candidate) => {
+            ) : candidates.length === 0 ? (
+              <p className="text-xs text-gray-400 px-1 py-2">
+                当前筛选下没有候选。
+                <button type="button" onClick={() => setCandidateFilter("all")} className="ml-1 text-blue-600 hover:text-blue-800 underline underline-offset-2">查看全部</button>
+              </p>
+            ) : candidates.map(({ candidate, listedHighlight }) => {
               const resolution = resolutionPresentation(candidate.resolution_status);
+              const watched = watchedIds.has(candidate.id);
               return (
-                <div key={candidate.id} className="flex items-start gap-3 rounded-lg border border-gray-200 px-3 py-2.5">
+                <div
+                  key={candidate.id}
+                  className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 ${watched ? "border-emerald-200 bg-emerald-50/50" : "border-gray-200"}`}
+                >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-medium text-gray-800">{candidate.name}</span>
+                      <span className="text-sm font-medium text-gray-800 break-all">{candidate.name}</span>
+                      {listedHighlight && <Badge tone="violet">上市主体</Badge>}
+                      {watched && <Badge tone="green">已关注</Badge>}
                       <Badge tone={resolution.tone}>{resolution.label}</Badge>
                       {candidate.entity_type && <span className="text-xs text-gray-400">{entityTypeLabel(candidate.entity_type)}</span>}
                     </div>
@@ -185,9 +297,27 @@ export function WatchlistPage(): ReactNode {
                       <p className="text-xs text-gray-400 mt-0.5 truncate">别名：{candidate.aliases.join("、")}</p>
                     )}
                     {!candidate.subscribable && <p className="text-xs text-gray-400 mt-0.5">{candidate.blocked_reason ? "暂不支持关注" : resolution.hint}</p>}
+                    {watched && (
+                      <button
+                        type="button"
+                        onClick={() => openProfile(candidate.id)}
+                        className="mt-1 text-xs font-medium text-blue-600 hover:text-blue-800"
+                      >
+                        查看公司档案 →
+                      </button>
+                    )}
+                    {candidate.subscribable && !watched && limitReached && (
+                      <p className="text-xs text-amber-600 mt-0.5">关注已达上限，请先取消部分关注</p>
+                    )}
                   </div>
-                  <Button size="sm" variant="primary" disabled={!candidate.subscribable} loading={busyId === candidate.id} onClick={() => watch(candidate)}>
-                    关注
+                  <Button
+                    size="sm"
+                    variant={watched ? "secondary" : "primary"}
+                    disabled={watched || !candidate.subscribable || limitReached}
+                    loading={busyId === candidate.id}
+                    onClick={() => watch(candidate)}
+                  >
+                    {watched ? "已关注" : "关注"}
                   </Button>
                 </div>
               );
@@ -221,7 +351,7 @@ export function WatchlistPage(): ReactNode {
                 <article key={entry.entity_id} className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <button type="button" onClick={() => navigate(`/app/company/${encodeURIComponent(entry.entity_id)}`)} className="text-left">
+                      <button type="button" onClick={() => openProfile(entry.entity_id)} className="text-left">
                         <p className="text-sm font-semibold text-gray-900 hover:text-blue-700 truncate">{watchLabel(entry)}</p>
                       </button>
                       <p className="text-xs text-gray-400 mt-0.5">{entityTypeLabel(entry.entity_type)} · 关注于 {formatRelative(entry.created_at)}</p>
@@ -247,8 +377,8 @@ export function WatchlistPage(): ReactNode {
                       间接提醒
                       {!indirectOn && <span className="text-gray-400">（暂未开放）</span>}
                     </label>
-                    <div className="ml-auto flex items-center gap-1.5">
-                      <Button size="sm" variant="ghost" onClick={() => navigate(`/app/company/${encodeURIComponent(entry.entity_id)}`)}>档案</Button>
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+                      <Button size="sm" variant="ghost" onClick={() => openProfile(entry.entity_id)}>档案</Button>
                       <Button size="sm" variant="ghost" loading={isBusy} disabled={!!status?.syncing} onClick={() => syncNow(entry)}>
                         {status?.syncing ? "同步中…" : "立即同步"}
                       </Button>
@@ -262,5 +392,53 @@ export function WatchlistPage(): ReactNode {
         )}
       </section>
     </div>
+
+    {toast && (
+      <div className="fixed inset-x-0 bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 z-40 flex justify-center px-4 pointer-events-none">
+        <div
+          role={toast.tone === "error" ? "alert" : "status"}
+          aria-live="polite"
+          data-testid="watch-toast"
+          className={`pointer-events-auto flex w-full max-w-md items-start gap-2 rounded-xl px-3.5 py-2.5 text-white shadow-lg border ${
+            toast.tone === "ok" ? "bg-gray-900 border-gray-800" : "bg-red-600 border-red-700"
+          }`}
+        >
+          {toast.tone === "ok" ? (
+            <svg className="w-4 h-4 mt-0.5 shrink-0 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+            </svg>
+          ) : (
+            <svg className="w-4 h-4 mt-0.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+            </svg>
+          )}
+          <div className="min-w-0 flex-1 text-xs leading-relaxed">
+            <span className="break-words">{toast.text}</span>
+            {toast.href && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = toast.href;
+                  setToast(null);
+                  if (target) navigate(target);
+                }}
+                className="ml-2 inline font-medium text-blue-300 underline underline-offset-2 hover:text-blue-200 whitespace-nowrap"
+              >
+                查看公司档案 →
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="关闭提示"
+            className="shrink-0 -mr-1 -mt-0.5 rounded px-1 text-base leading-none text-gray-400 hover:text-white"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+    )}
+    </>
   );
 }

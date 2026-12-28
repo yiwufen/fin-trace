@@ -15,7 +15,7 @@ import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle } fr
 const SYNC_NOTICE = "正在同步，完成后自动更新状态";
 const WATCH_NOTICE = "已关注，正在建立档案";
 
-export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
+export function CompanyPage({ entityId, back }: { entityId: string; back?: { label: string; path: string } }): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
@@ -110,7 +110,7 @@ export function CompanyPage({ entityId }: { entityId: string }): ReactNode {
     return (
       <div className="max-w-3xl mx-auto px-4 py-6">
         <ErrorState message={error} onRetry={() => void load()} />
-        <div className="text-center mt-6"><Button variant="secondary" onClick={() => navigate("/app/watchlist")}>返回关注列表</Button></div>
+        <div className="text-center mt-6"><Button variant="secondary" onClick={() => navigate(back?.path ?? "/app/watchlist")}>返回{back?.label ?? "关注列表"}</Button></div>
       </div>
     );
   }
