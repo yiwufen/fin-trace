@@ -105,7 +105,7 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy
 - **tag 必须与 `package.json` version 一致** — `deploy.yml` 校验 `vX.Y.Z == v<version>`；发布前在 PR 中 `npm version X.Y.Z --no-git-tag-version`，避免版本号漂移
 - **主机 checkout 保持干净** — `scripts/deploy.sh` 预检拒绝脏工作区；仓库级配置修改提交进仓库，主机差异（`INGRESS_NETWORK`、`BASE_URL`、`FIN_TRACE_UID/GID`）放 `.env`，不在主机上手改追踪文件
 - **GHCR package 为 public** — 主机匿名拉取；镜像不含密钥（config/data 均为 volume 挂载，`.dockerignore` 排除）
-- **宿主机端口只绑 127.0.0.1** — 禁止直接暴露 3001；外部入口网络名通过 `.env` 的 `INGRESS_NETWORK` 配置（默认 `edge-net`，可按主机入口层设为 `knowledge-net` 等）
+- **宿主机端口只绑 127.0.0.1** — 禁止直接暴露 3001；默认接入共享外部入口网络 `edge-net`（`edge-caddy` / `edge-cloudflared` 在 `~/edge/`；与 `knowledge-net` 的 Neo4j 隔离，同时可经 `edge-net` 直连 `http://knowledge-mcp:8000/mcp`；需要时可通过 `.env` 的 `INGRESS_NETWORK` 覆盖）
 - **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制；运行时镜像移除 npm/corepack（Trivy 会扫描其捆绑依赖，曾因此阻断发布）
 - **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布单次构建 OCI 归档 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后原样推送 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
 - **部署脚本统一入口** — `scripts/deploy.sh`：预检 → 目标 tag 配置快照 → digest pull → compose 校验/拉取 → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前的 digest 与配置快照

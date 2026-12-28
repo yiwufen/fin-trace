@@ -26,7 +26,7 @@ GitHub Actions (发布构建)                     个人主机（与 news 同机
 - **CI 不再 SSH 推部署**：原百度云服务器（`182.61.1.77`）已停用，个人主机位于 NAT 后无公网 SSH 入口，改为由主机侧通用更新器（见 `news` 仓库 `deploy/updater/`）统一拉取 `fin-trace` 与 `news`
 - **tag 必须打在 main 分支的提交上**（`deploy.yml` 与 `host_updater.py` 均校验 tag commit 是 main 祖先；主机 `git pull origin main` 只同步部署脚本，Compose 配置取目标 tag 的提交快照）
 - 版本号 `vX.Y.Z`：X 破坏性变更、Y 功能、Z 修复
-- 入口网络：`docker-compose.yml` 通过外部网络 `INGRESS_NETWORK`（默认 `edge-net`，可在主机 `.env` 覆盖，例如与 `news` 同网络时设为 `knowledge-net`）接入反代/入口层；端口只绑 `127.0.0.1:3001`
+- 入口网络：`docker-compose.yml` 默认接入外部共享入口网络 `edge-net`（由主机 `~/edge/` 的 `edge-caddy` / `edge-cloudflared` 反代 `fin-trace:3001`，同时可通过 `edge-net` 直连同机 `http://knowledge-mcp:8000/mcp`，且与 `knowledge-net` 中的 `knowledge-neo4j` 隔离）；如需覆盖可在 `.env` 中设置 `INGRESS_NETWORK`；端口只绑 `127.0.0.1:3001`
 
 ## CI/CD 流水线
 
@@ -56,7 +56,7 @@ GitHub Actions (发布构建)                     个人主机（与 news 同机
 
 ### 1. 准备目录与配置
 
-在个人主机（与 `news` 同机）上克隆仓库并准备数据与配置：
+在个人主机（与 `news` 同机，已建好 `edge-net` 与 `~/edge/` 入口层）上克隆仓库并准备数据与配置：
 
 ```bash
 git clone https://github.com/yiwufen/fin-trace.git ~/fin-trace
@@ -65,21 +65,18 @@ cd ~/fin-trace
 # 1. 恢复备份的 data/ 与 config.json（或首次初始化）
 mkdir -p data
 cp config.example.json config.json
-# 编辑 config.json：填入 LLM API key；若与 news 同处一个 Docker 网络，
-# 可将 mcp.servers.knowledge-graph.url 指向内网 http://knowledge-mcp:8000/mcp
+# 编辑 config.json：填入 LLM API key；由于 knowledge-mcp 同样挂载在 edge-net，
+# 可将 mcp.servers.knowledge-graph.url 指向同机内网 http://knowledge-mcp:8000/mcp
 
 # 2. 确认 data/ 权限与容器运行 UID 一致（默认 1000:1000）
 id -u && id -g
 # 若主机用户非 1000:1000，可在 .env 中写入 FIN_TRACE_UID / FIN_TRACE_GID
 
-# 3. 按主机实际入口网络写入 .env（不入 git，更新脚本会自动保留这些键）
-cat >> .env <<'EOF'
-INGRESS_NETWORK=knowledge-net
-# BASE_URL=https://fin.yiyiyiwufeng.cn
-EOF
+# 3. 核对共享入口网络 edge-net 已存在（compose 默认即使用 edge-net，无需额外覆盖）
+docker network inspect edge-net
 ```
 
-> 确保 `.env` 中配置的外部网络已存在（例如 `docker network inspect knowledge-net`），且入口层已配好 `fin-trace:3001` 路由。
+> 确保 `~/edge/Caddyfile` 包含 `http://fin.yiyiyiwufeng.cn → fin-trace:3001`，且 Cloudflare Zero Trust 面板已添加 `fin.yiyiyiwufeng.cn → http://edge-caddy:80`。
 
 ### 2. 首次拉起服务
 
@@ -225,11 +222,11 @@ cd ~/fin-trace && docker compose stop fin-trace && tar czf ~/fin-trace-data-back
 
 | 项目 | 值 |
 |------|-----|
-| 主机 | 个人主机（与 `news` 同机，NAT 后无公网 SSH） |
-| 用户 | 默认 `deployer`（uid 1000；若主机用户不同，在 `.env` 中通过 `FIN_TRACE_UID`/`FIN_TRACE_GID` 覆盖） |
+| 主机 | 个人主机（WSL2，与 `news` 同机，NAT 后无公网 SSH） |
+| 用户 | `ywf`（uid 1000；若主机用户非 1000，在 `.env` 中通过 `FIN_TRACE_UID`/`FIN_TRACE_GID` 覆盖） |
 | 项目路径 | `~/fin-trace/`（compose/配置载体，不再构建） |
 | 镜像 | `ghcr.io/yiwufen/fin-trace`（public，provenance/SBOM） |
-| 入口网络 | `docker-compose.yml` 通过 `.env` 的 `INGRESS_NETWORK` 接入（默认 `edge-net`，可按主机入口层改为 `knowledge-net` 等） |
+| 入口网络 | 共享外部网络 `edge-net`（由 `~/edge/` 的 `edge-caddy` / `edge-cloudflared` 反代；可通过 `.env` 的 `INGRESS_NETWORK` 覆盖） |
 | 自动更新 | `news/deploy/updater/host_updater.py` + `host-auto-updater.timer`（每日 03:30 定时拉取，支持随时手动触发） |
 | Admin token | 见主机 `~/fin-trace/data/settings.json`（**不要写入文档/git**） |
 
