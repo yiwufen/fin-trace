@@ -157,6 +157,7 @@ async function handleTasksSend(
   // Async execution — don't block the response
   runExploration(explorationInput, (event: StepEvent) => {
     // Map each StepEvent to A2A progress
+    if (abortController.signal.aborted) return;
     if (event.type === "step_complete" || event.type === "finalize") {
       const current = getTask(taskId);
       if (current && current.status !== "working") {
@@ -166,8 +167,9 @@ async function handleTasksSend(
       }
       broadcastTaskProgress(taskId, event);
     }
-  })
+  }, undefined, abortController.signal)
     .then(({ output }) => {
+      if (abortController.signal.aborted) return;
       setTaskOutput(taskId, output);
       updateTaskStatus(
         taskId,
@@ -182,6 +184,7 @@ async function handleTasksSend(
       );
     })
     .catch((err) => {
+      if (abortController.signal.aborted) return;
       const msg = `探索失败: ${String(err?.message ?? err)}`;
       setTaskError(taskId, msg);
       updateTaskStatus(taskId, "failed", buildStatusMessage(msg));
@@ -262,6 +265,7 @@ async function handleTasksSendSubscribe(
 
   try {
     const { output } = await runExploration(explorationInput, (event: StepEvent) => {
+      if (abortController.signal.aborted) return;
       if (event.type === "step_complete" || event.type === "finalize") {
         const current = getTask(taskId);
         if (current && current.status !== "working") {
@@ -271,13 +275,15 @@ async function handleTasksSendSubscribe(
         }
         broadcastTaskProgress(taskId, event);
       }
-    });
+    }, undefined, abortController.signal);
+    if (abortController.signal.aborted) return;
 
     setTaskOutput(taskId, output);
     const summary = `探索完成: ${output.findings.length} 条发现, ${output.event_threads.length} 条事件脉络`;
     updateTaskStatus(taskId, "completed", buildStatusMessage(summary));
     broadcastTaskCompleted(taskId, summary);
   } catch (err) {
+    if (abortController.signal.aborted) return;
     const msg = `探索失败: ${String((err as Error)?.message ?? err)}`;
     setTaskError(taskId, msg);
     updateTaskStatus(taskId, "failed", buildStatusMessage(msg));

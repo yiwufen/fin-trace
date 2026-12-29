@@ -164,11 +164,20 @@ export async function deleteToken(token: string): Promise<{ deleted: boolean; se
 export function incrementUsage(token: string): ShareToken | null {
   const store = readStore();
   const t = store.tokens.find((x) => x.token === token);
-  if (!t) return null;
+  if (!t || t.disabled || t.usage_count >= t.usage_limit) return null;
   t.usage_count += 1;
   t.last_used_at = new Date().toISOString();
   writeStore(store);
   return t;
+}
+
+// 会话文件写入失败时，只退回本次计数，不覆盖其他会话的并发更新。
+export function refundUsage(token: string): void {
+  const store = readStore();
+  const record = store.tokens.find((x) => x.token === token);
+  if (!record || record.usage_count <= 0) return;
+  record.usage_count--;
+  writeStore(store);
 }
 
 // ─── 令牌会话管理 ───

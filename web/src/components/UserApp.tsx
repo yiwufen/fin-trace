@@ -1,3 +1,4 @@
+import { recoverTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
 import { lazy, Suspense, useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
@@ -6,7 +7,7 @@ import type {
 import {
   getMe, accountLogout,
   listUserSessions, createUserSession, getUserSessionMessages, deleteUserSessionApi, renameUserSession,
-  getUserSessionStatus, sendUserChat, createUserSSEConnection,
+  getUserSessionStatus, sendUserChat, cancelUserChat, createUserSSEConnection,
   type AccountUser, type UserSessionSummary,
 } from "../api";
 import { intelligenceApi } from "../intelligence/api";
@@ -82,11 +83,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     return () => { cancelled = true; };
   }, [active]);
 
-  interface SessionData {
-    messages: ChatMessage[];
-    isProcessing: boolean;
+  interface SessionData extends ChatDelivery {
     segments: TurnSegment[];
-    es: EventSource | null;
     reconnecting: boolean;
     reconnectTimer: ReturnType<typeof setTimeout> | null;
   }
@@ -95,10 +93,12 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     return { messages: [], isProcessing: false, segments: [], es: null, reconnecting: false, reconnectTimer: null };
   }
 
+  const [failure, setFailure] = useState<SendFailure>();
   const syncView = useCallback((sessionId: string) => {
     if (activeIdRef.current !== sessionId) return;
     const data = sessionsRef.current.get(sessionId);
     if (!data) return;
+    setFailure(data.failure);
     setViewMessages([...data.messages]);
     setViewProcessing(data.isProcessing);
     setViewSegments([...data.segments]);
@@ -117,12 +117,13 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const finishTurn = useCallback((sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d) return;
-    if (d.es) { d.es.close(); d.es = null; }
+    releaseDelivery(d);
     if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
     d.isProcessing = false;
     d.reconnecting = false;
     d.segments = [];
     syncView(sessionId);
+    if (d.failure) return;
     refreshUser();
     listUserSessions().then(setSessions).catch(() => {});
   }, [syncView, refreshUser]);
@@ -160,7 +161,20 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   }, []);
 
   // ─── SSE 连接工厂 ───
-  const connectSSE = useCallback((sessionId: string): EventSource => {
+  const finishStopped = useCallback((sessionId: string) => {
+    const d = sessionsRef.current.get(sessionId);
+    if (!d?.isProcessing) return;
+    d.segments = d.segments.map((s) =>
+      s.type === "tool" && s.status === "running" ? { ...s, status: "error", error: "已停止调查" } : s
+    );
+    buildFinalMessage(sessionId);
+    d.messages.push({ role: "assistant", content: "已停止调查", created_at: new Date().toISOString() });
+    finishTurn(sessionId);
+  }, [buildFinalMessage, finishTurn]);
+
+  const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
+    const target = sending ?? sessionsRef.current.get(sessionId)?.turnId;
+    if (!target) throw new Error("缺少调查轮次");
     const es = createUserSSEConnection(sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -214,6 +228,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
         syncView(sessionId);
       },
       onFinalize: () => {},
+      onCancelled: () => finishStopped(sessionId),
       onMessageComplete: (payload) => {
         const d = sessionsRef.current.get(sessionId);
         if (d) {
@@ -235,6 +250,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
           ? `当前模型不可用：${error.replace(/^当前模型不可用：/, "")}`
           : `处理出错：${error}`;
         const errMsg: ChatMessage = { role: "assistant", content: text, created_at: new Date().toISOString() };
+        buildFinalMessage(sessionId);
         d.messages.push(errMsg);
         // turn 结束：清除处理中状态，恢复输入框
         finishTurn(sessionId);
@@ -244,6 +260,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       onConnectionLost: () => {
         const d = sessionsRef.current.get(sessionId);
         if (!d || !d.isProcessing) return;
+        if (d.send && !d.send.pending) return; // 建连失败由 prepareSend 回填草稿
         if (d.es) { d.es.close(); d.es = null; }
         d.reconnecting = true;
         syncView(sessionId);
@@ -261,9 +278,10 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
         };
         scheduleRecover(0);
       },
-    });
+    }, target);
+    watchHandshake(es, sending, () => sessionsRef.current.get(sessionId), () => recoverRef.current?.(sessionId));
     return es;
-  }, [syncView, refreshUser, buildFinalMessage, finishTurn]);
+  }, [syncView, refreshUser, buildFinalMessage, finishTurn, finishStopped]);
 
   // ─── 断线恢复 ───
   const recoverRef = useRef<((sessionId: string) => void) | null>(null);
@@ -271,20 +289,18 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const attemptRecover = useCallback(async (sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d || !d.isProcessing) return;
-    const { running } = await getUserSessionStatus(sessionId);
-    if (!d.isProcessing) return;
-    if (running) {
-      d.reconnecting = true;
-      if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
-      d.segments = [];
-      syncView(sessionId);
-      d.es = connectSSE(sessionId);
-    } else {
-      const res = await getUserSessionMessages(sessionId);
-      if (!d.isProcessing) return;
-      d.messages = res.messages;
-      finishTurn(sessionId);
-    }
+    await recoverTurn(d,
+      () => getUserSessionStatus(sessionId),
+      async () => (await getUserSessionMessages(sessionId))?.messages ?? [],
+      () => {
+        d.reconnecting = true;
+        if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
+        d.segments = [];
+        d.es = connectSSE(sessionId);
+        syncView(sessionId);
+      },
+      () => finishTurn(sessionId),
+    );
   }, [connectSSE, syncView, finishTurn]);
 
   useEffect(() => { recoverRef.current = attemptRecover; }, [attemptRecover]);
@@ -329,7 +345,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
           const data = createSessionData();
           data.messages = res.messages;
           sessionsRef.current.set(s.id, data);
-          if (res.processing) {
+          if (res.processing && res.turn_id) {
+            data.turnId = res.turn_id;
             data.isProcessing = true;
             data.es = connectSSE(s.id);
           }
@@ -349,7 +366,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   }, [syncView, connectSSE]);
 
   // ─── 发送消息 ───
-  const handleSend = useCallback((text: string) => {
+  const handleSend = useCallback((text: string, retryId?: string) => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
     let data = sessionsRef.current.get(sessionId);
@@ -363,30 +380,27 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     data.reconnecting = false;
     data.segments = [];
 
-    const userMsg: ChatMessage = { role: "user", content: text, created_at: new Date().toISOString() };
-    data.messages.push(userMsg);
+    sendTurn(data, text,
+      (turn) => connectSSE(sessionId, turn),
+      (turn, signal, requestId) => sendUserChat(sessionId, text.trim(), turn, signal, requestId),
+      () => finishTurn(sessionId),
+      (turn) => cancelUserChat(sessionId, turn),
+      retryId,
+    );
     syncView(sessionId);
-
-    data.es = connectSSE(sessionId);
-    data.es.addEventListener("connected", () => {
-      sendUserChat(sessionId, text).catch((err) => {
-        console.error("[user] send error:", err);
-        finishTurn(sessionId);
-      });
-    }, { once: true });
   }, [connectSSE, syncView, finishTurn]);
 
   const handleStop = useCallback(() => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
-    const d = sessionsRef.current.get(sessionId);
-    if (!d?.isProcessing) return;
-    if (d.es) { d.es.close(); d.es = null; }
-    d.segments = d.segments.map((s) =>
-      s.type === "tool" && s.status === "running" ? { ...s, status: "completed" as const } : s
+    const data = sessionsRef.current.get(sessionId);
+    if (!data) return;
+    void stopTurn(data,
+      (turn) => cancelUserChat(sessionId, turn),
+      () => finishStopped(sessionId),
+      () => syncView(sessionId),
     );
-    finishTurn(sessionId);
-  }, [finishTurn]);
+  }, [finishStopped, syncView]);
 
   // ─── 会话切换 ───
   const switchToSession = useCallback(async (sessionId: string) => {
@@ -402,30 +416,32 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       try {
         const res = await getUserSessionMessages(sessionId);
         data.messages = res.messages;
-        if (res.processing && !data.isProcessing) {
+        if (res.processing && res.turn_id && !data.isProcessing) {
+          data.turnId = res.turn_id;
           data.isProcessing = true;
           data.es = connectSSE(sessionId);
         }
       } catch { /* ignore */ }
     } else {
       const sseBroken = !data.es || data.es.readyState === EventSource.CLOSED;
-      if (sseBroken) {
+      if (sseBroken && data.isProcessing) {
+        void attemptRecover(sessionId);
+      } else if (sseBroken) {
         try {
-          const { running } = await getUserSessionStatus(sessionId);
-          if (running && !data.isProcessing) {
+          const generation = data.generation;
+          const status = await getUserSessionStatus(sessionId);
+          if (generation !== data.generation) return;
+          if (status.running && status.turn_id && !data.isProcessing) {
+            data.turnId = status.turn_id;
             data.isProcessing = true;
             data.segments = [];
             data.es = connectSSE(sessionId);
-          } else if (!running && data.isProcessing) {
-            const res = await getUserSessionMessages(sessionId);
-            data.messages = res.messages;
-            finishTurn(sessionId);
           }
         } catch { /* ignore */ }
       }
     }
     syncView(sessionId);
-  }, [connectSSE, syncView, finishTurn, onSessionChange]);
+  }, [connectSSE, syncView, attemptRecover, onSessionChange]);
 
   // ─── 会话操作 ───
   // ─── 情报 → 调查草稿（T14：新建会话、只预填、不自动发送、不扣次） ───
@@ -484,7 +500,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     if (!confirm("确认删除此会话？对话记录将无法恢复。")) return;
     try {
       const d = sessionsRef.current.get(sessionId);
-      if (d?.es) { d.es.close(); }
+      if (d) releaseDelivery(d);
+      if (d?.reconnectTimer) clearTimeout(d.reconnectTimer);
       sessionsRef.current.delete(sessionId);
       await deleteUserSessionApi(sessionId);
       const remaining = sessions.filter((s) => s.id !== sessionId);
@@ -509,7 +526,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     return () => {
       sessionsRef.current.forEach((d) => {
         if (d.reconnectTimer) clearTimeout(d.reconnectTimer);
-        if (d.es) d.es.close();
+        releaseDelivery(d);
       });
     };
   }, []);
@@ -640,8 +657,9 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
               messages={viewMessages}
               isProcessing={viewProcessing}
               segments={viewSegments}
-              onSend={exhausted ? () => {} : handleSend}
+              onSend={handleSend}
               onStop={handleStop}
+              failure={failure}
               reconnecting={reconnectingBanner}
               draft={externalDraft}
               onDraftConsumed={consumeExternalDraft}

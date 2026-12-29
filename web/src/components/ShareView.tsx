@@ -1,10 +1,11 @@
+import { recoverTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
 import { useState, useCallback, useRef, useEffect } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
   StepEvent, ToolStartEvent, ExplorationSummary,
 } from "../types";
 import {
-  getPublicTokenInfo, sendPublicChat, createPublicSSEConnection,
+  getPublicTokenInfo, sendPublicChat, cancelPublicChat, createPublicSSEConnection,
   listPublicSessions, createPublicSession, getPublicSessionMessages, deletePublicSession,
   getPublicSessionStatus,
   type PublicTokenInfo, type TokenSessionSummary,
@@ -17,11 +18,8 @@ interface Props {
 
 // ─── 每会话持久状态（存在 ref Map 中，切换视图不丢失）───
 
-interface SessionData {
-  messages: ChatMessage[];
-  isProcessing: boolean;
+interface SessionData extends ChatDelivery {
   segments: TurnSegment[];
-  es: EventSource | null;
   /** SSE 断线后正在尝试重连（区别于正常处理中） */
   reconnecting: boolean;
   /** 重连定时器句柄（用于清理） */
@@ -88,10 +86,12 @@ export function ShareView({ token }: Props) {
   const [reconnectingBanner, setReconnectingBanner] = useState(false);
 
   /** 从 sessionsRef 同步 React 视图状态（仅当 sessionId 是当前活跃会话时） */
+  const [failure, setFailure] = useState<SendFailure>();
   const syncView = useCallback((sessionId: string) => {
     if (activeIdRef.current !== sessionId) return;
     const data = sessionsRef.current.get(sessionId);
     if (!data) return;
+    setFailure(data.failure);
     setViewMessages([...data.messages]);
     setViewProcessing(data.isProcessing);
     setViewSegments([...data.segments]);
@@ -109,13 +109,14 @@ export function ShareView({ token }: Props) {
   const finishTurn = useCallback((sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d) return;
-    if (d.es) { d.es.close(); d.es = null; }
+    releaseDelivery(d);
     if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
     d.isProcessing = false;
     d.reconnecting = false;
     d.reconnectAttempts = 0;
     d.segments = [];
     syncView(sessionId);
+    if (d.failure) return;
     refreshInfo();
     listPublicSessions(token).then(setSessions).catch(() => {});
   }, [syncView, refreshInfo, token]);
@@ -154,7 +155,20 @@ export function ShareView({ token }: Props) {
 
   // ─── SSE 连接工厂（回调更新 sessionsRef，通过 syncView 驱动视图）───
 
-  const connectSSE = useCallback((sessionId: string): EventSource => {
+  const finishStopped = useCallback((sessionId: string) => {
+    const d = sessionsRef.current.get(sessionId);
+    if (!d?.isProcessing) return;
+    d.segments = d.segments.map((s) =>
+      s.type === "tool" && s.status === "running" ? { ...s, status: "error", error: "已停止调查" } : s
+    );
+    buildFinalMessage(sessionId);
+    d.messages.push({ role: "assistant", content: "已停止调查", created_at: new Date().toISOString() });
+    finishTurn(sessionId);
+  }, [buildFinalMessage, finishTurn]);
+
+  const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
+    const target = sending ?? sessionsRef.current.get(sessionId)?.turnId;
+    if (!target) throw new Error("缺少调查轮次");
     const es = createPublicSSEConnection(token, sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -208,6 +222,7 @@ export function ShareView({ token }: Props) {
         syncView(sessionId);
       },
       onFinalize: () => {},
+      onCancelled: () => finishStopped(sessionId),
       onMessageComplete: (payload) => {
         const d = sessionsRef.current.get(sessionId);
         if (d) {
@@ -229,6 +244,7 @@ export function ShareView({ token }: Props) {
           ? `当前模型不可用：${error.replace(/^当前模型不可用：/, "")}`
           : `处理出错：${error}`;
         const errMsg: ChatMessage = { role: "assistant", content: text, created_at: new Date().toISOString() };
+        buildFinalMessage(sessionId);
         d.messages.push(errMsg);
         // turn 结束：清除处理中状态，恢复输入框
         finishTurn(sessionId);
@@ -239,6 +255,7 @@ export function ShareView({ token }: Props) {
         const d = sessionsRef.current.get(sessionId);
         if (!d || !d.isProcessing) return;
         // 不判死：后端探索可能仍在跑。标记重连中，启动指数退避。
+        if (d.send && !d.send.pending) return; // 建连失败由 prepareSend 回填草稿
         if (d.es) { d.es.close(); d.es = null; }
         d.reconnecting = true;
         syncView(sessionId);
@@ -260,9 +277,10 @@ export function ShareView({ token }: Props) {
         };
         scheduleRecover(0);
       },
-    });
+    }, target);
+    watchHandshake(es, sending, () => sessionsRef.current.get(sessionId), () => recoverRef.current?.(sessionId));
     return es;
-  }, [token, syncView, refreshInfo, buildFinalMessage, finishTurn]);
+  }, [token, syncView, refreshInfo, buildFinalMessage, finishTurn, finishStopped]);
 
   // ─── 断线恢复核心：查后端真实状态，决定重连还是收尾 ───
   // 通过 ref 暴露给 connectSSE 的 onConnectionLost（避免循环依赖）
@@ -272,25 +290,19 @@ export function ShareView({ token }: Props) {
     const d = sessionsRef.current.get(sessionId);
     if (!d || !d.isProcessing) return;
 
-    const { running } = await getPublicSessionStatus(token, sessionId);
-    if (!d.isProcessing) return; // 期间可能已被 finishTurn
-
-    if (running) {
-      // 后端仍在跑 → 重连 SSE，buffer 会重放完整事件流（含 text_delta）
-      d.reconnecting = true;
-      d.reconnectAttempts = 0;
-      if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
-      // 清空 segments，重连后由 buffer 重放重建（避免新旧事件拼接错乱）
-      d.segments = [];
-      syncView(sessionId);
-      d.es = connectSSE(sessionId);
-    } else {
-      // 后端已结束 → 拉取最终结果，正常收尾
-      const res = await getPublicSessionMessages(token, sessionId);
-      if (!d.isProcessing) return;
-      d.messages = res.messages;
-      finishTurn(sessionId);
-    }
+    await recoverTurn(d,
+      () => getPublicSessionStatus(token, sessionId),
+      async () => (await getPublicSessionMessages(token, sessionId))?.messages ?? [],
+      () => {
+        d.reconnecting = true;
+        d.reconnectAttempts = 0;
+        if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
+        d.segments = [];
+        d.es = connectSSE(sessionId);
+        syncView(sessionId);
+      },
+      () => finishTurn(sessionId),
+    );
   }, [token, connectSSE, syncView, finishTurn]);
 
   // 暴露给 onConnectionLost
@@ -347,7 +359,8 @@ export function ShareView({ token }: Props) {
           data.messages = res.messages;
           sessionsRef.current.set(s.id, data);
           // 如果后端仍在处理，重建 SSE 连接
-          if (res.processing) {
+          if (res.processing && res.turn_id) {
+            data.turnId = res.turn_id;
             data.isProcessing = true;
             data.es = connectSSE(s.id);
           }
@@ -369,7 +382,7 @@ export function ShareView({ token }: Props) {
   }, [token, syncView, connectSSE]);
 
   // ─── 发送消息 ───
-  const handleSend = useCallback((text: string) => {
+  const handleSend = useCallback((text: string, retryId?: string) => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
 
@@ -386,35 +399,27 @@ export function ShareView({ token }: Props) {
     data.reconnectAttempts = 0;
     data.segments = [];
 
-    const userMsg: ChatMessage = { role: "user", content: text, created_at: new Date().toISOString() };
-    data.messages.push(userMsg);
+    sendTurn(data, text,
+      (turn) => connectSSE(sessionId, turn),
+      (turn, signal, requestId) => sendPublicChat(token, text.trim(), sessionId, turn, signal, requestId),
+      () => finishTurn(sessionId),
+      (turn) => cancelPublicChat(token, sessionId, turn),
+      retryId,
+    );
     syncView(sessionId);
-
-    // 建立 SSE 连接
-    data.es = connectSSE(sessionId);
-
-    // 等待 SSE connected 事件后发送 HTTP 请求
-    data.es.addEventListener("connected", () => {
-      sendPublicChat(token, text, sessionId).catch((err) => {
-        console.error("[share] send error:", err);
-        finishTurn(sessionId);
-      });
-    }, { once: true });
   }, [token, connectSSE, syncView, finishTurn]);
 
-  // ─── 停止 ───
   const handleStop = useCallback(() => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
-    const d = sessionsRef.current.get(sessionId);
-    if (!d?.isProcessing) return;
-    if (d.es) { d.es.close(); d.es = null; }
-    // 截断运行中的 segment
-    d.segments = d.segments.map((s) =>
-      s.type === "tool" && s.status === "running" ? { ...s, status: "completed" as const } : s
+    const data = sessionsRef.current.get(sessionId);
+    if (!data) return;
+    void stopTurn(data,
+      (turn) => cancelPublicChat(token, sessionId, turn),
+      () => finishStopped(sessionId),
+      () => syncView(sessionId),
     );
-    finishTurn(sessionId);
-  }, [finishTurn]);
+  }, [token, finishStopped, syncView]);
 
   // ─── 会话切换：只改视角，不动 SSE ───
   const switchToSession = useCallback(async (sessionId: string) => {
@@ -431,7 +436,8 @@ export function ShareView({ token }: Props) {
       try {
         const res = await getPublicSessionMessages(token, sessionId);
         data.messages = res.messages;
-        if (res.processing && !data.isProcessing) {
+        if (res.processing && res.turn_id && !data.isProcessing) {
+          data.turnId = res.turn_id;
           data.isProcessing = true;
           data.es = connectSSE(sessionId);
         }
@@ -440,24 +446,24 @@ export function ShareView({ token }: Props) {
       // data 已存在：复核后端真实状态（修复切回卡死的假完成）
       // 仅当本地认为不在处理、或 SSE 已断但可能仍在跑时查询
       const sseBroken = !data.es || data.es.readyState === EventSource.CLOSED;
-      if (sseBroken) {
+      if (sseBroken && data.isProcessing) {
+        void attemptRecover(sessionId);
+      } else if (sseBroken) {
         try {
-          const { running } = await getPublicSessionStatus(token, sessionId);
-          if (running && !data.isProcessing) {
+          const generation = data.generation;
+          const status = await getPublicSessionStatus(token, sessionId);
+          if (generation !== data.generation) return;
+          if (status.running && status.turn_id && !data.isProcessing) {
+            data.turnId = status.turn_id;
             data.isProcessing = true;
             data.segments = [];
             data.es = connectSSE(sessionId);
-          } else if (!running && data.isProcessing) {
-            // 后端已结束但本地仍显示处理中 → 拉最终结果收尾
-            const res = await getPublicSessionMessages(token, sessionId);
-            data.messages = res.messages;
-            finishTurn(sessionId);
           }
         } catch { /* ignore */ }
       }
     }
     syncView(sessionId);
-  }, [token, syncView, connectSSE, finishTurn]);
+  }, [token, syncView, connectSSE, attemptRecover]);
 
   // ─── 会话操作 ───
   const [creatingSession, setCreatingSession] = useState(false);
@@ -484,7 +490,8 @@ export function ShareView({ token }: Props) {
     try {
       // 先关闭 SSE 并清理
       const d = sessionsRef.current.get(sessionId);
-      if (d?.es) { d.es.close(); }
+      if (d) releaseDelivery(d);
+      if (d?.reconnectTimer) clearTimeout(d.reconnectTimer);
       sessionsRef.current.delete(sessionId);
 
       await deletePublicSession(token, sessionId);
@@ -503,7 +510,7 @@ export function ShareView({ token }: Props) {
     return () => {
       sessionsRef.current.forEach((d) => {
         if (d.reconnectTimer) clearTimeout(d.reconnectTimer);
-        if (d.es) d.es.close();
+        releaseDelivery(d);
       });
     };
   }, []);
@@ -624,12 +631,14 @@ export function ShareView({ token }: Props) {
           </span>
         </div>
         <ChatView
+          key={activeSessionId ?? "none"}
           sessionId={activeSessionId ?? ""}
           messages={viewMessages}
           isProcessing={viewProcessing}
           segments={viewSegments}
-          onSend={exhausted ? () => {} : handleSend}
+          onSend={handleSend}
           onStop={handleStop}
+          failure={failure}
           reconnecting={reconnectingBanner}
         />
         {/* 重连提示横幅：SSE 断线后正在恢复 */}

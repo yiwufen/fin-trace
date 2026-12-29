@@ -1,7 +1,9 @@
+import type { SendFailure } from "../chat-send";
 import { useState, useRef, useCallback, useEffect } from "react";
 
 interface Props {
-  onSend: (text: string) => void;
+  failure?: SendFailure;
+  onSend: (text: string, retryId?: string) => void;
   isProcessing?: boolean;
   /** 处理中但实际是断线重连状态（非活跃任务） */
   reconnecting?: boolean;
@@ -13,12 +15,30 @@ interface Props {
   onDraftConsumed?: () => void;
 }
 
-export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, draftKey, onDraftConsumed }: Props) {
-  const [text, setText] = useState("");
+export function shouldSubmitEnter(
+  event: Pick<KeyboardEvent, "isComposing" | "keyCode">,
+  composing: boolean,
+  sinceCompositionEnd: number,
+): boolean {
+  // Safari 有时先发 compositionend，再发确认候选词的 Enter。
+  return !composing && !event.isComposing && event.keyCode !== 229 && sinceCompositionEnd >= 50;
+}
+
+export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop, draft, draftKey, onDraftConsumed }: Props) {
+  const [text, setText] = useState(failure?.text ?? "");
+  // 编辑过的输入属于新提问，即使后来又改回相同文字。
+  const [edited, setEdited] = useState<SendFailure>();
+  const retryId = failure && edited !== failure && text === failure.text ? failure.requestId : undefined;
+  const composing = useRef(false);
+  const endedAt = useRef(-Infinity);
+  useEffect(() => {
+    if (failure) setText((current) => current || failure.text);
+  }, [failure]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (!draft) return;
+    setEdited(failure);
     setText(draft);
     // 先聚焦与自适应高度，再通知父组件清空 draft：同步消费会触发本 effect 的 cleanup 清掉定时器
     const timer = window.setTimeout(() => {
@@ -36,15 +56,20 @@ export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, d
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
     if (!trimmed || isProcessing) return;
-    onSend(trimmed);
+    onSend(text, retryId);
     setText("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
-  }, [text, isProcessing, onSend]);
+  }, [text, isProcessing, onSend, retryId]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey) {
+      const elapsed = performance.now() - endedAt.current;
+      if (!shouldSubmitEnter(e.nativeEvent, composing.current, elapsed)) {
+        if (!composing.current && !e.nativeEvent.isComposing && elapsed < 50) e.preventDefault();
+        return;
+      }
       e.preventDefault();
       if (isProcessing) return;
       handleSend();
@@ -52,6 +77,7 @@ export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, d
   };
 
   const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    setEdited(failure);
     setText(e.target.value);
     const el = e.target;
     el.style.height = "auto";
@@ -60,42 +86,34 @@ export function ChatInput({ onSend, isProcessing, reconnecting, onStop, draft, d
 
   return (
     <div className="px-4 pt-2 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
+      {failure && <p role="alert" className="max-w-3xl mx-auto mb-2 text-sm text-red-700">{failure.reason}</p>}
       <div className="max-w-3xl mx-auto flex gap-2 items-end bg-white border border-gray-200 rounded-2xl shadow-sm p-2">
         <textarea
           ref={textareaRef}
           value={isProcessing ? "" : text}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; endedAt.current = performance.now(); }}
           onChange={handleInput}
           onKeyDown={handleKeyDown}
-          placeholder={isProcessing ? (reconnecting ? "正在恢复连接…" : "思考中...") : "输入消息，如：分析宁德时代供应链风险"}
+          placeholder={isProcessing ? (reconnecting ? "正在恢复连接…" : "思考中...") : "输入消息，如分析供应链风险"}
           disabled={isProcessing}
           rows={1}
           className="flex-1 px-4 py-2 rounded-xl bg-gray-50 text-sm focus:bg-white focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 resize-none"
         />
         {isProcessing ? (
-          // 重连期间：灰色弱化的"取消重连"，区别于活跃任务的红色"停止"
-          // 用户仍可放弃重连，但视觉上明确这不是"取消正在跑的探索"
-          reconnecting ? (
-            <button
-              onClick={onStop}
-              className="px-4 py-2.5 bg-gray-200 text-gray-600 text-sm rounded-xl hover:bg-gray-300 transition-colors font-medium shrink-0"
-            >
-              取消重连
-            </button>
-          ) : (
-            <button
-              onClick={onStop}
-              className="px-5 py-2.5 bg-red-600 text-white text-sm rounded-xl hover:bg-red-700 transition-colors font-medium shrink-0"
-            >
-              停止
-            </button>
-          )
+          <button
+            onClick={onStop}
+            className="px-5 py-2.5 bg-red-600 text-white text-sm rounded-xl hover:bg-red-700 transition-colors font-medium shrink-0"
+          >
+            停止
+          </button>
         ) : (
           <button
             onClick={handleSend}
             disabled={!text.trim()}
             className="px-5 py-2.5 bg-blue-600 text-white text-sm rounded-xl hover:bg-blue-700 disabled:bg-gray-300 transition-colors font-medium shrink-0"
           >
-            发送
+            {retryId ? "重试" : "发送"}
           </button>
         )}
       </div>

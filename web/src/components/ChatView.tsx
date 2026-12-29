@@ -1,3 +1,4 @@
+import type { SendFailure } from "../chat-send";
 import { useCallback, useMemo, useRef, useEffect, useState } from "react";
 import type { ChatMessage, TurnSegment, ToolSegment } from "../types";
 import { MessageBubble, ExplorationResultInline } from "./MessageBubble";
@@ -12,7 +13,8 @@ interface Props {
   messages: ChatMessage[];
   isProcessing: boolean;
   segments: TurnSegment[];
-  onSend: (text: string) => void;
+  failure?: SendFailure;
+  onSend: (text: string, retryId?: string) => void;
   onStop: () => void;
   /** 处理中但实际是断线重连状态（非活跃任务） */
   reconnecting?: boolean;
@@ -27,6 +29,7 @@ export function ChatView({
   messages,
   isProcessing,
   segments,
+  failure,
   onSend,
   onStop,
   reconnecting,
@@ -115,7 +118,7 @@ export function ChatView({
         )}
       </div>
 
-      <ChatInput onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} draftKey={draftSeq} onDraftConsumed={consumeResearchDraft} />
+      <ChatInput failure={failure} onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} draftKey={draftSeq} onDraftConsumed={consumeResearchDraft} />
       {researchSummary && (
         <ResearchWorkbench
           summary={researchSummary}

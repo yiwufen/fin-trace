@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 // MCP client 封装 — 连接 knowledge-graph MCP 服务
 // 对应 design-docs/tools.md 的 MCP 映射 + design-docs/error-handling.md 的降级逻辑
 
@@ -76,7 +77,11 @@ export class KgMcpClient {
 
   // ─── 连接管理 ───
 
-  async connect(): Promise<void> {
+  private signal?: AbortSignal;
+
+  async connect(signal?: AbortSignal): Promise<void> {
+    this.signal = signal;
+    signal?.throwIfAborted();
     const kg = this.serverConfig ?? readConfig().mcp.servers.knowledge_graph;
     const url = new URL(kg.url);
     const transportType = kg.transport ?? "streamable-http";
@@ -96,16 +101,28 @@ export class KgMcpClient {
       this.transport = new StreamableHTTPClientTransport(url, { requestInit });
     }
 
-    await this.client.connect(this.transport);
-    this.connected = true;
+    // legacy SSE 在收到 endpoint 前 SDK 的 start() 可能永不结算。
+    let rejectAbort: (reason: unknown) => void;
+    const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+    const abort = () => {
+      rejectAbort(signal?.reason);
+      void this.close().catch(() => {});
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([this.client.connect(this.transport, { signal }), aborted]);
+      signal?.throwIfAborted();
+      this.connected = true;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
   }
 
   async close(): Promise<void> {
-    if (this.transport) {
-      await this.transport.close();
-      this.transport = null;
-    }
+    const transport = this.transport;
+    this.transport = null;
     this.connected = false;
+    await transport?.close();
   }
 
   // ─── 工具调用入口 ───
@@ -140,6 +157,7 @@ export class KgMcpClient {
         total_count: 1,
       };
     } catch (err) {
+      this.signal?.throwIfAborted();
       if (!(err instanceof McpDeterministicError)) {
         this._state.consecutiveErrors++;
 
@@ -185,10 +203,11 @@ export class KgMcpClient {
   }
 
   private async executeMcpCall(mcpCall: ReturnType<typeof mapToMcpCall>): Promise<unknown> {
+    this.signal?.throwIfAborted();
     const result = await this.client.callTool(
       { name: mcpCall.method, arguments: mcpCall.params as unknown as Record<string, unknown> },
       undefined,
-      { timeout: MCP_TIMEOUT_MS },
+      { timeout: MCP_TIMEOUT_MS, signal: this.signal },
     );
 
     // MCP 错误
@@ -245,6 +264,6 @@ export class KgMcpClient {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return delay(ms, undefined, { signal: this.signal });
   }
 }

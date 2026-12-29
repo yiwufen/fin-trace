@@ -11,7 +11,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   findUserByEmail, getUser, createUser, listUsers,
-  incrementUserUsage, disableUser, setUserQuota, deleteUser,
+  incrementUserUsage, refundUserUsage, disableUser, setUserQuota, deleteUser,
   createUserSession, listUserSessions, getUserSession, deleteUserSession, renameUserSession,
   type User,
 } from "./user-store.js";
@@ -27,7 +27,7 @@ import { handleIntelligenceRequest } from "./intelligence/handler.js";
 import { getIntelligence } from "./intelligence/index.js";
 
 // 从 api.ts 复用的工具
-import { sendJSON, readBody, CORS_HEADERS, handleChat, handleSSE, isExplorationRunning } from "./api.js";
+import { sendJSON, readBody, CORS_HEADERS, handleChat, handleCancel, handleSSE, currentTurn, isExplorationRunning } from "./api.js";
 
 const log = createLogger("account");
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 天，与 auth/session.ts 的 TTL 一致
@@ -314,29 +314,21 @@ async function handleSessionAction(
     sendJSON(res, 200, {
       messages: session.messages ?? [],
       processing: isExplorationRunning(sessionId),
+      turn_id: currentTurn(sessionId),
     });
     return;
   }
 
+  if (sub === "cancel" && req.method === "POST") return handleCancel(sessionId, res, req);
+
   // POST /api/account/sessions/:id/chat — 发送消息（配额检查 + 复用 handleChat）
   if (sub === "chat" && req.method === "POST") {
-    // 配额检查（在并发检查之前，避免浪费配额）
-    if (user.usage_count >= user.usage_limit) {
-      sendJSON(res, 403, { error: "使用次数已用完", remaining: 0, limit: user.usage_limit });
-      return;
-    }
-    // 并发检查（不计次）
-    if (isExplorationRunning(sessionId)) {
-      sendJSON(res, 409, { error: "上一条消息还在处理中，请稍候", remaining: user.usage_limit - user.usage_count });
-      return;
-    }
-    // 确认可派发 → 计次
-    incrementUserUsage(user.id);
+    // 必须先识别重试，额度用尽时仍允许取回已付费的结果。
     // 预读取 body 并注入（handleChat 支持从 _preReadBody 读取，避免重复消费流）
     const body = await readBody(req);
     (req as unknown as Record<string, unknown>)._preReadBody = body;
     // 复用核心聊天逻辑（防并发、SSE 广播、断线恢复 buffer 全部共用）
-    await handleChat(sessionId, req, res);
+    await handleChat(sessionId, req, res, () => incrementUserUsage(user.id) ? () => refundUserUsage(user.id) : null);
     return;
   }
 
@@ -348,7 +340,7 @@ async function handleSessionAction(
 
   // GET /api/account/sessions/:id/status — 断线恢复状态查询
   if (sub === "status" && req.method === "GET") {
-    sendJSON(res, 200, { running: isExplorationRunning(sessionId) });
+    sendJSON(res, 200, { running: isExplorationRunning(sessionId), turn_id: currentTurn(sessionId) });
     return;
   }
 

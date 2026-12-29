@@ -1,3 +1,4 @@
+import { cancelSession } from "./session-runs.js";
 // 会话持久化 — JSON 文件存储 — 对应 design-docs/frontend-design.md 第四节
 //
 // 文件结构: data/sessions/<uuid>.json
@@ -82,7 +83,43 @@ export async function createSession(title?: string, ownerId?: string): Promise<S
   return session;
 }
 
-export async function getSession(id: string): Promise<Session | null> {
+// 同一会话的读改写和删除串行化。失败只影响当前操作，后续操作仍可继续。
+const pending = new Map<string, Promise<void>>();
+
+function ordered<T>(id: string, action: () => Promise<T>): Promise<T> {
+  const result = (pending.get(id) ?? Promise.resolve()).then(action);
+  const tail = result.then(() => {}, () => {});
+  pending.set(id, tail);
+  void tail.then(() => { if (pending.get(id) === tail) pending.delete(id); });
+  return result;
+}
+
+export function getSession(id: string): Promise<Session | null> {
+  return ordered(id, () => readSession(id));
+}
+
+export function addExploration(id: string, exploration: Exploration) {
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    if (!session) return false;
+    session.explorations.push(exploration);
+    await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+    return true;
+  });
+}
+
+export function markCancelled(id: string, explorationId: string) {
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    const item = session?.explorations.find((e) => e.id === explorationId);
+    if (!item || !session) return;
+    item.status = "cancelled";
+    session.updated_at = item.completed_at = new Date().toISOString();
+    await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+  });
+}
+
+async function readSession(id: string): Promise<Session | null> {
   try {
     const raw = await readFile(sessionPath(id), "utf-8");
     const session = JSON.parse(raw) as Session;
@@ -145,23 +182,28 @@ export async function updateSession(
   id: string,
   patch: Partial<Pick<Session, "title">>,
 ): Promise<Session | null> {
-  const session = await getSession(id);
-  if (!session) return null;
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    if (!session) return null;
 
-  if (patch.title !== undefined) session.title = patch.title;
-  session.updated_at = new Date().toISOString();
+    if (patch.title !== undefined) session.title = patch.title;
+    session.updated_at = new Date().toISOString();
 
-  await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
-  return session;
+    await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+    return session;
+  });
 }
 
 export async function deleteSession(id: string): Promise<boolean> {
-  try {
-    await unlink(sessionPath(id));
-    return true;
-  } catch {
-    return false;
-  }
+  cancelSession(id);
+  return ordered(id, async () => {
+    try {
+      await unlink(sessionPath(id));
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 // ─── 归档 / 恢复 ───
@@ -171,12 +213,14 @@ export async function deleteSession(id: string): Promise<boolean> {
  * 幂等：重复归档返回 true。会话不存在返回 false。
  */
 export async function archiveSession(id: string): Promise<boolean> {
-  const session = await getSession(id);
-  if (!session) return false;
-  session.archived = true;
-  session.archived_at = session.archived_at ?? new Date().toISOString();
-  await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
-  return true;
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    if (!session) return false;
+    session.archived = true;
+    session.archived_at = session.archived_at ?? new Date().toISOString();
+    await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+    return true;
+  });
 }
 
 /**
@@ -184,13 +228,15 @@ export async function archiveSession(id: string): Promise<boolean> {
  * 幂等：未归档会话恢复同样返回 true。会话不存在返回 false。
  */
 export async function restoreSession(id: string): Promise<boolean> {
-  const session = await getSession(id);
-  if (!session) return false;
-  delete session.archived;
-  delete session.archived_at;
-  session.updated_at = new Date().toISOString();
-  await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
-  return true;
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    if (!session) return false;
+    delete session.archived;
+    delete session.archived_at;
+    session.updated_at = new Date().toISOString();
+    await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+    return true;
+  });
 }
 
 /** 归档会话摘要（归档列表用，不含探索记录） */
@@ -244,31 +290,57 @@ export async function listArchivedSessions(ownerId?: string): Promise<ArchivedSe
 export async function appendChatMessages(
   sessionId: string,
   newMessages: ChatMessage[],
+  requiredTurn?: string,
 ): Promise<void> {
-  const session = await getSession(sessionId);
-  if (!session) return;
+  return ordered(sessionId, async () => {
+    const session = await readSession(sessionId);
+    if (!session) return;
 
-  session.messages.push(...newMessages);
-  session.updated_at = new Date().toISOString();
-  await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+    if (requiredTurn && !session.messages.some((m) => m.turn_id === requiredTurn)) return;
+    session.messages.push(...newMessages);
+    session.updated_at = new Date().toISOString();
+    await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+  });
 }
 
-/**
- * 原子操作：同时更新标题和追加消息，避免竞态覆盖。
- * 用于自动命名场景——标题更新和用户消息持久化必须在同一次读写中完成。
- */
-export async function updateSessionTitleAndAppend(
-  sessionId: string,
-  newTitle: string,
-  newMessages: ChatMessage[],
-): Promise<void> {
-  const session = await getSession(sessionId);
-  if (!session) return;
+// 只返回同一会话、同一逻辑请求的历史，不能包含下一轮。
+export function previousChat(messages: ChatMessage[], requestId: string, content: string) {
+  const start = messages.findIndex((m) => (m.request_id ?? m.turn_id) === requestId);
+  if (start < 0) return;
+  const first = messages[start];
+  if (first.content !== content) return "conflict" as const;
+  const end = messages.findIndex((m, i) => i > start && !!m.turn_id);
+  const through = end < 0 ? messages : messages.slice(0, end);
+  if (through.length === start + 1) return "pending" as const;
+  return { status: "replayed", turn_id: first.turn_id, messages: through };
+}
 
-  session.title = newTitle;
-  session.messages.push(...newMessages);
-  session.updated_at = new Date().toISOString();
-  await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+// 在注册运行实例的同一调用栈入队，后到的停止记录不能抢在用户消息之前。
+export function beginChat(id: string, message: ChatMessage, reserve?: () => (() => void) | null) {
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    if (!session) return "missing" as const;
+    // 与扣额、提问落盘共用串行队列，避免查重后另一请求抢先接单。
+    if (message.request_id) {
+      const previous = previousChat(session.messages, message.request_id, String(message.content));
+      if (previous) return previous;
+    }
+    const refund = reserve?.();
+    if (refund === null) return "exhausted" as const;
+    const history = session.messages.slice();
+    if (session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title)) {
+      session.title = String(message.content).slice(0, 40);
+    }
+    session.messages.push(message);
+    session.updated_at = new Date().toISOString();
+    try {
+      await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+    } catch (err) {
+      refund?.();
+      throw err;
+    }
+    return history;
+  });
 }
 
 // ─── 探索记录操作 ───
@@ -297,26 +369,28 @@ export async function appendStep(
   explorationId: string,
   event: StepEvent,
 ): Promise<void> {
-  const session = await getSession(sessionId);
-  if (!session) return;
+  return ordered(sessionId, async () => {
+    const session = await readSession(sessionId);
+    if (!session) return;
 
-  const exploration = session.explorations.find((e) => e.id === explorationId);
-  if (!exploration) return;
+    const exploration = session.explorations.find((e) => e.id === explorationId);
+    if (!exploration) return;
 
-  exploration.steps.push({
-    step: event.step,
-    phase: event.phase,
-    decision: event.decision,
-    tools_used: event.tools_used,
-    new_entities: event.new_entities,
-    new_findings_count: event.new_findings_count,
-    total_findings: event.total_findings,
-    total_entities: event.total_entities,
-    total_events: event.total_events,
+    exploration.steps.push({
+      step: event.step,
+      phase: event.phase,
+      decision: event.decision,
+      tools_used: event.tools_used,
+      new_entities: event.new_entities,
+      new_findings_count: event.new_findings_count,
+      total_findings: event.total_findings,
+      total_entities: event.total_entities,
+      total_events: event.total_events,
+    });
+
+    session.updated_at = new Date().toISOString();
+    await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
   });
-
-  session.updated_at = new Date().toISOString();
-  await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
 }
 
 export async function completeExploration(
@@ -325,24 +399,26 @@ export async function completeExploration(
   output: ExplorationOutput,
   serializedState?: SerializedState,
 ): Promise<void> {
-  const session = await getSession(sessionId);
-  if (!session) return;
+  return ordered(sessionId, async () => {
+    const session = await readSession(sessionId);
+    if (!session) return;
 
-  const exploration = session.explorations.find((e) => e.id === explorationId);
-  if (!exploration) return;
+    const exploration = session.explorations.find((e) => e.id === explorationId);
+    if (!exploration) return;
 
-  exploration.status = "completed";
-  exploration.output = output;
-  exploration.completed_at = new Date().toISOString();
-  if (serializedState) exploration.serialized_state = serializedState;
+    exploration.status = "completed";
+    exploration.output = output;
+    exploration.completed_at = new Date().toISOString();
+    if (serializedState) exploration.serialized_state = serializedState;
 
-  // 自动更新会话标题（首次探索时）
-  if (session.explorations.indexOf(exploration) === 0 && session.title === "新会话") {
-    session.title = exploration.goal.slice(0, 40);
-  }
+    // 自动更新会话标题（首次探索时）
+    if (session.explorations.indexOf(exploration) === 0 && session.title === "新会话") {
+      session.title = exploration.goal.slice(0, 40);
+    }
 
-  session.updated_at = new Date().toISOString();
-  await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+    session.updated_at = new Date().toISOString();
+    await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+  });
 }
 
 export async function failExploration(
@@ -350,33 +426,35 @@ export async function failExploration(
   explorationId: string,
   error: string,
 ): Promise<void> {
-  const session = await getSession(sessionId);
-  if (!session) return;
+  return ordered(sessionId, async () => {
+    const session = await readSession(sessionId);
+    if (!session) return;
 
-  const exploration = session.explorations.find((e) => e.id === explorationId);
-  if (!exploration) return;
+    const exploration = session.explorations.find((e) => e.id === explorationId);
+    if (!exploration) return;
 
-  exploration.status = "error";
-  exploration.completed_at = new Date().toISOString();
-  if (!exploration.output) {
-    exploration.output = {
-      findings: [],
-      event_threads: [],
-      exploration_meta: {
-        completion_reason: "frontier_empty",
-        stats: {
-          steps: exploration.steps.length,
-          entities_visited: 0,
-          findings_count: 0,
-          events_buffered: 0,
-          tokens_used: 0,
+    exploration.status = "error";
+    exploration.completed_at = new Date().toISOString();
+    if (!exploration.output) {
+      exploration.output = {
+        findings: [],
+        event_threads: [],
+        exploration_meta: {
+          completion_reason: "frontier_empty",
+          stats: {
+            steps: exploration.steps.length,
+            entities_visited: 0,
+            findings_count: 0,
+            events_buffered: 0,
+            tokens_used: 0,
+          },
+          exploration_log: [],
+          reliability_note: `探索失败: ${error}`,
         },
-        exploration_log: [],
-        reliability_note: `探索失败: ${error}`,
-      },
-    };
-  }
+      };
+    }
 
-  session.updated_at = new Date().toISOString();
-  await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+    session.updated_at = new Date().toISOString();
+    await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+  });
 }
