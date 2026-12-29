@@ -1,5 +1,5 @@
 // 公司档案 — 身份、同步范围、近期事件、已核验关联；事件可直接生成调查草稿
-import { MarketPanel, marketTime } from "../components/MarketPanel";
+import { MarketPanel } from "../components/MarketPanel";
 import { useCallback, useEffect, useState, useRef } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
@@ -7,7 +7,7 @@ import type { Anchor, EntityDetail, EventRecord, RelationRecord } from "../types
 import {
   buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, formatDate,
   formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
-      eventTimeLabel, eventTypeLabel, participantLabel, syncBadgePresentation,
+      companyEventTime, eventTypeLabel, participantLabel, syncBadgePresentation,
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
@@ -284,9 +284,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
                   <button type="button" className="w-full text-left" onClick={() => setExpanded(isOpen ? null : event.ku_id)}>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
                       {anchor && <Badge tone={anchor.risk ? "amber" : "blue"}>{anchor.risk ? "风险" : "常规"}</Badge>}
-                      <span>{anchor && event.event_time && event.event_time.length > 10 && event.time_grain !== "day"
-                        ? marketTime(event.event_time) + " 北京时间"
-                        : event.event_time ? eventTimeLabel(event) : "时间缺失"}</span>
+                      <span>{event.event_time ? companyEventTime(event, anchor?.date) : "时间缺失"}</span>
                       <span className="rounded bg-gray-100 px-1.5 py-0.5 text-gray-500">{eventTypeLabel(event.event_type)}</span>
                       <span className="font-mono">KU {event.ku_id}</span>
                     </div>
@@ -309,7 +307,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
                         {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
                       </p>
                       <div className="pt-1">
-                        <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event), `调查：${companyLabel}`)}>
+                        <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event, anchor?.date), `调查：${companyLabel}`)}>
                           就此事件生成调查草稿
                         </Button>
                       </div>

@@ -246,6 +246,6 @@ export interface Quote {
 export interface WatchQuote { entity_id: string; secid: string | null; quote: Quote | null; pending: boolean; degraded: boolean }
 export interface Bar { date: string; open: number; close: number; high: number; low: number }
 export interface Anchor { date: string; risk: boolean; event: EventRecord }
-export type Market = { status: "unsupported" | "unbound" | "unavailable" } | {
+export type Market = { status: "unsupported" | "ambiguous" | "unmatched" | "unbound" | "unavailable" } | {
   status: "bound"; stock: Stock; quote: Quote | null; bars: Bar[]; history_stale: boolean; anchors: Anchor[];
 }

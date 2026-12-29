@@ -131,7 +131,26 @@ function toEventRecord(row: EventRow, participants: EventEntityRow[]): EventReco
   };
 }
 
+/** 在画像请求发出前取号，同毫秒或跨连接也按请求顺序比较。 */
+export function nextProfileOrder(db: IntelligenceDatabase): number {
+  return db.get<{ seq: number }>(
+    "UPDATE schema_meta SET value=value+1 WHERE key='market_profile_order' RETURNING CAST(value AS INTEGER) AS seq",
+  )!.seq;
+}
+
+export function writeMarketProfile(
+  db: IntelligenceDatabase, id: string, kgId: string, secid: string, name: string, order: number, now: number,
+): void {
+  db.run(
+    `UPDATE entities SET market_secid=?, market_symbol=?, market_name=?, market_bound_at=?,
+       market_authoritative=1, market_profile_order=?, market_match_state=NULL
+     WHERE id=? AND kg_entity_id=? AND market_profile_order < ?`,
+    secid, secid.split(".")[1], name, now, order, id, kgId, order,
+  );
+}
+
 export interface EntityInput {
+  profileOrder?: number;
   secid?: string;
   kg_entity_id?: string | null;
   canonical_name: string;
@@ -171,10 +190,10 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
 
     // 上游画像提供权威 secid 后优先采用，不改动个人校准。
     if (input.kg_entity_id && input.secid && /^(?:[01]\.\d{6}|116\.\d{5})$/.test(input.secid)) {
-      db.run("UPDATE entities SET market_secid=?, market_symbol=?, market_name=?, market_bound_at=?, market_authoritative=1 WHERE id=?",
-        input.secid, input.secid.split(".")[1], input.canonical_name, now, row.id);
+      writeMarketProfile(db, row.id, input.kg_entity_id, input.secid, input.canonical_name,
+        input.profileOrder ?? nextProfileOrder(db), now);
     } else if (existing && input.canonical_name && existing.canonical_name !== input.canonical_name) {
-      db.run("UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL WHERE id=? AND market_authoritative=0", row.id);
+      db.run("UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL, market_match_state=NULL WHERE id=? AND market_authoritative=0", row.id);
     }
 
     const known = new Set(

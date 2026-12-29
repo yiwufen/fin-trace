@@ -33,6 +33,7 @@ try {
       slow = false,
       release,
       requests = 0;
+    let marketStatus = "bound";
     const date = "2026-12-29",
       company = {
         id: "test",
@@ -60,17 +61,23 @@ try {
     await page.route("**/api/**", async (route) => {
       const path = new URL(route.request().url()).pathname.split("/").pop();
       if (route.request().method() === "DELETE") watching = false;
+      const hk = { name: "同名公司", symbol: "00700", secid: "116.00700" };
+      if (path === "market" && route.request().method() === "PUT") {
+        assert.equal(route.request().postDataJSON().secid, hk.secid);
+        marketStatus = "bound";
+      }
       const data = {
         sessions: { id: "abc", title: "测试", created_at: new Date().toISOString() },
         messages: { messages: [], processing: false },
-        me: { user: { id: "a", username: "测试" }, sessions: [], intelligence_enabled: true },
+        me: { user: { id: "a", username: "测试", remaining: 10 }, sessions: [], intelligence_enabled: true },
         test: { entity: company, watching, aliases: [], sync_status: status, event_count: count },
         status: { status: { ...status, syncing: false } },
         events: { items: [event(0)] },
         relations: { items: [] },
         market: {
-          status: "bound",
-          stock,
+          status: marketStatus,
+          candidates: [{ ...stock, name: hk.name }, hk],
+          stock: company.canonical_name === "同名公司" ? hk : stock,
           quote: null,
           bars: [bar],
           anchors: Array.from({ length: count }, (_, i) => ({ date, risk: !i, event: event(i) })),
@@ -128,6 +135,49 @@ try {
         added.includes("风险"),
     );
     assert.equal(visible, 0);
+    // 直接从锚点发起草稿，检查最终输入框，不只验证格式化函数。
+    watching = true;
+    await page.reload();
+    if (width === 390) await marker.tap();
+    else await marker.click();
+    await page.getByRole("button", { name: "就此事件生成调查草稿" }).click();
+    const input = page.locator("textarea").first();
+    await input.waitFor();
+    const draft = await input.inputValue();
+    assert(draft.includes("交易日：2026-12-29；事件时间：2026-12-29 00:10 北京时间"));
+    assert(draft.includes("KU：test-0"));
+    console.log(
+      width,
+      draft.split("\n").find((line) => line.includes("交易日：")),
+    );
+    await input.press("Control+Home");
+    for (let i = 0; i < (width === 390 ? 7 : 3); i++) await input.press("ArrowDown");
+    await shot("draft");
+
+    const open = async (state, name) => {
+      company.canonical_name = name;
+      marketStatus = state;
+      await page.goto(server.resolvedUrls.local[0] + "app/company/test");
+    };
+    await open("unmatched", "贵州茅台酒股份有限公司");
+    await page.getByText(/未精确匹配/).waitFor();
+    assert((await detail.innerText()).includes("2026-12-29 00:10 北京时间"));
+    await shot("unmatched");
+    await open("ambiguous", "同名公司");
+    await page.getByText(/有多个同名证券/).waitFor();
+    await page.getByRole("button", { name: "校准代码" }).click();
+    await page.getByPlaceholder("A 股或港股代码、简称").fill("同名公司");
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    const option = page.getByRole("button", { name: /绑定 .*116\.00700/ });
+    await option.waitFor();
+    await shot("ambiguous");
+    await option.click();
+    await page.getByText(/116\.00700 · 港元/).waitFor();
+    await shot("calibrated");
+    await open("unsupported", "英伟达");
+    await page.getByText("暂未覆盖该市场行情，事件情报持续追踪").waitFor();
+    assert.equal(await marker.count(), 0);
+    await shot("unsupported");
     await page.close();
   }
 } finally {

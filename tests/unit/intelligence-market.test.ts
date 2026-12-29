@@ -45,6 +45,7 @@ const service = new MarketService(
   marketGateway(async (name, args) => {
     if (name === "search_stocks") {
       searches++;
+      if (args.query === "英伟达") return { candidates: [] };
       return { candidates: [a, hk, { ...a, asset_type: "index" }] };
     }
     return {
@@ -69,6 +70,14 @@ const full = ensureEntity(db, {
   aliases: ["贵州茅台"],
 }).id;
 await service.resolve(full);
+const beforeCachedRead = searches;
+assert.equal((await service.profile("a", full, "30d")).status, "unmatched");
+assert.equal(searches, beforeCachedRead);
+const noHits = new MarketService(
+  db,
+  marketGateway(async () => ({ candidates: [] })),
+);
+assert.equal((await noHits.profile("a", entity("贵州茅台酒股份有限公司"), "30d")).status, "unmatched");
 assert.equal(
   db.get<{ market_secid: string }>("SELECT market_secid FROM entities WHERE id=?", full)?.market_secid,
   null,
@@ -83,7 +92,7 @@ const strict = new MarketService(
   db,
   marketGateway(async () => ({ candidates: [parent] })),
 );
-assert.equal((await strict.profile("a", child.id, "30d")).status, "unsupported");
+assert.equal((await strict.profile("a", child.id, "30d")).status, "unmatched");
 const original = await service.watchlist("b");
 assert.equal(original.items[0].quote?.change_pct, -0.42);
 assert.equal(original.degraded, true);
@@ -100,7 +109,17 @@ const ambiguous = new MarketService(
   db,
   marketGateway(async () => ({ candidates: [a, hk].map((c) => ({ ...c, name: "同名公司" })) })),
 );
-assert.equal((await ambiguous.profile("a", entity("同名公司"), "30d")).status, "unsupported");
+const dual = entity("同名公司");
+assert.equal((await ambiguous.profile("a", dual, "30d")).status, "ambiguous");
+assert.equal(
+  db.get<{ market_secid: string | null }>("SELECT market_secid FROM entities WHERE id=?", child.id)
+    ?.market_secid,
+  null,
+);
+insertWatch(db, "dual", dual, settings);
+assert.equal(await ambiguous.calibrate("dual", dual, hk.secid, "同名公司"), 200);
+assert.equal((await ambiguous.watchlist("dual")).items[0].secid, hk.secid);
+assert.equal((await ambiguous.profile("other", dual, "30d")).status, "ambiguous");
 
 for (let i = 0; i < 51; i++) insertWatch(db, "bulk", entity("公司" + i, "1." + String(600000 + i)), settings);
 insertWatch(db, "bulk", entity("重复证券", "1.600000"), settings);
@@ -265,6 +284,51 @@ ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名" });
 assert.equal((await authority.watchlist("b")).items[0].secid, hk.secid);
 ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名", secid: a.secid });
 assert.equal((await authority.watchlist("b")).items[0].secid, a.secid);
+
+// 晚到的后台画像不能覆盖同一毫秒写入的较新前台结果，个人重选、解绑互不影响。
+insertWatch(db, "manual", id, settings);
+assert.equal(await service.calibrate("manual", id, hk.secid, hk.name), 200);
+let release!: () => void;
+const pause = new Promise<void>((done) => {
+  release = done;
+});
+const older = new MarketService(
+  db,
+  marketGateway(async (_tool, args) => {
+    if (!(args.entities as string[]).includes("更名")) return { entities: [] };
+    await pause;
+    return { entities: [{ entity_id: a.name, canonical_name: "更名", secid: hk.secid }] };
+  }),
+);
+const pending = older.refreshAuthority();
+ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名", secid: a.secid }, 1234);
+release();
+await pending;
+assert.equal((await service.watchlist("b")).items[0].secid, a.secid);
+assert.equal(
+  db.get<{ market_bound_at: number }>("SELECT market_bound_at FROM entities WHERE id=?", id)?.market_bound_at,
+  1234,
+);
+assert.equal((await service.watchlist("manual")).items[0].secid, hk.secid);
+assert.equal((await service.watchlist("a")).items[0].secid, null);
+
+// 两次后台刷新逆序完成时，按发起顺序保留较新代码。
+let unblock!: () => void;
+const barrier = new Promise<void>((done) => {
+  unblock = done;
+});
+const first = new MarketService(
+  db,
+  marketGateway(async () => {
+    await barrier;
+    return { entities: [{ entity_id: a.name, canonical_name: "更名", secid: parent.secid }] };
+  }),
+).refreshAuthority();
+await authority.refreshAuthority();
+unblock();
+await first;
+assert.equal((await service.watchlist("b")).items[0].secid, hk.secid);
+ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名", secid: a.secid });
 
 // 上游主源 5 秒超时后返回的旧快照不应被本地提前截断。
 const fallback = new MarketService(

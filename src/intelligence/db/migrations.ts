@@ -232,6 +232,17 @@ BEGIN
 END;
 `,
   },
+  {
+    version: 9,
+    name: "market-profile-order-and-match-state",
+    sql: `
+ALTER TABLE entities ADD COLUMN market_profile_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE entities ADD COLUMN market_match_state TEXT;
+-- 旧版空结果未区分无候选和待确认，下次补齐时重新判断。
+UPDATE entities SET market_bound_at=NULL WHERE market_secid IS NULL;
+INSERT INTO schema_meta(key,value) VALUES ('market_profile_order','0');
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

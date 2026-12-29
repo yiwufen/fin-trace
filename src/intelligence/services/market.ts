@@ -1,7 +1,7 @@
 import { DEFAULT_INTELLIGENCE_CONFIG } from "../config.js";
 import { extractEntityProfiles } from "../kg/normalize.js";
 import type { IntelligenceDatabase as DB } from "../db/database.js";
-import { getEventsByKuIds } from "../db/repositories.js";
+import { getEventsByKuIds, nextProfileOrder, writeMarketProfile } from "../db/repositories.js";
 import { isObject, marketGateway } from "../kg/market.js";
 
 export interface Stock {
@@ -15,9 +15,10 @@ interface BindingRow {
   secid: string | null;
   name: string | null;
   market_bound_at: number | null;
+  market_match_state: "unmatched" | "ambiguous" | "unsupported" | null;
 }
 const bindingSql = `SELECT e.id,e.canonical_name,COALESCE(w.market_override,e.market_secid) secid,
- COALESCE(w.market_override_name,e.market_name) name,e.market_bound_at
+ COALESCE(w.market_override_name,e.market_name) name,e.market_bound_at,e.market_match_state
  FROM entities e LEFT JOIN watchlists w ON w.entity_id=e.id AND w.user_id=?`;
 
 const oneDay = 86400000;
@@ -139,6 +140,7 @@ export class MarketService {
   }
   // 已关注主体也要接收后续画像更正。按 KG ID 校验后写入，不按名称猜测归属。
   async refreshAuthority() {
+    const order = nextProfileOrder(this.db);
     const rows = this.db.all<{ id: string; kg_entity_id: string; canonical_name: string }>(
       `SELECT DISTINCT e.id,e.kg_entity_id,e.canonical_name FROM entities e JOIN watchlists w ON w.entity_id=e.id
        WHERE e.kg_entity_id IS NOT NULL AND e.resolution_status='verified'`,
@@ -154,16 +156,7 @@ export class MarketService {
       for (const profile of extractEntityProfiles(result)) {
         const row = batch.find((e) => e.kg_entity_id === profile.kg_entity_id);
         if (!row || !profile.secid || !validSecid(profile.secid)) continue;
-        this.db.run(
-          `UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=?,market_authoritative=1
-          WHERE id=? AND kg_entity_id=?`,
-          profile.secid,
-          profile.secid.split(".")[1],
-          profile.name,
-          Date.now(),
-          row.id,
-          row.kg_entity_id,
-        );
+        writeMarketProfile(this.db, row.id, row.kg_entity_id, profile.secid, profile.name, order, Date.now());
       }
     }
   }
@@ -225,12 +218,21 @@ export class MarketService {
     if (!candidates || this.stopped) return false;
     const exact = candidates.filter((c) => c.name.trim() === query.trim());
     const stock = exact.length === 1 ? exact[0] : null;
+    // 全称可能查不到证券简称，不能据此判定市场未覆盖。
+    const state = stock
+      ? null
+      : exact.length > 1
+        ? "ambiguous"
+        : candidates.length || /股份有限公司$/.test(query)
+          ? "unmatched"
+          : "unsupported";
     this.db.run(
-      "UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=? WHERE id=? AND canonical_name=? AND market_secid IS NULL",
+      "UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=?,market_match_state=? WHERE id=? AND canonical_name=? AND market_secid IS NULL",
       stock?.secid ?? null,
       stock?.symbol ?? null,
       stock?.name ?? null,
       Date.now(),
+      state,
       id,
       row.canonical_name,
     );
@@ -290,7 +292,8 @@ export class MarketService {
       row = read();
     }
     const secid = row?.secid;
-    if (!secid) return { status: secid === "" ? "unbound" : "unsupported", degraded: false };
+    if (!secid)
+      return { status: secid === "" ? "unbound" : (row?.market_match_state ?? "unmatched"), degraded: false };
     const start_date = exchangeDate(now - (range === "30d" ? 29 : 89) * oneDay),
       end_date = exchangeDate(now);
     const [quotes, history] = await Promise.all([

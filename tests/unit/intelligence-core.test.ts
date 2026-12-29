@@ -54,7 +54,7 @@ const iso = new Date(now).toISOString();
 
 await test("迁移版本与表结构", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 8);
+  assert.equal(row?.user_version, 9);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
   for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);

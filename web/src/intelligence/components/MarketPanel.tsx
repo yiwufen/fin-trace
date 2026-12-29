@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { marketTime } from "../format";
 import { intelligenceApi, errorMessage } from "../api";
 import type { Anchor, Bar, Market, Stock, WatchQuote } from "../types";
 import { Button, Card, inputClass } from "./ui";
@@ -10,13 +11,6 @@ const price = (x: number | null, signed = false) =>
       x.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 3, useGrouping: false });
 const percent = (x: number | null) => (x === null ? "—" : price(x, true) + "%");
 const tone = (x: number | null) => (!x ? "text-gray-700" : x > 0 ? "text-red-600" : "text-emerald-700");
-export function marketTime(value: string | null) {
-  if (!value) return "时间未知";
-  const date = new Date(/(Z|[+-]\d\d:?\d\d)$/i.test(value) ? value : value + "+08:00");
-  return Number.isFinite(+date)
-    ? new Date(+date + 28800000).toISOString().slice(0, 16).replace("T", " ")
-    : "时间未知";
-}
 export function QuoteLabel({ item }: { item?: WatchQuote }) {
   if (!item?.secid) {
     if (item?.pending) return <p className="text-xs text-gray-500">正在匹配行情</p>;
@@ -315,6 +309,18 @@ export function MarketPanel({
             "行情加载中…"
           ) : data.status === "unbound" ? (
             "已解绑股票代码"
+          ) : data.status === "ambiguous" ? (
+            watching ? (
+              "有多个同名证券，请校准代码"
+            ) : (
+              "有多个同名证券，关注后可校准代码"
+            )
+          ) : data.status === "unmatched" ? (
+            watching ? (
+              "未精确匹配，请用股票代码或简称校准"
+            ) : (
+              "未精确匹配，关注后可手动校准"
+            )
           ) : data.status === "unavailable" ? (
             "行情暂不可用"
           ) : (

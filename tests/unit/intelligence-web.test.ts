@@ -163,6 +163,17 @@ await test("间接线索的草稿带关联路径、核验状态与依据 KU；�
   assert.ok(!direct.includes("关联路径"), "直接情报没有路径时不编造");
 });
 
+await test("锚点草稿保留交易日、北京时间、时间精度和 KU", () => {
+  const timed = buildEventDraft("隆基绿能", event({event_time:"2026-12-28T16:10:00Z", time_grain:null}), "2026-12-29");
+  assert.ok(timed.includes("交易日：2026-12-29；事件时间：2026-12-29 00:10 北京时间（上游按上下文推断）；KU：ku_draft_1"));
+  const recent = buildEventDraft("隆基绿能", event({event_time:"2026-12-28T16:10:00Z", time_grain:null}));
+  assert.ok(recent.includes("事件时间：2026-12-29 00:10 北京时间"));
+  assert.ok(!recent.includes("交易日："));
+  const daily = buildEventDraft("隆基绿能", event(), "2026-11-26");
+  assert.ok(daily.includes("事件时间：2026-11-26（上游按上下文推断）"));
+  assert.ok(!daily.includes("00:00"));
+});
+
 await test("公司档案页的事件草稿与公司草稿同样只给线索", () => {
   const eventDraft = buildEventDraft("隆基绿能", event());
   assert.ok(eventDraft.includes("「隆基绿能」"));
