@@ -7,6 +7,7 @@ import { getIntelligence } from "./index.js";
 import {
   countEventsForEntity, getEntity, getEntityAliases, getWatch, listEventsForEntity, listRelationsForEntity,
 } from "./db/repositories.js";
+import { validSecid } from "./services/market.js";
 import { addWatch, listWatchlist, patchWatchSettings, removeWatch } from "./services/watchlist.js";
 import {
   entitySyncStatus, getEvidence, getFeed, getItemDetail, getSaved, getUnreadCount, markAllRead, markRead, setSaved,
@@ -108,6 +109,11 @@ export async function handleIntelligenceRequest(
     return true;
   }
 
+  if (path === "/api/account/watchlist/quotes" && method === "GET" && module.market) {
+    send(res, 200, await module.market.watchlist(userId));
+    return true;
+  }
+
   // ─── 关注 ───
   if (path === "/api/account/watchlist" && method === "GET") {
     send(res, 200, listWatchlist(db, userId, module.config.limits.watchlist_per_user));
@@ -139,6 +145,7 @@ export async function handleIntelligenceRequest(
     } catch (err) {
       log.warn({ err: err instanceof Error ? err.message : String(err) }, "关注后同步任务对账失败");
     }
+    if (result.created) void module.market?.resolve(entityId).catch(() => log.warn("行情匹配暂不可用"));
     send(res, result.created ? 201 : 200, { ok: true, entry: result.entry, created: !!result.created });
     return true;
   }
@@ -234,7 +241,7 @@ export async function handleIntelligenceRequest(
   }
 
   // ─── 实体详情（动态路由放最后） ───
-  const entityMatch = path.match(/^\/api\/account\/entities\/([^/]+)(\/status|\/events|\/relations|\/sync)?$/);
+  const entityMatch = path.match(/^\/api\/account\/entities\/([^/]+)(\/status|\/events|\/relations|\/market|\/sync)?$/);
   if (entityMatch) {
     const entityId = decodeURIComponent(entityMatch[1]);
     const sub = entityMatch[2];
@@ -245,6 +252,42 @@ export async function handleIntelligenceRequest(
     }
     const watch = getWatch(db, userId, entityId);
     const watching = !!watch;
+
+    if (sub === "/market" && module.market) {
+      const market = module.market;
+      if (method === "GET" && !url.searchParams.has("q")) {
+        const range = url.searchParams.get("range") ?? "30d";
+        if (range !== "30d" && range !== "90d") send(res, 400, { error: "无效行情区间" });
+        else send(res, 200, await market.profile(userId, entityId, range));
+        return true;
+      }
+      if (!watching) {
+        send(res, 403, { error: "请先关注该公司" });
+        return true;
+      }
+      if (method === "GET") {
+        const q = url.searchParams.get("q")?.trim();
+        if (!q || q.length > 64) send(res, 400, { error: "请输入股票代码或简称" });
+        else {
+          const candidates = await market.search(q);
+          if (!candidates) send(res, 503, { error: "行情搜索暂不可用" });
+          else send(res, 200, { candidates });
+        }
+        return true;
+      }
+      if (method === "PUT" || method === "DELETE") {
+        const body = method === "PUT" ? await readJson(req) : {};
+        const query = typeof body.query === "string" ? body.query.trim() : "";
+        const secid = typeof body.secid === "string" ? body.secid : "";
+        if (method === "PUT" && (!validSecid(secid) || !query || query.length > 64)) {
+          send(res, 400, { error: "请选择有效的股票代码" });
+          return true;
+        }
+        const code = await market.calibrate(userId, entityId, method === "PUT" ? secid : null, query);
+        send(res, code, code === 200 ? { ok: true } : { error: code === 503 ? "行情搜索暂不可用" : "请重新确认关注状态与股票代码" });
+        return true;
+      }
+    }
 
     if (!sub && method === "GET") {
       send(res, 200, {

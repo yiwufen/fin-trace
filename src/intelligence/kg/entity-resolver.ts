@@ -167,6 +167,7 @@ export async function searchEntities(
       canonical_name: profile.name,
       entity_type: profile.entity_type,
       aliases: profile.aliases,
+      secid: profile.secid,
       resolution_status: profile.kg_entity_id ? "verified" : "unresolved",
     }, now);
     candidates.push(toCandidate(entity, getEntityAliases(ctx.db, entity.id)));

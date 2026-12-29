@@ -7,6 +7,7 @@ import {
   insertWatch, listWatches, updateWatchSettings, deleteWatch, countWatchers,
 } from "../db/repositories.js";
 import { isOrganizationType, nameKey } from "../kg/entity-resolver.js";
+import { unreadByEntity } from "../db/repositories.js";
 import type { WatchSettings, WatchlistEntry } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 
@@ -77,8 +78,9 @@ export function pickDisplayName(canonicalName: string, aliases: string[], query?
 
 export function listWatchlist(db: IntelligenceDatabase, userId: string, limit: number) {
   const rows = listWatches(db, userId);
+  const unread = unreadByEntity(db, userId);
   return {
-    items: rows.map(toEntry),
+    items: rows.map((row) => ({ ...toEntry(row), unread_count: unread.get(row.entity_id) ?? 0 })),
     count: rows.length,
     limit,
     remaining: Math.max(0, limit - rows.length),

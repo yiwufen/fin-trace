@@ -1,4 +1,5 @@
 // 公司档案 — 身份、同步范围、近期事件、已核验关联；事件可直接生成调查草稿
+import { MarketPanel } from "../components/MarketPanel";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
@@ -15,7 +16,14 @@ import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle } fr
 const SYNC_NOTICE = "正在同步，完成后自动更新状态";
 const WATCH_NOTICE = "已关注，正在建立档案";
 
-export function CompanyPage({ entityId, back }: { entityId: string; back?: { label: string; path: string } }): ReactNode {
+type CompanyProps = { entityId: string; back?: { label: string; path: string } };
+
+export function CompanyPage(props: CompanyProps): ReactNode {
+  // 路由在两家公司间切换时隔离旧请求、行情校准和已选 KU。
+  return <CompanyProfile key={props.entityId} {...props} />;
+}
+
+function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
@@ -24,6 +32,7 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<"watch" | "sync" | null>(null);
+  const [selected, setSelected] = useState<EventRecord[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -137,7 +146,7 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-semibold text-gray-900">{companyLabel}</h2>
+              <h2 className="break-all text-lg font-semibold text-gray-900">{companyLabel}</h2>
               <Badge tone={resolution.tone}>{resolution.label}</Badge>
               <span className="text-xs text-gray-400">{entityTypeLabel(entity.entity_type)}</span>
             </div>
@@ -162,6 +171,13 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
         </div>
         {notice && <p className="text-xs text-gray-500 mt-3">{notice}</p>}
       </section>
+
+      <MarketPanel id={entityId} watching={detail.watching} revision={detail.event_count} onPick={(items) => {
+        setSelected(items);
+        setExpanded(items[0]?.ku_id ?? null);
+        if (!items.length) return;
+        requestAnimationFrame(() => document.getElementById("company-events")?.scrollIntoView({ block: "start" }));
+      }} />
 
       {/* 数据范围 */}
       <section className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
@@ -237,13 +253,17 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
       </section>
 
       {/* 事件 */}
-      <section>
-        <SectionTitle extra={<span className="text-xs text-gray-400">按事件时间排序</span>}>近期事件 <span className="text-gray-400 font-normal">({events.length})</span></SectionTitle>
-        {events.length === 0 ? (
+      <section id="company-events" className="scroll-mt-20 [overflow-wrap:anywhere]">
+        {selected.length > 0 ? (
+          <SectionTitle extra={<Button size="sm" onClick={() => { setSelected([]); setExpanded(null); }}>返回近期事件</Button>}>
+            当日事件 ({selected.length})
+          </SectionTitle>
+        ) : <SectionTitle extra={<span className="text-xs text-gray-400">按事件时间排序</span>}>近期事件 <span className="text-gray-400 font-normal">({events.length})</span></SectionTitle>}
+        {!selected.length && events.length === 0 ? (
           <EmptyState title={initializing ? "正在建立事件档案" : "暂无缓存事件"} description={initializing ? "首次同步会回查近 30 天，通常需要几分钟。" : "当前成功查询的范围内没有匹配事件，不代表没有风险。"} />
         ) : (
           <div className="space-y-2">
-            {events.map((event) => {
+            {(selected.length ? selected : events).map((event) => {
               const isOpen = expanded === event.ku_id;
               return (
                 <Card key={event.ku_id} className="p-3.5">
@@ -254,13 +274,16 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
                       <span className="rounded bg-gray-100 px-1.5 py-0.5 text-gray-500">{eventTypeLabel(event.event_type)}</span>
                       <span className="font-mono">KU {event.ku_id}</span>
                     </div>
-                    <p className="text-sm text-gray-800 mt-1.5 leading-snug">{event.summary || "（缺少摘要）"}</p>
+                    <p className="text-sm text-gray-800 mt-1.5 leading-6">{event.summary || "（缺少摘要）"}</p>
                   </button>
                   {isOpen && (
                     <div className="mt-3 space-y-2">
                       {event.description && event.description !== event.summary && (
                         <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap">{event.description}</p>
                       )}
+                      {event.evidence_texts?.map((text, i) => (
+                        <blockquote key={i} className="border-l-2 border-blue-200 pl-3 text-sm text-gray-700">{text}</blockquote>
+                      ))}
                       {event.participants.length > 0 && (
 <p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
                       )}

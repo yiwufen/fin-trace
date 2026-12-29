@@ -202,6 +202,19 @@ ALTER TABLE watchlists ADD COLUMN baseline_ms INTEGER;
 ALTER TABLE watchlists ADD COLUMN display_name TEXT;
 `,
   },
+  {
+    version: 7,
+    name: "market-bindings",
+    // 公司共享自动匹配。个人校准跟随关注记录，空串表示主动解绑，NULL 表示沿用公司匹配。
+    sql: `
+ALTER TABLE entities ADD COLUMN market_secid TEXT;
+ALTER TABLE entities ADD COLUMN market_symbol TEXT;
+ALTER TABLE entities ADD COLUMN market_name TEXT;
+ALTER TABLE entities ADD COLUMN market_bound_at INTEGER;
+ALTER TABLE watchlists ADD COLUMN market_override TEXT;
+ALTER TABLE watchlists ADD COLUMN market_override_name TEXT;
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

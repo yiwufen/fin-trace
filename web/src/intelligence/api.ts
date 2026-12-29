@@ -42,6 +42,14 @@ function withQuery(path: string, params: Record<string, string | number | boolea
 }
 
 export const intelligenceApi = {
+  quotes: (signal: AbortSignal) => request<{ items: import("./types").WatchQuote[] }>("/watchlist/quotes", { signal }),
+  market: (id: string, range: string, signal: AbortSignal) =>
+    request<import("./types").Market>(withQuery(`/entities/${encode(id)}/market`, { range }), { signal }),
+  stocks: (id: string, q: string) =>
+    request<{ candidates: import("./types").Stock[] }>(withQuery(`/entities/${encode(id)}/market`, { q })),
+  bind: (id: string, secid: string | null, query: string) =>
+    request(`/entities/${encode(id)}/market`, secid ? { method: "PUT", body: JSON.stringify({ secid, query }) } : { method: "DELETE" }),
+
   status: () => request<IntelligenceStatus>("/intelligence/status"),
 
   searchEntities: (q: string) => request<EntitySearchResponse>(withQuery("/entities/search", { q })),

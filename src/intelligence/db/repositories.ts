@@ -132,6 +132,7 @@ function toEventRecord(row: EventRow, participants: EventEntityRow[]): EventReco
 }
 
 export interface EntityInput {
+  secid?: string;
   kg_entity_id?: string | null;
   canonical_name: string;
   entity_type?: string | null;
@@ -166,6 +167,14 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
       const inserted = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", id);
       if (!inserted) throw new Error("实体写入失败");
       row = inserted;
+    }
+
+    // 上游画像提供权威 secid 后优先采用，不改动个人校准。
+    if (input.kg_entity_id && input.secid && /^(?:[01]\.\d{6}|116\.\d{5})$/.test(input.secid)) {
+      db.run("UPDATE entities SET market_secid=?, market_symbol=?, market_name=?, market_bound_at=? WHERE id=?",
+        input.secid, input.secid.split(".")[1], input.canonical_name, now, row.id);
+    } else if (existing && input.canonical_name && existing.canonical_name !== input.canonical_name) {
+      db.run("UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL WHERE id=?", row.id);
     }
 
     const known = new Set(
@@ -765,10 +774,13 @@ interface KindVisibility {
  */
 function listKindVisibility(db: IntelligenceDatabase, userId: string): KindVisibility {
   const visibility: KindVisibility = { direct: [], indirect: [] };
-  for (const watch of listWatchPreferences(db)) {
-    if (watch.user_id !== userId) continue;
-    if (watch.settings.notify_direct) visibility.direct.push(watch.entity_id);
-    if (watch.settings.notify_indirect) visibility.indirect.push(watch.entity_id);
+  const watches = db.all<{ entity_id: string; settings: string }>(
+    "SELECT entity_id, settings FROM watchlists WHERE user_id = ?", userId,
+  );
+  for (const watch of watches) {
+    const settings = parseSettings(watch.settings);
+    if (settings.notify_direct) visibility.direct.push(watch.entity_id);
+    if (settings.notify_indirect) visibility.indirect.push(watch.entity_id);
   }
   return visibility;
 }
@@ -957,6 +969,21 @@ export function listPaths(db: IntelligenceDatabase, itemIds: string[]): Map<stri
 }
 
 /** 未读数按"事件"计：同一事件的多条记录只算一条，与情报流卡片的归并方式一致；被关闭提醒的公司不计入 */
+export function unreadByEntity(db: IntelligenceDatabase, userId: string): Map<string, number> {
+  const params: SqlParam[] = [userId, userId];
+  const visibility = kindVisibilitySql("i", listKindVisibility(db, userId), params);
+  const rows = db.all<{ id: string; n: number }>(
+    `SELECT i.target_entity_id AS id, COUNT(DISTINCT ${FEED_GROUP_KEY}) AS n
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN events ev ON ev.ku_id = i.event_id
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     WHERE ${FEED_UNREAD} AND ${visibility} GROUP BY i.target_entity_id`,
+    ...params,
+  );
+  return new Map(rows.map(({ id, n }) => [id, n]));
+}
+
 export function countUnread(db: IntelligenceDatabase, userId: string): number {
   const params: SqlParam[] = [userId, userId];
   const visibilitySql = kindVisibilitySql("i", listKindVisibility(db, userId), params);
