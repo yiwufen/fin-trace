@@ -15,7 +15,7 @@ interface BindingRow {
   secid: string | null;
   name: string | null;
   market_bound_at: number | null;
-  market_match_state: "unmatched" | "ambiguous" | "unsupported" | null;
+  market_match_state: "unmatched" | "ambiguous" | "no_results" | "unsupported" | null;
 }
 const bindingSql = `SELECT e.id,e.canonical_name,COALESCE(w.market_override,e.market_secid) secid,
  COALESCE(w.market_override_name,e.market_name) name,e.market_bound_at,e.market_match_state
@@ -91,10 +91,19 @@ export class MarketService {
     this.failures.clear();
   }
   async search(query: string): Promise<Stock[] | null> {
+    return (await this.lookup(query))?.candidates ?? null;
+  }
+  private async lookup(query: string) {
     const data = await this.call("search_stocks", { query, limit: 50 });
     if (!Array.isArray(data?.candidates) || (!data.candidates.length && String(data.note).includes("failed")))
       return null;
-    return data.candidates.flatMap((c) => {
+    // 空响应没有上市信息。仅将名称精确且编码自洽的范围外正股视作未覆盖证据。
+    const outside = data.candidates.some((c) =>
+      isObject(c) && c.asset_type === "stock" && typeof c.name === "string" && c.name.trim() === query &&
+      typeof c.symbol === "string" && !!c.symbol.trim() && /^\d+$/.test(String(c.market)) &&
+      !["0", "1", "116"].includes(String(c.market)) && c.secid === String(c.market) + "." + c.symbol,
+    );
+    const candidates = data.candidates.flatMap((c) => {
       if (
         !isObject(c) ||
         c.asset_type !== "stock" ||
@@ -108,6 +117,7 @@ export class MarketService {
         return [];
       return [{ secid: c.secid, symbol: c.symbol, name: c.name }];
     });
+    return { candidates, outside };
   }
   async calibrate(user: string, id: string, secid: string | null, query: string, generation?: string) {
     const watch = this.db.get<{ watch_generation: string }>(
@@ -140,13 +150,14 @@ export class MarketService {
   }
   // 已关注主体也要接收后续画像更正。按 KG ID 校验后写入，不按名称猜测归属。
   async refreshAuthority() {
-    const order = nextProfileOrder(this.db);
     const rows = this.db.all<{ id: string; kg_entity_id: string; canonical_name: string }>(
       `SELECT DISTINCT e.id,e.kg_entity_id,e.canonical_name FROM entities e JOIN watchlists w ON w.entity_id=e.id
        WHERE e.kg_entity_id IS NOT NULL AND e.resolution_status='verified'`,
     );
     for (let i = 0; i < rows.length; i += 10) {
       const batch = rows.slice(i, i + 10);
+      // 每批独立发出，等待上一批时可能有前台或其他轮次请求插入。
+      const order = nextProfileOrder(this.db);
       const result = await this.call("search_knowledge", {
         entities: batch.map((e) => e.canonical_name),
         intent: "ENTITY_OVERVIEW",
@@ -214,18 +225,18 @@ export class MarketService {
     if (!row || row.secid || Date.now() - (row.market_bound_at ?? 0) < oneDay) return true;
     // 别名可能指向上市母公司。仅接受主体名称唯一精确命中的正股。
     const query = row.canonical_name.trim();
-    const candidates = await this.search(query);
-    if (!candidates || this.stopped) return false;
+    const result = await this.lookup(query);
+    if (!result || this.stopped) return false;
+    const { candidates, outside } = result;
     const exact = candidates.filter((c) => c.name.trim() === query.trim());
-    const stock = exact.length === 1 ? exact[0] : null;
+    const stock = exact.length === 1 && !outside ? exact[0] : null;
     // 全称可能查不到证券简称，不能据此判定市场未覆盖。
-    const state = stock
-      ? null
-      : exact.length > 1
-        ? "ambiguous"
-        : candidates.length || /股份有限公司$/.test(query)
-          ? "unmatched"
-          : "unsupported";
+    let state: BindingRow["market_match_state"] = null;
+    if (!stock) {
+      if (exact.length) state = "ambiguous";
+      else if (candidates.length) state = "unmatched";
+      else state = outside ? "unsupported" : "no_results";
+    }
     this.db.run(
       "UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=?,market_match_state=? WHERE id=? AND canonical_name=? AND market_secid IS NULL",
       stock?.secid ?? null,

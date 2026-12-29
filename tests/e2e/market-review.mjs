@@ -174,6 +174,15 @@ try {
     await option.click();
     await page.getByText(/116\.00700 · 港元/).waitFor();
     await shot("calibrated");
+    for (const [name, shotName] of [["腾讯控股有限公司", "emptyHK"], ["华新未上市股份有限公司", "emptyPrivate"]]) {
+      await open("no_results", name);
+      await page.getByText(/未查到证券，可用代码或简称校准/).waitFor();
+      await page.getByText(/美股和未上市企业暂未覆盖行情/).waitFor();
+      assert.equal(await marker.count(), 0);
+      await shot(shotName);
+      await page.getByRole("button", { name: "校准代码" }).click();
+      await page.getByPlaceholder("A 股或港股代码、简称").waitFor();
+    }
     await open("unsupported", "英伟达");
     await page.getByText("暂未覆盖该市场行情，事件情报持续追踪").waitFor();
     assert.equal(await marker.count(), 0);

@@ -321,6 +321,11 @@ export function MarketPanel({
             ) : (
               "未精确匹配，关注后可手动校准"
             )
+          ) : data.status === "no_results" ? (
+            <>
+              {watching ? "未查到证券，可用代码或简称校准" : "未查到证券，关注后可校准"}
+              <span className="block">美股和未上市企业暂未覆盖行情，事件情报持续追踪</span>
+            </>
           ) : data.status === "unavailable" ? (
             "行情暂不可用"
           ) : (

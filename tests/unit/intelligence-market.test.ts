@@ -5,6 +5,7 @@ import { IntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import { MIGRATIONS, runMigrations } from "../../src/intelligence/db/migrations.js";
 import {
   ensureEntity,
+  nextProfileOrder,
   insertWatch,
   deleteWatch,
   upsertEvent,
@@ -29,8 +30,14 @@ db.exec(MIGRATIONS.find((m) => m.version === 7)!.sql);
 db.exec("PRAGMA user_version=7");
 const legacy = entity("独立子公司");
 db.run("UPDATE entities SET market_secid='1.601318',market_name='中国平安' WHERE id=?", legacy);
+db.exec("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+for (const m of MIGRATIONS.filter((m) => m.version === 8 || m.version === 9)) db.exec(m.sql);
+db.exec("PRAGMA user_version=9");
+db.run("UPDATE entities SET market_bound_at=?,market_match_state='unsupported' WHERE id=?", Date.now(), id);
+db.run("UPDATE entities SET market_bound_at=?,market_match_state='unmatched' WHERE id=?", Date.now(), legacy);
 runMigrations(db);
 runMigrations(db);
+assert.equal(db.get<{ n: number }>("SELECT count(*) n FROM entities WHERE market_bound_at IS NOT NULL")?.n, 0);
 assert.equal(
   db.get<{ market_secid: string | null }>("SELECT market_secid FROM entities WHERE id=?", legacy)
     ?.market_secid,
@@ -45,7 +52,6 @@ const service = new MarketService(
   marketGateway(async (name, args) => {
     if (name === "search_stocks") {
       searches++;
-      if (args.query === "英伟达") return { candidates: [] };
       return { candidates: [a, hk, { ...a, asset_type: "index" }] };
     }
     return {
@@ -77,7 +83,17 @@ const noHits = new MarketService(
   db,
   marketGateway(async () => ({ candidates: [] })),
 );
-assert.equal((await noHits.profile("a", entity("贵州茅台酒股份有限公司"), "30d")).status, "unmatched");
+for (const name of ["贵州茅台酒股份有限公司", "腾讯控股有限公司", "华新未上市股份有限公司", "信息不足", "特斯拉"]) {
+  assert.equal((await noHits.profile("a", entity(name), "30d")).status, "no_results", name);
+}
+const outside = new MarketService(
+  db,
+  marketGateway(async () => ({
+    candidates: [{ asset_type: "stock", market: 105, symbol: "NVDA", secid: "105.NVDA", name: "英伟达" }],
+  })),
+);
+assert.equal((await outside.profile("a", entity("英伟达"), "30d")).status, "unsupported");
+assert.deepEqual(await outside.search("英伟达"), []);
 assert.equal(
   db.get<{ market_secid: string }>("SELECT market_secid FROM entities WHERE id=?", full)?.market_secid,
   null,
@@ -104,7 +120,7 @@ assert.deepEqual(await service.watchlist("b"), original);
 await service.calibrate("a", id, null, "");
 assert.equal((await service.profile("a", id, "30d")).status, "unbound");
 assert.equal((await service.watchlist("c")).items.length, 0);
-assert.equal((await service.profile("a", entity("英伟达"), "30d")).status, "unsupported");
+
 const ambiguous = new MarketService(
   db,
   marketGateway(async () => ({ candidates: [a, hk].map((c) => ({ ...c, name: "同名公司" })) })),
@@ -292,15 +308,18 @@ let release!: () => void;
 const pause = new Promise<void>((done) => {
   release = done;
 });
+const olderSent = Promise.withResolvers<void>();
 const older = new MarketService(
   db,
   marketGateway(async (_tool, args) => {
     if (!(args.entities as string[]).includes("更名")) return { entities: [] };
+    olderSent.resolve();
     await pause;
     return { entities: [{ entity_id: a.name, canonical_name: "更名", secid: hk.secid }] };
   }),
 );
 const pending = older.refreshAuthority();
+await olderSent.promise;
 ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名", secid: a.secid }, 1234);
 release();
 await pending;
@@ -317,18 +336,68 @@ let unblock!: () => void;
 const barrier = new Promise<void>((done) => {
   unblock = done;
 });
+const firstSent = Promise.withResolvers<void>();
 const first = new MarketService(
   db,
-  marketGateway(async () => {
+  marketGateway(async (_, args) => {
+    if (!(args.entities as string[]).includes("更名")) return { entities: [] };
+    firstSent.resolve();
     await barrier;
     return { entities: [{ entity_id: a.name, canonical_name: "更名", secid: parent.secid }] };
   }),
 ).refreshAuthority();
+await firstSent.promise;
 await authority.refreshAuthority();
 unblock();
 await first;
 assert.equal((await service.watchlist("b")).items[0].secid, hk.secid);
 ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名", secid: a.secid });
+
+// 第 11 个主体在第二批才发出。交错的前台请求在第二批之前或之后发出，分别测试两种返回顺序。
+for (const frontFirst of [true, false]) {
+  for (const frontReturnsFirst of [true, false]) {
+    const isolated = new IntelligenceDatabase(new DatabaseSync(":memory:"));
+    runMigrations(isolated);
+    const names = Array.from({ length: 11 }, (_, i) => "主体" + i);
+    for (const name of names) {
+      const row = ensureEntity(isolated, { kg_entity_id: name, canonical_name: name });
+      insertWatch(isolated, "watch", row.id, settings);
+    }
+    const firstBatch = Promise.withResolvers<void>();
+    const secondBatch = Promise.withResolvers<void>();
+    const secondSent = Promise.withResolvers<void>();
+    const batches: string[][] = [];
+    const background = new MarketService(isolated, marketGateway(async (_, args) => {
+      const batch = args.entities as string[];
+      batches.push(batch);
+      if (batches.length === 1) {
+        await firstBatch.promise;
+        return { entities: [] };
+      }
+      secondSent.resolve();
+      await secondBatch.promise;
+      return { entities: [{ entity_id: batch[0], canonical_name: batch[0], secid: hk.secid }] };
+    })).refreshAuthority();
+    const target = names.find((name) => !batches[0].includes(name))!;
+    let order = frontFirst ? nextProfileOrder(isolated) : 0;
+    const completeFront = () => ensureEntity(isolated, {
+      kg_entity_id: target, canonical_name: target, secid: a.secid, profileOrder: order,
+    });
+    if (frontFirst && frontReturnsFirst) completeFront();
+    firstBatch.resolve();
+    await secondSent.promise;
+    assert.deepEqual(batches[1], [target]);
+    if (!frontFirst) order = nextProfileOrder(isolated);
+    if (!frontFirst && frontReturnsFirst) completeFront();
+    secondBatch.resolve();
+    await background;
+    if (!frontReturnsFirst) completeFront();
+    assert.equal(isolated.get<{ market_secid: string }>(
+      "SELECT market_secid FROM entities WHERE kg_entity_id=?", target,
+    )?.market_secid, frontFirst ? hk.secid : a.secid);
+    isolated.close();
+  }
+}
 
 // 上游主源 5 秒超时后返回的旧快照不应被本地提前截断。
 const fallback = new MarketService(

@@ -243,6 +243,15 @@ UPDATE entities SET market_bound_at=NULL WHERE market_secid IS NULL;
 INSERT INTO schema_meta(key,value) VALUES ('market_profile_order','0');
 `,
   },
+  {
+    version: 10,
+    name: "invalidate-inferred-market-coverage",
+    sql: `
+-- V9 依据名称后缀推断的状态无法区分无候选和范围外股票。保留绑定和同名多股。
+UPDATE entities SET market_bound_at=NULL, market_match_state=NULL
+WHERE market_secid IS NULL AND market_match_state IN ('unsupported','unmatched');
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {
