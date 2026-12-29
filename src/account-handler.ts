@@ -27,7 +27,7 @@ import { handleIntelligenceRequest } from "./intelligence/handler.js";
 import { getIntelligence } from "./intelligence/index.js";
 
 // 从 api.ts 复用的工具
-import { sendJSON, readBody, CORS_HEADERS, handleChat, handleSSE, isExplorationRunning } from "./api.js";
+import { sendJSON, readBody, CORS_HEADERS, handleChat, handleCancel, handleSSE, isExplorationRunning } from "./api.js";
 
 const log = createLogger("account");
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 天，与 auth/session.ts 的 TTL 一致
@@ -317,6 +317,8 @@ async function handleSessionAction(
     });
     return;
   }
+
+  if (sub === "cancel" && req.method === "POST") return handleCancel(sessionId, res);
 
   // POST /api/account/sessions/:id/chat — 发送消息（配额检查 + 复用 handleChat）
   if (sub === "chat" && req.method === "POST") {

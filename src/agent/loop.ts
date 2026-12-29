@@ -377,6 +377,7 @@ async function classifyBatchEvents(
   state: ExplorationState,
   llm: LlmClient,
   model: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const unclassified = state.raw_event_archive.filter(
     (e) => e.event_data_type === "unknown",
@@ -395,6 +396,7 @@ async function classifyBatchEvents(
   try {
     const response = await llm.messages.create({
       model,
+      signal,
       max_tokens: 500,
       system: CLASSIFY_PROMPT,
       messages: [{ role: "user", content: JSON.stringify(input) }],
@@ -418,6 +420,7 @@ async function classifyBatchEvents(
     }
     log.info({ updated, total: unclassified.length }, "事件分类结果");
   } catch (err) {
+    if (signal?.aborted) return;
     log.warn({ err }, "事件分类失败，保持 unknown");
   }
 }
@@ -1017,9 +1020,15 @@ export async function runExploration(
   const llmCfg = deps?.llmConfig ?? readConfig().llm;
   const mcpClient = deps?.mcpClient ?? new KgMcpClient();
 
+  // 握手尚未完成时 SDK 请求可能还没建立，直接关闭底层传输。
+  const closeOnAbort = () => { void mcpClient.close().catch(() => {}); };
+  signal?.addEventListener("abort", closeOnAbort, { once: true });
   try {
-    await mcpClient.connect();
+    if (!signal?.aborted) await mcpClient.connect(signal);
   } catch (err) {
+    signal?.removeEventListener("abort", closeOnAbort);
+    await mcpClient.close().catch(() => {});
+    signal?.throwIfAborted();
     sl.warn(
       { err: String((err as Error)?.message ?? err) },
       "MCP 连接失败，探索无法执行（mcp_unavailable）",
@@ -1112,12 +1121,14 @@ export async function runExploration(
       try {
         sl.info("调用 LLM");
         const response = await llm.messages.create({
+          signal,
           model: llmCfg.model,
           max_tokens: llmCfg.max_tokens,
           system: context.systemPrompt,
           messages: llmMessages,
         });
 
+        if (signal?.aborted) continue;
         const textBlock = response.content.find((b) => b.type === "text");
         llmResponse = textBlock && textBlock.type === "text" ? textBlock.text : "";
 
@@ -1126,6 +1137,7 @@ export async function runExploration(
         sl.info({ input: inputTokens, output: outputTokens, text_len: llmResponse.length }, "LLM 响应");
         state.budget.used_tokens += inputTokens + outputTokens;
       } catch (err) {
+        if (signal?.aborted) continue;
         sl.error({ err, phase: state.phase }, "LLM 调用失败");
         // 确定性故障（密钥无效/额度耗尽/模型不存在/网络不可达）：重试必然失败，
         // 立即终止探索并透出可读原因；timeout/rate_limited/unknown 维持既有重试/降级语义
@@ -1186,7 +1198,8 @@ export async function runExploration(
 
       // ─── 5. 根据 phase 处理 ───
       if (state.phase === "EXPLORING") {
-        await handleExploring(parsed, state, mcpClient, llm, llmCfg.model, messages, input, onStep);
+        await handleExploring(parsed, state, mcpClient, llm, llmCfg.model, messages, input, onStep, signal);
+        if (signal?.aborted) continue;
         const newPhase = checkPhaseTransition(state);
         sl.info({ from: state.phase, to: newPhase }, "阶段切换");
         state.phase = newPhase;
@@ -1198,6 +1211,7 @@ export async function runExploration(
       state.step_count++;
     }
   } finally {
+    signal?.removeEventListener("abort", closeOnAbort);
     await mcpClient.close();
   }
 
@@ -1215,6 +1229,7 @@ async function handleExploring(
   messages: MessageParam[],
   input: ExplorationInput,
   onStep?: (event: StepEvent) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   // 决策解析（两层）:
   //  - strategyDecision: 纯探索策略（expand/deep_dive/verify），由 decision 字段决定
@@ -1247,6 +1262,7 @@ async function handleExploring(
   // 执行工具调用
   const results = await executeToolCalls(callsToExecute, mcpClient, state);
 
+  if (signal?.aborted) return;
   // 归档原始事件 + 提取 cluster IDs
   for (const result of results) {
     if (isMcpTool(result.tool_name)) {
@@ -1318,7 +1334,8 @@ async function handleExploring(
   state.frontier = state.frontier.filter((e) => !state.visited.has(resolveName(e.name, state)));
 
   // LLM 批量分类新归档事件的数据类型（用于置信度加权和 Thread 过滤）
-  await classifyBatchEvents(state, llm, model);
+  await classifyBatchEvents(state, llm, model, signal);
+  if (signal?.aborted) return;
 
   // 处理 findings → 路由到三层（entity_flags / cluster_flags / key_insights）
   let newFindingsCount = 0;

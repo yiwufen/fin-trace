@@ -218,11 +218,13 @@ async function runOuterTurn(
     try {
       finalMessage = await stream.finalMessage();
     } catch (err) {
+      signal?.throwIfAborted();
       // 原始 SDK 错误只进服务端日志；向上抛结构化 LlmApiError（kind + 人类可读原因）
       log.error({ err }, "外层 LLM 流式调用失败");
       throw toLlmApiError(err);
     }
 
+    signal?.throwIfAborted();
     // 分离 text 和 tool_use 块
     const responseContent = finalMessage.content;
     const toolUseBlocks: LlmToolUseBlock[] = [];
@@ -374,6 +376,7 @@ async function runOuterTurn(
         // 持久化与广播使用含工作台字段的 JSON；送外层 LLM 的副本在下方收集时剔除这两个字段
         resultByToolUseId.set(tb.id, { summaryJson: JSON.stringify(summary) });
       } catch (err) {
+        signal?.throwIfAborted();
         const errorMsg = String((err as Error)?.message ?? err);
         broadcast("tool_result", {
           tool_name: tb.name,
@@ -392,9 +395,11 @@ async function runOuterTurn(
 
     // Phase B: 串行执行写操作工具
     for (const tb of serialCalls) {
+      signal?.throwIfAborted();
       await executeOneToolCall(tb);
     }
 
+    signal?.throwIfAborted();
     // 按 toolUseBlocks 原始顺序收集结果
     for (const tb of toolUseBlocks) {
       const result = resultByToolUseId.get(tb.id);

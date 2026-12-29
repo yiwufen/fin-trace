@@ -230,8 +230,9 @@ export function getMcpServer(): McpServer {
             budget_used: event.budget_used ?? 0,
           });
         }
-      })
+      }, undefined, task.abortController.signal)
         .then(({ output }) => {
+          if (task.abortController.signal.aborted) return;
           completeTask(task.taskId, output);
           if (taskStore.get(task.taskId)?.status === "completed") {
             log.info(
@@ -243,6 +244,7 @@ export function getMcpServer(): McpServer {
           }
         })
         .catch((err) => {
+          if (task.abortController.signal.aborted) return;
           const msg = String((err as Error)?.message ?? err);
           failTask(task.taskId, msg);
           if (taskStore.get(task.taskId)?.status === "failed") {

@@ -1,3 +1,4 @@
+import { cancelSession } from "./session-runs.js";
 // 会话持久化 — JSON 文件存储 — 对应 design-docs/frontend-design.md 第四节
 //
 // 文件结构: data/sessions/<uuid>.json
@@ -156,6 +157,7 @@ export async function updateSession(
 }
 
 export async function deleteSession(id: string): Promise<boolean> {
+  cancelSession(id);
   try {
     await unlink(sessionPath(id));
     return true;

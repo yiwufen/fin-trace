@@ -27,6 +27,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { serializeState, deserializeState } from "./agent/state.js";
+import { cancelSession, runningExplorations, type SessionRun } from "./session-runs.js";
 import type { StepEvent, ExplorationState } from "./agent/state.js";
 import { runExploration, initState } from "./agent/loop.js";
 import {
@@ -140,7 +141,26 @@ function broadcastSSE(sessionId: string, eventType: string, data: unknown): void
 
 // ─── 运行中的探索（防重复启动） ───
 
-const runningExplorations = new Map<string, { explorationId: string; abortController: AbortController }>();
+function startRun(sessionId: string, explorationId: string): SessionRun {
+  const run = {
+    explorationId,
+    abortController: new AbortController(),
+    onCancel() {
+      broadcastSSE(sessionId, "cancelled", { exploration_id: explorationId });
+      stepBuffers.delete(sessionId);
+    },
+  };
+  stepBuffers.delete(sessionId);
+  runningExplorations.set(sessionId, run);
+  return run;
+}
+
+// 旧任务不能释放下一轮的锁或清空新缓冲。
+function finishRun(sessionId: string, run: SessionRun): void {
+  if (runningExplorations.get(sessionId) !== run) return;
+  runningExplorations.delete(sessionId);
+  stepBuffers.delete(sessionId);
+}
 
 /** 查询某会话是否有探索/聊天正在运行（供 account-handler status 端点用） */
 export function isExplorationRunning(sessionId: string): boolean {
@@ -388,11 +408,6 @@ export async function handleApiRequest(
       }
       if (req.method === "DELETE") {
         // 删除前先取消正在运行的任务
-        const entry = runningExplorations.get(match.sessionId);
-        if (entry) {
-          entry.abortController.abort();
-          runningExplorations.delete(match.sessionId!);
-        }
         await deleteSession(match.sessionId);
         res.writeHead(204, CORS_HEADERS);
         res.end();
@@ -434,11 +449,7 @@ export async function handleApiRequest(
         return true;
       }
       // 归档前先取消正在运行的任务
-      const entry = runningExplorations.get(match.sessionId);
-      if (entry) {
-        entry.abortController.abort();
-        runningExplorations.delete(match.sessionId!);
-      }
+      cancelSession(match.sessionId);
       sendJSON(res, 200, { archived: true });
       return true;
     }
@@ -515,31 +526,32 @@ async function handleExplore(
     "utf-8",
   );
 
-  runningExplorations.set(sessionId, { explorationId: exploration.id, abortController: new AbortController() });
+  const run = startRun(sessionId, exploration.id);
+  const { signal } = run.abortController;
 
   // 异步启动探索
   const onStep = buildOnStepCallback(sessionId, exploration.id);
   runExploration(
     { goal, seed_entities, session_id: sessionId, max_depth: depth, time_range: typeof time_range === "string" ? time_range : undefined },
-    onStep,
+    (event) => { if (!signal.aborted) onStep(event); },
+    undefined,
+    signal,
   )
     .then(async ({ output, state }) => {
+      if (signal.aborted) return;
       const serialized = serializeState(state);
       await completeExploration(sessionId, exploration.id, output, serialized);
-      broadcastSSE(sessionId, "complete", { exploration_id: exploration.id, output });
+      if (!signal.aborted) broadcastSSE(sessionId, "complete", { exploration_id: exploration.id, output });
     })
     .catch(async (err) => {
+      if (signal.aborted) return;
       log.error({ err, sessionId }, "探索失败");
       const errPayload = llmErrorSSEPayload(err);
       const message = errPayload?.error ?? String(err?.message ?? err);
       await failExploration(sessionId, exploration.id, message);
-      broadcastSSE(sessionId, "error", { exploration_id: exploration.id, ...(errPayload ?? { error: message }) });
+      if (!signal.aborted) broadcastSSE(sessionId, "error", { exploration_id: exploration.id, ...(errPayload ?? { error: message }) });
     })
-    .finally(() => {
-      runningExplorations.delete(sessionId);
-      // 延迟清理缓冲，确保 SSE 客户端收到 complete
-      setTimeout(() => stepBuffers.delete(sessionId), 5000);
-    });
+    .finally(() => finishRun(sessionId, run));
 
   // 返回 202 Accepted
   res.writeHead(202, { ...CORS_HEADERS, "Content-Type": "application/json" });
@@ -613,31 +625,31 @@ async function handleFollowup(
     "utf-8",
   );
 
-  runningExplorations.set(sessionId, { explorationId: exploration.id, abortController: new AbortController() });
+  const run = startRun(sessionId, exploration.id);
+  const { signal } = run.abortController;
 
   const onStep = buildOnStepCallback(sessionId, exploration.id);
   runExploration(
     { goal, seed_entities: seeds, max_depth: depth, time_range: typeof time_range === "string" ? time_range : undefined },
-    onStep,
+    (event) => { if (!signal.aborted) onStep(event); },
     restoredState,
+    signal,
   )
     .then(async ({ output, state }) => {
+      if (signal.aborted) return;
       const serialized = serializeState(state);
       await completeExploration(sessionId, exploration.id, output, serialized);
-      broadcastSSE(sessionId, "complete", { exploration_id: exploration.id, output });
+      if (!signal.aborted) broadcastSSE(sessionId, "complete", { exploration_id: exploration.id, output });
     })
     .catch(async (err) => {
+      if (signal.aborted) return;
       log.error({ err, sessionId }, "追问失败");
       const errPayload = llmErrorSSEPayload(err);
       const message = errPayload?.error ?? String(err?.message ?? err);
       await failExploration(sessionId, exploration.id, message);
-      broadcastSSE(sessionId, "error", { exploration_id: exploration.id, ...(errPayload ?? { error: message }) });
+      if (!signal.aborted) broadcastSSE(sessionId, "error", { exploration_id: exploration.id, ...(errPayload ?? { error: message }) });
     })
-    .finally(() => {
-      runningExplorations.delete(sessionId);
-      // 延迟清理缓冲，确保 SSE 客户端收到 complete
-      setTimeout(() => stepBuffers.delete(sessionId), 5000);
-    });
+    .finally(() => finishRun(sessionId, run));
 
   res.writeHead(202, { ...CORS_HEADERS, "Content-Type": "application/json" });
   res.end(JSON.stringify({ exploration_id: exploration.id, status: "running" }));
@@ -645,16 +657,8 @@ async function handleFollowup(
 
 // ─── 取消探索 ───
 
-function handleCancel(sessionId: string, res: ServerResponse): void {
-  const entry = runningExplorations.get(sessionId);
-  if (!entry) {
-    sendJSON(res, 404, { error: "No running exploration" });
-    return;
-  }
-
-  entry.abortController.abort();
-  runningExplorations.delete(sessionId);
-  broadcastSSE(sessionId, "cancelled", { exploration_id: entry.explorationId });
+export function handleCancel(sessionId: string, res: ServerResponse): void {
+  cancelSession(sessionId);
   sendJSON(res, 200, { status: "cancelled" });
 }
 
@@ -1013,18 +1017,13 @@ export async function handleChat(
   // 兼容：管理端"新会话"、访客"访客-xxx"、用户"会话"
   const isDefaultTitle = session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title);
 
-  runningExplorations.set(sessionId, {
-    explorationId: `chat_${Date.now()}`,
-    abortController: new AbortController(),
-  });
-
-  // 新 turn 开始时清空旧缓冲
-  stepBuffers.delete(sessionId);
-
-  // 202 Accepted — 异步处理
-  res.writeHead(202, { ...CORS_HEADERS, "Content-Type": "application/json" });
-  res.end(JSON.stringify({ status: "accepted" }));
-
+  // 读取请求和会话期间其他请求可能已获得锁。
+  if (runningExplorations.has(sessionId)) {
+    sendJSON(res, 409, { error: "Exploration already running" });
+    return;
+  }
+  const run = startRun(sessionId, "chat_" + Date.now());
+  const { signal } = run.abortController;
   // 立即持久化用户消息 + 可选的标题更新（必须在同一次文件写入中完成，避免竞态覆盖）
   const userMsg: ChatMessage = {
     role: "user",
@@ -1032,28 +1031,35 @@ export async function handleChat(
     created_at: new Date().toISOString(),
   };
 
-  // 原子地：追加用户消息 + 可能更新标题
-  if (isDefaultTitle) {
-    const newTitle = message.trim().slice(0, 40);
-    updateSessionTitleAndAppend(chatSessionId, newTitle, [userMsg]).catch((err) => {
-      log.warn({ err, sessionId }, "持久化用户消息+标题失败");
-    });
-  } else {
-    appendChatMessages(chatSessionId, [userMsg]).catch((err) => {
-      log.warn({ err, sessionId }, "持久化用户消息失败");
-    });
+  try {
+    if (isDefaultTitle) {
+      await updateSessionTitleAndAppend(chatSessionId, message.trim().slice(0, 40), [userMsg]);
+    } else {
+      await appendChatMessages(chatSessionId, [userMsg]);
+    }
+  } catch (err) {
+    finishRun(sessionId, run);
+    log.error({ err, sessionId }, "持久化用户消息失败");
+    sendJSON(res, 500, { error: "保存消息失败" });
+    return;
   }
 
-  handleUserMessage(history, message.trim(), (eventType: string, data: unknown) =>
-    broadcastSSE(chatSessionId, eventType, data),
-  chatMode,
-    runningExplorations.get(sessionId)?.abortController.signal,
-  )
-    .then(async (newMessages) => {
-      // userMsg 已持久化，这里只追加 assistant 回复
-      await appendChatMessages(chatSessionId, newMessages);
+  // 202 Accepted — 异步处理
+  res.writeHead(202, { ...CORS_HEADERS, "Content-Type": "application/json" });
+  res.end(JSON.stringify({ status: "accepted" }));
+
+  if (signal.aborted) return;
+  // 回复落盘后再通知完成，避免下一轮读到旧历史。
+  handleUserMessage(history, message.trim(), (eventType, data) => {
+    if (!signal.aborted && eventType !== "message_complete") broadcastSSE(sessionId, eventType, data);
+  }, chatMode, signal)
+    .then(async (messages) => {
+      if (signal.aborted) return;
+      await appendChatMessages(sessionId, messages);
+      if (!signal.aborted) broadcastSSE(sessionId, "message_complete", { messages });
     })
     .catch(async (err) => {
+      if (signal.aborted) return;
       log.error({ err, sessionId }, "聊天处理失败");
       // LLM 故障：归因为人类可读原因（原始 SDK 错误只留在上方日志）；
       // 非 LLM 错误保持原有 String(message) 兜底
@@ -1061,11 +1067,7 @@ export async function handleChat(
         error: String((err as Error)?.message ?? err),
       });
     })
-    .finally(() => {
-      runningExplorations.delete(sessionId);
-      // 延迟清理缓冲
-      setTimeout(() => stepBuffers.delete(sessionId), 5000);
-    });
+    .finally(() => finishRun(sessionId, run));
 }
 
 // ─── 公共命名空间 ───
@@ -1180,10 +1182,9 @@ async function handlePublic(
     return;
   }
 
-  // GET /api/public/token/:token/sessions/:sessionId/status — 查询会话是否仍在处理
-  // 轻量端点（不读 session 内容），供前端断线重连时判断后端真实状态
-  const sessionStatusMatch = path.match(/^\/api\/public\/token\/([^/]+)\/sessions\/([^/]+)\/status$/);
-  if (sessionStatusMatch && req.method === "GET") {
+  // 访客会话 GET status 和 POST cancel 都要校验令牌与会话归属。
+  const sessionStatusMatch = path.match(/^\/api\/public\/token\/([^/]+)\/sessions\/([^/]+)\/(status|cancel)$/);
+  if (sessionStatusMatch && req.method === (sessionStatusMatch[3] === "cancel" ? "POST" : "GET")) {
     const t = getToken(sessionStatusMatch[1]);
     if (!t || t.disabled) {
       sendJSON(res, 404, { error: "链接无效或已禁用" });
@@ -1195,6 +1196,7 @@ async function handlePublic(
       sendJSON(res, 404, { error: "会话不存在" });
       return;
     }
+    if (sessionStatusMatch[3] === "cancel") return handleCancel(sessionStatusMatch[2], res);
     sendJSON(res, 200, { running: runningExplorations.has(sessionStatusMatch[2]) });
     return;
   }

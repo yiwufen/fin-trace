@@ -240,7 +240,16 @@ export async function getSessionStatus(sessionId: string): Promise<{ running: bo
   return request(`/sessions/${sessionId}/status`);
 }
 
+export function cancelUserChat(sessionId: string): Promise<void> {
+  return accountRequest("/sessions/" + encodeURIComponent(sessionId) + "/cancel", { method: "POST" });
+}
+
+export function cancelPublicChat(token: string, sessionId: string): Promise<void> {
+  return publicRequest("/token/" + encodeURIComponent(token) + "/sessions/" + encodeURIComponent(sessionId) + "/cancel", { method: "POST" });
+}
+
 export interface ChatSSEHandlers {
+  onCancelled?: () => void;
   onTextDelta: (text: string) => void;
   onToolStart: (event: unknown) => void;
   onToolResult: (event: unknown) => void;
@@ -259,6 +268,7 @@ export function createChatSSEConnection(
   // Cookie 自动携带认证信息，无需在 URL 中传递 token
   const url = `/api/sessions/${sessionId}/stream`;
   const es = new EventSource(url);
+  es.addEventListener("cancelled", () => handlers.onCancelled?.());
 
   es.addEventListener("text_delta", (e) => {
     const data = JSON.parse(e.data);
@@ -424,6 +434,7 @@ export function createPublicSSEConnection(
   handlers: ChatSSEHandlers,
 ): EventSource {
   const es = new EventSource(`/api/public/token/${token}/stream?session=${encodeURIComponent(sessionId)}`);
+  es.addEventListener("cancelled", () => handlers.onCancelled?.());
 
   es.addEventListener("text_delta", (e) => {
     const data = JSON.parse(e.data);
@@ -651,6 +662,7 @@ export async function sendUserChat(sessionId: string, message: string): Promise<
 /** 用户 SSE 连接（复用现有 SSE 事件协议） */
 export function createUserSSEConnection(sessionId: string, handlers: ChatSSEHandlers): EventSource {
   const es = new EventSource(`/api/account/sessions/${sessionId}/stream`);
+  es.addEventListener("cancelled", () => handlers.onCancelled?.());
 
   es.addEventListener("text_delta", (e) => {
     const data = JSON.parse(e.data);

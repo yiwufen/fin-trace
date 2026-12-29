@@ -66,7 +66,7 @@ function createAnthropicClient(config: { llm: LlmConfig }, apiKey: string): LlmC
           system: params.system,
           messages: params.messages as Anthropic.MessageParam[],
           tools: params.tools as Anthropic.Tool[] | undefined,
-        });
+        }, params.signal ? { signal: params.signal } : undefined);
 
         const content = response.content
           .filter((b): b is Anthropic.TextBlock | Anthropic.ToolUseBlock =>
@@ -157,7 +157,7 @@ function createOpenAiClient(config: { llm: LlmConfig }, apiKey: string): LlmClie
           max_tokens: params.max_tokens,
           messages: messagesToOpenAi(params.messages, params.system),
           tools: params.tools ? toolsToOpenAi(params.tools) : undefined,
-        });
+        }, params.signal ? { signal: params.signal } : undefined);
 
         return responseToMessage(response as OpenAI.Chat.Completions.ChatCompletion);
       },

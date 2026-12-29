@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { registerHooks } from "node:module";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ChatInput, shouldSubmitEnter } from "../../web/src/components/ChatInput.tsx";
+import { sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+
+Object.assign(globalThis, { React });
+
+test("IME 选词回车与普通回车", () => {
+  const enter = { isComposing: false, keyCode: 13 };
+  assert.equal(shouldSubmitEnter({ ...enter, isComposing: true }, false, 100), false);
+  assert.equal(shouldSubmitEnter({ ...enter, keyCode: 229 }, false, 100), false);
+  assert.equal(shouldSubmitEnter(enter, true, 100), false);
+  assert.equal(shouldSubmitEnter(enter, false, 1), false);
+  assert.equal(shouldSubmitEnter(enter, false, 100), true);
+});
+
+for (const kind of ["SSE", "HTTP 403", "网络异常"]) {
+  test(kind + " 失败显示提示、原文和重试入口", async () => {
+    const es = new EventTarget() as EventSource;
+    let calls = 0;
+    const data: ChatDelivery = { messages: [], isProcessing: true, es: null };
+    sendTurn(data, "原始问题", () => es, async () => { calls++; throw new Error(kind); }, () => {
+      data.isProcessing = false;
+    });
+    if (kind === "SSE") es.dispatchEvent(new Event("error"));
+    es.dispatchEvent(new Event("connected"));
+    await data.send?.pending;
+    assert.equal(calls, kind === "SSE" ? 0 : 1);
+    assert.deepEqual(data.messages, []);
+    assert.equal(data.isProcessing, false);
+    assert.ok(data.failure);
+    assert.match(data.failure.reason, /失败/);
+    const html = renderToStaticMarkup(React.createElement(ChatInput, {
+      failure: data.failure, isProcessing: false, onSend() {},
+    }));
+    assert.match(html, /role="alert"/);
+    assert.match(html, /原始问题<\/textarea>/);
+    assert.match(html, /重试<\/button>/);
+  });
+}
+
+test("建连中停止不发 POST，旧取消响应不结束新轮次", async () => {
+  const es = Object.assign(new EventTarget(), { close() {} }) as EventSource;
+  const data: ChatDelivery = { messages: [], isProcessing: true, es: null };
+  let calls = 0;
+  const request = async () => { calls++; };
+  const stopped = () => releaseDelivery(data);
+  sendTurn(data, "问题", () => es, request, stopped);
+  await stopTurn(data, request, stopped, () => {});
+  es.dispatchEvent(new Event("connected"));
+  assert.equal(calls, 0);
+  const pending = stopTurn(data, request, stopped, () => {});
+  await Promise.resolve();
+  releaseDelivery(data);
+  const generation = data.generation;
+  await pending;
+  assert.equal(calls, 1);
+  assert.equal(data.generation, generation);
+});
+
+test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号", { timeout: 15000 }, async (t) => {
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(tmpdir(), "fin-trace-49-"));
+  process.chdir(dir);
+  t.after(() => { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); });
+  // 服务模块有常驻清理定时器，测试结束时统一清理。
+  const timers: NodeJS.Timeout[] = [];
+  const interval = globalThis.setInterval;
+  t.mock.method(globalThis, "setInterval", (...args: Parameters<typeof interval>) => {
+    const timer = interval(...args);
+    timers.push(timer);
+    return timer;
+  });
+  t.after(() => timers.forEach(clearInterval));
+
+  const input = { goal: "调查", seed_entities: ["甲"] };
+  const outer: AbortSignal[] = [];
+  const inner: AbortSignal[] = [];
+  const releases: (() => void)[] = [];
+  const messages = {
+    stream({ signal }: { signal: AbortSignal }) {
+      outer.push(signal);
+      return {
+        on() {},
+        async finalMessage() {
+          return { content: [{ type: "tool_use", name: "graph_explore", id: "tool", input }] };
+        },
+      };
+    },
+    create({ signal }: { signal: AbortSignal }) {
+      inner.push(signal);
+      return new Promise((_, reject) => releases.push(() => reject(new Error("迟到的请求"))));
+    },
+  };
+  Object.assign(globalThis, { mockMessages: messages });
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "../llm/client.js") return {
+        shortCircuit: true, url: "data:text/javascript,export function createLlmClient(){return {messages:globalThis.mockMessages}}",
+      };
+      return next(specifier, context);
+    },
+  });
+  t.after(() => { hooks.deregister(); Reflect.deleteProperty(globalThis, "mockMessages"); });
+  const { KgMcpClient } = await import("../../src/agent/mcp-client.js");
+  const connections: AbortSignal[] = [];
+  t.mock.method(KgMcpClient.prototype, "connect", async (signal: AbortSignal) => { connections.push(signal); });
+  const { handleApiRequest, isExplorationRunning } = await import("../../src/api.js");
+  const { handleA2ARequest } = await import("../../src/a2a/handler.js");
+  const { createUser, createUserSession } = await import("../../src/user-store.js");
+  const { createToken, createTokenSession } = await import("../../src/share-store.js");
+  const { createSessionToken, USER_COOKIE_NAME } = await import("../../src/auth/session.js");
+  const user = createUser({ email: "test@example.com", password_hash: "unused", usage_limit: 10 });
+  const cookie = USER_COOKIE_NAME + "=" + createSessionToken(user.id);
+  const { token } = createToken({ label: "test", usage_limit: 10 });
+  const server = createServer(async (req, res) => {
+    if (!await handleA2ARequest(req, res)) await handleApiRequest(req, res);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const base = "http://127.0.0.1:" + address.port;
+  const request = (path: string, body?: unknown, method = "POST") =>
+    fetch(base + path, { method, headers: { cookie }, body: JSON.stringify(body) });
+
+  for (const shared of [false, true]) {
+    const create = () => shared ? createTokenSession(token) : createUserSession(user.id);
+    await create();
+    const session = await create();
+    assert.ok(session);
+    const id = session.id;
+    const root = shared ? "/api/public/token/" + token : "/api/account";
+    const path = root + "/sessions/" + id;
+    const stream = await request(shared ? root + "/stream?session=" + id : path + "/stream", undefined, "GET");
+    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value!, /connected/);
+    const chat = () => request((shared ? root : path) + "/chat", { session_id: id, message: "测试" });
+    assert.equal((await chat()).status, 202);
+    const signal = inner.at(-1)!;
+    assert.ok(signal && !signal.aborted);
+    assert.equal(signal, outer.at(-1));
+    assert.equal(signal, connections.at(-1));
+    const started = performance.now();
+    assert.equal((await request(path + "/cancel")).status, 200);
+    assert.ok(signal.aborted);
+    assert.equal(isExplorationRunning(id), false);
+    assert.equal((await request(path + "/cancel")).status, 200);
+    assert.equal((await chat()).status, 202);
+    assert.ok(performance.now() - started < 2000);
+    releases.shift()!();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(isExplorationRunning(id));
+    const next = inner.at(-1)!;
+    assert.ok(!next.aborted);
+    assert.equal((await request(path, undefined, "DELETE")).status, 200);
+    assert.ok(next.aborted);
+    releases.shift()!();
+    let events = "";
+    while ((events.match(/event: cancelled/g) ?? []).length < 2) events += (await reader.read()).value;
+    assert.doesNotMatch(events, /event: error|event: message_complete/);
+    await reader.cancel();
+  }
+
+  const rpc = async (method: string, params: unknown) =>
+    (await (await request("/a2a", { jsonrpc: "2.0", id: 1, method, params })).json()).result;
+  const { taskId } = await rpc("tasks/send", { message: { parts: [{ type: "data", data: input }] } });
+  const a2a = inner.at(-1)!;
+  assert.ok(!a2a.aborted);
+  assert.equal((await rpc("tasks/cancel", { taskId })).status, "canceled");
+  assert.ok(a2a.aborted);
+  releases.shift()!();
+
+  assert.equal((await rpc("tasks/get", { taskId })).status, "canceled");
+  const subscription = await request("/a2a", {
+    jsonrpc: "2.0", id: 2, method: "tasks/sendSubscribe",
+    params: { message: { parts: [{ type: "data", data: input }] } },
+  });
+  const stream = subscription.body!.pipeThrough(new TextDecoderStream()).getReader();
+  const first = (await stream.read()).value!;
+  const subscribed = JSON.parse(first.split("data: ")[1]).taskId;
+  const subscribedSignal = inner.at(-1)!;
+  assert.ok(!subscribedSignal.aborted);
+  assert.equal((await rpc("tasks/cancel", { taskId: subscribed })).status, "canceled");
+  assert.ok(subscribedSignal.aborted);
+  releases.shift()!();
+  await stream.cancel();
+  assert.equal((await rpc("tasks/get", { taskId: subscribed })).status, "canceled");
+
+  const { getMcpServer } = await import("../../src/mcp-server.js");
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" });
+  await getMcpServer().connect(serverTransport);
+  await client.connect(clientTransport);
+  t.after(async () => { await client.close(); await getMcpServer().close(); });
+  const result = await client.callTool({ name: "graph_explore_start", arguments: input });
+  const { task_id } = JSON.parse((result.content as { text: string }[])[0].text);
+  const mcp = inner.at(-1)!;
+  assert.ok(!mcp.aborted);
+  await client.callTool({ name: "graph_explore_cancel", arguments: { task_id } });
+  assert.ok(mcp.aborted);
+  releases.shift()!();
+});
