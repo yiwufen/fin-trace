@@ -12,6 +12,8 @@ import type { Finding, EventThread, EventDataType } from "../agent/state.js";
 export interface ChatMessage {
   /** 用户提问标记轮次起点，旧记录可缺省。 */
   turn_id?: string;
+  /** 显式重试沿用的逻辑请求 ID，每次尝试仍有独立的 turn_id。 */
+  request_id?: string;
   role: "user" | "assistant";
   content: string | ContentBlock[];
   created_at: string;

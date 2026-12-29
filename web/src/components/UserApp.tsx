@@ -366,7 +366,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   }, [syncView, connectSSE]);
 
   // ─── 发送消息 ───
-  const handleSend = useCallback((text: string) => {
+  const handleSend = useCallback((text: string, retryId?: string) => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
     let data = sessionsRef.current.get(sessionId);
@@ -382,9 +382,10 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
 
     sendTurn(data, text,
       (turn) => connectSSE(sessionId, turn),
-      (turn, signal) => sendUserChat(sessionId, text.trim(), turn, signal),
+      (turn, signal, requestId) => sendUserChat(sessionId, text.trim(), turn, signal, requestId),
       () => finishTurn(sessionId),
       (turn) => cancelUserChat(sessionId, turn),
+      retryId,
     );
     syncView(sessionId);
   }, [connectSSE, syncView, finishTurn]);
@@ -656,7 +657,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
               messages={viewMessages}
               isProcessing={viewProcessing}
               segments={viewSegments}
-              onSend={exhausted ? () => {} : handleSend}
+              onSend={handleSend}
               onStop={handleStop}
               failure={failure}
               reconnecting={reconnectingBanner}

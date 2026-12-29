@@ -303,11 +303,28 @@ export async function appendChatMessages(
   });
 }
 
+// 只返回同一会话、同一逻辑请求的历史，不能包含下一轮。
+export function previousChat(messages: ChatMessage[], requestId: string, content: string) {
+  const start = messages.findIndex((m) => (m.request_id ?? m.turn_id) === requestId);
+  if (start < 0) return;
+  const first = messages[start];
+  if (first.content !== content) return "conflict" as const;
+  const end = messages.findIndex((m, i) => i > start && !!m.turn_id);
+  const through = end < 0 ? messages : messages.slice(0, end);
+  if (through.length === start + 1) return "pending" as const;
+  return { status: "replayed", turn_id: first.turn_id, messages: through };
+}
+
 // 在注册运行实例的同一调用栈入队，后到的停止记录不能抢在用户消息之前。
 export function beginChat(id: string, message: ChatMessage, reserve?: () => (() => void) | null) {
   return ordered(id, async () => {
     const session = await readSession(id);
     if (!session) return "missing" as const;
+    // 与扣额、提问落盘共用串行队列，避免查重后另一请求抢先接单。
+    if (message.request_id) {
+      const previous = previousChat(session.messages, message.request_id, String(message.content));
+      if (previous) return previous;
+    }
     const refund = reserve?.();
     if (refund === null) return "exhausted" as const;
     const history = session.messages.slice();

@@ -1,6 +1,7 @@
 import type { ChatMessage } from "./types";
 
 export interface SendFailure {
+  requestId: string;
   text: string;
   reason: string;
 }
@@ -36,6 +37,7 @@ export interface ChatDelivery {
   es: EventSource | null;
   isProcessing: boolean;
   turnId?: string;
+  requestId?: string;
   request?: AbortController;
   send?: ReturnType<typeof prepareSend>;
   failure?: SendFailure;
@@ -73,7 +75,10 @@ export async function recoverTurn(
   data.recovery = recovery;
   const turn = data.turnId;
   const current = () => data.recovery === recovery && data.turnId === turn && data.isProcessing;
-  const deadline = setTimeout(() => recovery.abort(), timeoutMs);
+  // HTTP 确认可能晚于落盘。等待结束后预留一次有时限的终态复查。
+  const deadline = setTimeout(() => recovery.abort(), timeoutMs + 1500);
+  let waitTimer: ReturnType<typeof setTimeout> | undefined;
+  const retryLookup = new Promise<void>((resolve) => { waitTimer = setTimeout(resolve, timeoutMs); });
   const expired = new Promise<void>((resolve) => {
     recovery.signal.addEventListener("abort", () => resolve(), { once: true });
   });
@@ -86,16 +91,18 @@ export async function recoverTurn(
         try { reconnect(); } catch { recovery.abort(); }
         return;
       }
-      const messages = historyThroughTurn(await history().catch(() => []), turn);
+      const snapshot = await history().catch(() => []);
+      const original = data.requestId && snapshot.find((m) => m.request_id === data.requestId)?.turn_id;
+      const messages = historyThroughTurn(snapshot, original || turn);
       if (!current()) return;
       // 只有提问而没有任何回复时，接单可能刚好发生在两次查询之间。
-      if (messages && messages.at(-1)?.turn_id !== turn) {
+      if (messages && !messages.at(-1)?.turn_id) {
         data.messages = messages;
         finish();
         return;
       }
       if (pass || !data.send?.pending) break;
-      await data.send.pending;
+      await Promise.race([data.send.pending, retryLookup, expired]);
       if (!current()) return;
     }
     recovery.abort();
@@ -112,6 +119,7 @@ export async function recoverTurn(
     }
   } finally {
     clearTimeout(deadline);
+    clearTimeout(waitTimer);
     if (data.recovery === recovery) data.recovery = undefined;
   }
 }
@@ -143,6 +151,7 @@ export function releaseDelivery(data: ChatDelivery) {
   data.request?.abort();
   data.request = undefined;
   data.turnId = undefined;
+  data.requestId = undefined;
   data.send?.dispose();
   data.send = undefined;
   data.stopping = false;
@@ -156,12 +165,16 @@ export function sendTurn(
   data: ChatDelivery,
   text: string,
   connect: (turn: string) => EventSource,
-  post: (turn: string, signal: AbortSignal) => Promise<unknown>,
+  post: (turn: string, signal: AbortSignal, requestId: string) => Promise<unknown>,
   finish: () => void,
   cancel?: (turn: string) => Promise<void>,
+  retryId?: string,
 ) {
   const generation = data.generation;
   const turn = Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, "0")).join("");
+  // 一次重试沿用逻辑请求 ID，但独立的轮次 ID 可隔离迟到的取消。
+  const requestId = retryId ?? turn;
+  data.requestId = requestId;
   data.turnId = turn;
   const request = data.request = new AbortController();
   const message: ChatMessage = { role: "user", content: text.trim(), created_at: new Date().toISOString() };
@@ -176,12 +189,19 @@ export function sendTurn(
     // 连接中断不代表服务端没有接单，补发只针对本轮的取消。
     if (data.send?.pending) void cancel?.(turn).catch(() => {});
     data.messages = data.messages.filter((m) => m !== message);
-    data.failure = { text, reason };
+    data.failure = { text, reason, requestId };
     finish();
   }
   try {
     data.es = connect(turn);
-    data.send = prepareSend(data.es, () => post(turn, request.signal), failed);
+    data.send = prepareSend(data.es, async () => {
+      const result = await post(turn, request.signal, requestId) as { status?: string; messages?: ChatMessage[] } | undefined;
+      if (generation !== data.generation || data.turnId !== turn) return;
+      if (result?.status === "replayed" && result.messages) {
+        data.messages = result.messages;
+        finish();
+      }
+    }, failed);
   } catch {
     failed("连接失败，请重试");
   }

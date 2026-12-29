@@ -14,7 +14,7 @@ interface Props {
   isProcessing: boolean;
   segments: TurnSegment[];
   failure?: SendFailure;
-  onSend: (text: string) => void;
+  onSend: (text: string, retryId?: string) => void;
   onStop: () => void;
   /** 处理中但实际是断线重连状态（非活跃任务） */
   reconnecting?: boolean;

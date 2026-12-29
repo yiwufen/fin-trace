@@ -379,7 +379,7 @@ export default function AdminApp() {
 
   // ─── 核心操作：发送消息 ───
 
-  const handleSend = useCallback((text: string) => {
+  const handleSend = useCallback((text: string, retryId?: string) => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
 
@@ -396,9 +396,10 @@ export default function AdminApp() {
 
     sendTurn(data, text,
       (turn) => connectSSE(sessionId, turn),
-      (turn, signal) => sendMessage(sessionId, text, turn, signal),
+      (turn, signal, requestId) => sendMessage(sessionId, text, turn, signal, requestId),
       () => finishTurn(sessionId),
       async (turn) => { await cancelExploration(sessionId, turn); },
+      retryId,
     );
     syncView(sessionId);
   }, [connectSSE, finishTurn, syncView]);

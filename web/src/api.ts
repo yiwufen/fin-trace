@@ -231,11 +231,12 @@ export async function sendMessage(
   message: string,
   turn: string,
   signal: AbortSignal,
+  requestId: string,
 ): Promise<{ status: string }> {
   return request(`/sessions/${sessionId}/chat`, {
     method: "POST",
     signal,
-    body: JSON.stringify({ message, turn_id: turn }),
+    body: JSON.stringify({ message, turn_id: turn, request_id: requestId }),
   });
 }
 
@@ -430,10 +431,10 @@ export async function getPublicTokenInfo(token: string): Promise<PublicTokenInfo
 }
 
 /** 访客发消息（计次，需指定 session_id） */
-export async function sendPublicChat(token: string, message: string, sessionId: string, turn: string, signal: AbortSignal): Promise<void> {
-  await publicRequest(`/token/${token}/chat`, {
+export async function sendPublicChat(token: string, message: string, sessionId: string, turn: string, signal: AbortSignal, requestId: string): Promise<{ status: string }> {
+  return publicRequest(`/token/${token}/chat`, {
     method: "POST", signal,
-    body: JSON.stringify({ turn_id: turn, message, session_id: sessionId }),
+    body: JSON.stringify({ turn_id: turn, request_id: requestId, message, session_id: sessionId }),
   });
 }
 
@@ -663,10 +664,10 @@ export async function getUserSessionStatus(sessionId: string): Promise<{ running
 }
 
 /** 用户发送消息 */
-export async function sendUserChat(sessionId: string, message: string, turn: string, signal: AbortSignal): Promise<{ status: string }> {
+export async function sendUserChat(sessionId: string, message: string, turn: string, signal: AbortSignal, requestId: string): Promise<{ status: string }> {
   return accountRequest(`/sessions/${sessionId}/chat`, {
     method: "POST", signal,
-    body: JSON.stringify({ turn_id: turn, message }),
+    body: JSON.stringify({ turn_id: turn, request_id: requestId, message }),
   });
 }
 

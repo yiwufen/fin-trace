@@ -3,7 +3,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 
 interface Props {
   failure?: SendFailure;
-  onSend: (text: string) => void;
+  onSend: (text: string, retryId?: string) => void;
   isProcessing?: boolean;
   /** 处理中但实际是断线重连状态（非活跃任务） */
   reconnecting?: boolean;
@@ -26,6 +26,9 @@ export function shouldSubmitEnter(
 
 export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop, draft, draftKey, onDraftConsumed }: Props) {
   const [text, setText] = useState(failure?.text ?? "");
+  // 编辑过的输入属于新提问，即使后来又改回相同文字。
+  const [edited, setEdited] = useState<SendFailure>();
+  const retryId = failure && edited !== failure && text === failure.text ? failure.requestId : undefined;
   const composing = useRef(false);
   const endedAt = useRef(-Infinity);
   useEffect(() => {
@@ -35,6 +38,7 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
 
   useEffect(() => {
     if (!draft) return;
+    setEdited(failure);
     setText(draft);
     // 先聚焦与自适应高度，再通知父组件清空 draft：同步消费会触发本 effect 的 cleanup 清掉定时器
     const timer = window.setTimeout(() => {
@@ -52,12 +56,12 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
     if (!trimmed || isProcessing) return;
-    onSend(text);
+    onSend(text, retryId);
     setText("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
-  }, [text, isProcessing, onSend]);
+  }, [text, isProcessing, onSend, retryId]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -73,6 +77,7 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
   };
 
   const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    setEdited(failure);
     setText(e.target.value);
     const el = e.target;
     el.style.height = "auto";
@@ -108,7 +113,7 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
             disabled={!text.trim()}
             className="px-5 py-2.5 bg-blue-600 text-white text-sm rounded-xl hover:bg-blue-700 disabled:bg-gray-300 transition-colors font-medium shrink-0"
           >
-            {failure && text === failure.text ? "重试" : "发送"}
+            {retryId ? "重试" : "发送"}
           </button>
         )}
       </div>

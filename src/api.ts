@@ -46,7 +46,7 @@ import {
   completeExploration,
   failExploration,
   appendChatMessages,
-  beginChat,
+  beginChat, previousChat,
 } from "./session-store.js";
 import {
   listTokens,
@@ -1043,15 +1043,9 @@ export async function handleChat(
   res: ServerResponse,
   reserveUsage?: () => (() => void) | null,
 ): Promise<void> {
-  // 防并发：同一 session 不能同时聊天和探索
-  if (runningExplorations.has(sessionId)) {
-    sendJSON(res, 409, { error: "Exploration already running" });
-    return;
-  }
-
   // 支持预读取 body（handlePublicChat 已读取，注入到 _preReadBody）
   const rawBody: string = (req as unknown as Record<string, unknown>)._preReadBody as string ?? await readBody(req);
-  const { message, mode, turn_id } = JSON.parse(rawBody || "{}");
+  const { message, mode, turn_id, request_id } = JSON.parse(rawBody || "{}");
 
   if (!message || typeof message !== "string" || message.trim().length === 0) {
     sendJSON(res, 400, { error: "message is required" });
@@ -1061,23 +1055,28 @@ export async function handleChat(
   const chatMode = mode === "agent" ? "agent" : "human";
 
   const turn = typeof turn_id === "string" && turn_id ? turn_id : randomUUID();
-  if (wasCancelled(sessionId, turn)) {
-    sendJSON(res, 200, { status: "cancelled" });
-    return;
-  }
-  if (runningExplorations.has(sessionId)) {
-    sendJSON(res, 409, { error: "Exploration already running" });
-    return;
+  const requestId = typeof request_id === "string" && request_id ? request_id : turn;
+  const cancelled = wasCancelled(sessionId, turn);
+  if (cancelled || runningExplorations.has(sessionId)) {
+    // 另一轮已经开跑也允许读取旧结果，但绝不占用或释放它的锁。
+    const session = await getSession(sessionId);
+    const previous = session && previousChat(session.messages, requestId, message.trim());
+    if (previous && typeof previous === "object") return sendJSON(res, 200, previous);
+    if (cancelled) return sendJSON(res, 200, { status: "cancelled" });
+    return sendJSON(res, 409, { error: "上一条消息还在处理中，请稍候" });
   }
   const run = startRun(sessionId, turn, true);
   const { signal } = run.abortController;
   let history: ChatMessage[];
   try {
     const opened = await beginChat(sessionId, {
-      role: "user", turn_id: turn, content: message.trim(), created_at: new Date().toISOString(),
+      role: "user", turn_id: turn, request_id: requestId, content: message.trim(), created_at: new Date().toISOString(),
     }, reserveUsage);
-    if (typeof opened === "string") {
+    if (!Array.isArray(opened)) {
       finishRun(sessionId, run);
+      if (typeof opened === "object") return sendJSON(res, 200, opened);
+      if (opened === "conflict") return sendJSON(res, 409, { error: "请求标识与原消息不符" });
+      if (opened === "pending") return sendJSON(res, 409, { error: "请求已接收，请稍后查看结果" });
       if (opened === "missing") return sendJSON(res, 404, { error: "Session not found" });
       return sendJSON(res, 403, { error: "使用次数已用完", remaining: 0 });
     }
@@ -1305,11 +1304,6 @@ async function handlePublicChat(
     sendJSON(res, 404, { error: "链接无效或已禁用" });
     return;
   }
-  if (t.usage_count >= t.usage_limit) {
-    sendJSON(res, 403, { error: "使用次数已用完", remaining: 0, limit: t.usage_limit });
-    return;
-  }
-
   const body = await readBody(req);
   const { message, session_id } = JSON.parse(body || "{}");
 
@@ -1324,18 +1318,16 @@ async function handlePublicChat(
     sessionId = session_id;
   } else {
     // 未指定则自动创建新会话
+    if (t.usage_count >= t.usage_limit) {
+      sendJSON(res, 403, { error: "使用次数已用完", remaining: 0, limit: t.usage_limit });
+      return;
+    }
     const created = await createTokenSession(t.token);
     if (!created) {
       sendJSON(res, 500, { error: "无法创建会话" });
       return;
     }
     sessionId = created.id;
-  }
-
-  // 并发检查：访客会话正在处理时拒绝（不计次）。
-  if (runningExplorations.has(sessionId)) {
-    sendJSON(res, 409, { error: "上一条消息还在处理中，请稍候", remaining: t.usage_limit - t.usage_count });
-    return;
   }
 
   // 将预读取的 body 注入 req，避免 handleChat 重复读取已消费的流

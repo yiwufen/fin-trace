@@ -382,7 +382,7 @@ export function ShareView({ token }: Props) {
   }, [token, syncView, connectSSE]);
 
   // ─── 发送消息 ───
-  const handleSend = useCallback((text: string) => {
+  const handleSend = useCallback((text: string, retryId?: string) => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
 
@@ -401,9 +401,10 @@ export function ShareView({ token }: Props) {
 
     sendTurn(data, text,
       (turn) => connectSSE(sessionId, turn),
-      (turn, signal) => sendPublicChat(token, text.trim(), sessionId, turn, signal),
+      (turn, signal, requestId) => sendPublicChat(token, text.trim(), sessionId, turn, signal, requestId),
       () => finishTurn(sessionId),
       (turn) => cancelPublicChat(token, sessionId, turn),
+      retryId,
     );
     syncView(sessionId);
   }, [token, connectSSE, syncView, finishTurn]);
@@ -635,7 +636,7 @@ export function ShareView({ token }: Props) {
           messages={viewMessages}
           isProcessing={viewProcessing}
           segments={viewSegments}
-          onSend={exhausted ? () => {} : handleSend}
+          onSend={handleSend}
           onStop={handleStop}
           failure={failure}
           reconnecting={reconnectingBanner}

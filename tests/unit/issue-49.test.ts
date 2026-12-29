@@ -126,6 +126,7 @@ for (const outcome of ["延迟成功", "延迟完成", "延迟失败", "超时",
       async () => ({ running: true, turn_id: reads && outcome === "延迟成功" ? turn : "B" }),
       async () => {
         if (++reads === 1) { observed(); return other; }
+        if (outcome === "超时") return other;
         return [
           { role: "user", turn_id: turn, content: "原始草稿", created_at: "" },
           { role: "assistant", content: "本轮结果", created_at: "" },
@@ -244,11 +245,16 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     llm: { provider: "openai", model: "mock", max_tokens: 32000, base_url: "http://127.0.0.1:1" },
     mcp: { servers: { knowledge_graph: { url: "http://127.0.0.1:1" } } },
   }));
+  let replyOnly = false;
   let failStream = false;
   let failTool = false;
   const calls = new EventEmitter();
   t.mock.method(Completions.prototype, "stream", async function* (_, { signal }) {
     outer.push(signal);
+    if (replyOnly) {
+      yield { choices: [{ delta: { content: "原始回答" } }] };
+      return;
+    }
     if (failStream) throw new Error("ECONNRESET");
     yield { choices: [{ delta: { content: "阶段内容", tool_calls: [
       { index: 0, id: "tool", function: { name: "graph_explore", arguments: JSON.stringify(input) } },
@@ -273,7 +279,7 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
   const { handleApiRequest, handleChat, isExplorationRunning } = await import("../../src/api.js");
   const { handleA2ARequest } = await import("../../src/a2a/handler.js");
   const { createUser, createUserSession, getUser } = await import("../../src/user-store.js");
-  const { createToken, createTokenSession } = await import("../../src/share-store.js");
+  const { createToken, createTokenSession, getToken } = await import("../../src/share-store.js");
   const { createSessionToken, USER_COOKIE_NAME } = await import("../../src/auth/session.js");
   const user = createUser({ email: "test@example.com", password_hash: "unused", usage_limit: 10 });
   const cookie = USER_COOKIE_NAME + "=" + createSessionToken(user.id);
@@ -362,6 +368,93 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
   }
 
   const store = await import("../../src/session-store.js");
+  // 先查到空历史，再让请求实际接单，直到终态落盘仍扣住 HTTP 确认。
+  replyOnly = true;
+  const one = createUser({ email: "retry@example.com", password_hash: "unused", usage_limit: 1 });
+  const oneCookie = USER_COOKIE_NAME + "=" + createSessionToken(one.id);
+  const sharedToken = createToken({ label: "retry", usage_limit: 1 }).token;
+  for (const route of ["admin", "account", "public"]) {
+    const session = route === "admin" ? await store.createSession()
+      : route === "account" ? await createUserSession(one.id) : await createTokenSession(sharedToken);
+    const id = session!.id;
+    const url = route === "public" ? "/api/public/token/" + sharedToken + "/chat"
+      : (route === "account" ? "/api/account" : "/api") + "/sessions/" + id + "/chat";
+    const post = async (turn_id: string, request_id: string, message = "相同内容") => {
+      const response = await fetch(base + url, {
+        method: "POST", headers: { cookie: oneCookie },
+        body: JSON.stringify({ turn_id, request_id, message, session_id: id }),
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      return response.json();
+    };
+    const history = async () => (await store.getSession(id))!.messages;
+    const done = await request("/api/sessions/" + id + "/stream", undefined, "GET");
+    const observer = done.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const beforeCalls = outer.length;
+    const data: ChatDelivery = { messages: [], es: null, isProcessing: true };
+    const es = Object.assign(new EventTarget(), { close() {} }) as EventSource;
+    const finish = () => { releaseDelivery(data); data.isProcessing = false; };
+    let submit!: () => void;
+    let confirm!: () => void;
+    const ready = new Promise<void>((resolve) => { submit = resolve; });
+    const held = new Promise<void>((resolve) => { confirm = resolve; });
+    sendTurn(data, "相同内容", () => es, async (turn, _, key) => {
+      await ready;
+      const result = await post(turn, key);
+      await held;
+      return result;
+    }, finish);
+    es.dispatchEvent(new Event("connected"));
+    const original = data.send!.pending!;
+    const key = data.turnId!;
+    data.es = null;
+    let snapshots = 0;
+    await recoverTurn(data, async () => ({ running: false }), async () => {
+      const snapshot = await history();
+      if (++snapshots === 1) {
+        assert.equal(snapshot.length, 0);
+        submit();
+        let events = "";
+        while (!events.includes("event: message_complete")) events += (await observer.read()).value;
+      }
+      // 分享和登录路径同时模拟最终复查也拿到了旧快照。
+      return route === "admin" ? snapshot : [];
+    }, () => assert.fail("已结束的轮次不重连"), finish, 0);
+    await observer.cancel();
+    if (route === "admin") {
+      assert.equal(data.failure, undefined);
+    } else {
+      assert.equal(data.failure?.requestId, key);
+      data.isProcessing = true;
+      sendTurn(data, "相同内容", () => es, (turn, _, requestId) => post(turn, requestId),
+        finish, undefined, data.failure!.requestId);
+      es.dispatchEvent(new Event("connected"));
+      await data.send!.pending;
+    }
+    confirm();
+    await original;
+    assert.equal(data.isProcessing, false);
+    assert.deepEqual(data.messages, await history());
+    assert.equal(data.messages.length, 2);
+    assert.match(JSON.stringify(data.messages[1]), /原始回答/);
+    assert.equal((await post("retry", key)).status, "replayed");
+    await assert.rejects(post("changed", key, "不同内容"), /409/);
+    assert.equal(outer.length - beforeCalls, 1);
+    assert.equal((await history()).length, 2);
+    if (route === "account") assert.equal(getUser(one.id)!.usage_count, 1);
+    if (route === "public") assert.equal(getToken(sharedToken)!.usage_count, 1);
+    if (route === "admin") {
+      // 上一次未接单的请求可重试，主动再次发送相同文字仍是新的逻辑请求。
+      await assert.rejects(post("bad", "another", " "), /400/);
+      const results = await Promise.allSettled([post("new", "another"), post("race", "another")]);
+      assert.ok(results.some((r) => r.status === "fulfilled" && r.value.status === "accepted"));
+      while (isExplorationRunning(id)) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(outer.length - beforeCalls, 2);
+      assert.equal((await history()).length, 4);
+    }
+  }
+  replyOnly = false;
+
   // 同一调用栈中发起删除，确保它恰好落在聊天首次异步读取期间。
   const deleting = await store.createSession();
   const before = outer.length;

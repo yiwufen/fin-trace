@@ -323,16 +323,7 @@ async function handleSessionAction(
 
   // POST /api/account/sessions/:id/chat — 发送消息（配额检查 + 复用 handleChat）
   if (sub === "chat" && req.method === "POST") {
-    // 配额检查（在并发检查之前，避免浪费配额）
-    if (user.usage_count >= user.usage_limit) {
-      sendJSON(res, 403, { error: "使用次数已用完", remaining: 0, limit: user.usage_limit });
-      return;
-    }
-    // 并发检查（不计次）
-    if (isExplorationRunning(sessionId)) {
-      sendJSON(res, 409, { error: "上一条消息还在处理中，请稍候", remaining: user.usage_limit - user.usage_count });
-      return;
-    }
+    // 必须先识别重试，额度用尽时仍允许取回已付费的结果。
     // 预读取 body 并注入（handleChat 支持从 _preReadBody 读取，避免重复消费流）
     const body = await readBody(req);
     (req as unknown as Record<string, unknown>)._preReadBody = body;
