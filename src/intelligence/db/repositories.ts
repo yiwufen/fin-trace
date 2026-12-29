@@ -15,7 +15,7 @@ interface EntityRow {
 interface AliasRow { entity_id: string; alias: string; normalized_alias: string }
 interface WatchRow {
   user_id: string; entity_id: string; created_at: string; baseline_at: string | null; baseline_ms: number | null;
-  settings: string; display_name: string | null;
+  settings: string; display_name: string | null; watch_generation: string;
 }
 interface WatchJoinRow extends WatchRow {
   canonical_name: string; entity_type: string | null; resolution_status: string;
@@ -171,10 +171,10 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
 
     // 上游画像提供权威 secid 后优先采用，不改动个人校准。
     if (input.kg_entity_id && input.secid && /^(?:[01]\.\d{6}|116\.\d{5})$/.test(input.secid)) {
-      db.run("UPDATE entities SET market_secid=?, market_symbol=?, market_name=?, market_bound_at=? WHERE id=?",
+      db.run("UPDATE entities SET market_secid=?, market_symbol=?, market_name=?, market_bound_at=?, market_authoritative=1 WHERE id=?",
         input.secid, input.secid.split(".")[1], input.canonical_name, now, row.id);
     } else if (existing && input.canonical_name && existing.canonical_name !== input.canonical_name) {
-      db.run("UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL WHERE id=?", row.id);
+      db.run("UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL WHERE id=? AND market_authoritative=0", row.id);
     }
 
     const known = new Set(

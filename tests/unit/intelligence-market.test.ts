@@ -6,6 +6,7 @@ import { MIGRATIONS, runMigrations } from "../../src/intelligence/db/migrations.
 import {
   ensureEntity,
   insertWatch,
+  deleteWatch,
   upsertEvent,
   upsertEventParticipant,
   upsertIntelligenceItem,
@@ -23,8 +24,18 @@ const entity = (name: string, secid?: string) =>
   ensureEntity(db, { kg_entity_id: name, canonical_name: name, entity_type: "Company", secid }).id;
 const id = entity("贵州茅台");
 for (const user of ["a", "b"]) insertWatch(db, user, id, settings);
+// 先验证 V7 已有的前缀推断会在 V8 清理。
+db.exec(MIGRATIONS.find((m) => m.version === 7)!.sql);
+db.exec("PRAGMA user_version=7");
+const legacy = entity("独立子公司");
+db.run("UPDATE entities SET market_secid='1.601318',market_name='中国平安' WHERE id=?", legacy);
 runMigrations(db);
 runMigrations(db);
+assert.equal(
+  db.get<{ market_secid: string | null }>("SELECT market_secid FROM entities WHERE id=?", legacy)
+    ?.market_secid,
+  null,
+);
 assert.equal(db.get<{ n: number }>("SELECT count(*) n FROM watchlists")?.n, 2);
 const a = { secid: "1.600519", symbol: "600519", name: "贵州茅台", market: 1, asset_type: "stock" };
 const hk = { secid: "116.00700", symbol: "00700", name: "腾讯控股", market: 116, asset_type: "stock" };
@@ -50,7 +61,7 @@ const service = new MarketService(
     };
   }),
 );
-await Promise.all([service.backfill(), service.resolve(id)]);
+await service.backfill();
 assert.equal(searches, 1);
 const full = ensureEntity(db, {
   kg_entity_id: "alias",
@@ -60,8 +71,19 @@ const full = ensureEntity(db, {
 await service.resolve(full);
 assert.equal(
   db.get<{ market_secid: string }>("SELECT market_secid FROM entities WHERE id=?", full)?.market_secid,
-  a.secid,
+  null,
 );
+const child = ensureEntity(db, {
+  kg_entity_id: "child",
+  canonical_name: "中国平安财产保险股份有限公司",
+  aliases: ["中国平安"],
+});
+const parent = { ...a, name: "中国平安", secid: "1.601318", symbol: "601318" };
+const strict = new MarketService(
+  db,
+  marketGateway(async () => ({ candidates: [parent] })),
+);
+assert.equal((await strict.profile("a", child.id, "30d")).status, "unsupported");
 const original = await service.watchlist("b");
 assert.equal(original.items[0].quote?.change_pct, -0.42);
 assert.equal(original.degraded, true);
@@ -113,11 +135,13 @@ for (const [i, event_time] of [
   "2026-12-27",
   null,
   "2026-10-20",
+  "2026-12-29",
+  "2026-12-29",
 ].entries()) {
   const ku_id = "ku" + i;
   upsertEvent(db, {
     ku_id,
-    event_type: i ? "investment" : "risk_warning",
+    event_type: i === 5 ? "meeting" : i === 6 ? "stock_price_change" : i ? "investment" : "risk_warning",
     summary: "公告",
     description: "详情",
     event_time,
@@ -184,5 +208,76 @@ const failed = new MarketService(
 const partial = await failed.profile("b", id, "30d", now);
 assert.equal(partial.quote?.price, 15);
 assert.deepEqual(partial.bars, []);
+// 同一毫秒取消后重建，旧请求不能依靠 created_at 或 SQLite rowid 区分关注。
+const rewatch = () => insertWatch(db, "again", id, settings, 1234);
+rewatch();
+const late = service.calibrate("again", id, hk.secid, hk.name);
+deleteWatch(db, "again", id);
+rewatch();
+assert.equal(await late, 403);
+assert.equal((await service.watchlist("again")).items[0].secid, a.secid);
+const overlapping = service.calibrate("again", id, hk.secid, hk.name);
+await service.calibrate("again", id, null, "");
+assert.equal(await overlapping, 403);
+
+// 恢复后无人打开档案也应自动补齐。列表读取不做逐股搜索。
+const retryId = entity(hk.name);
+insertWatch(db, "retry", retryId, settings);
+let attempts = 0;
+const recovering = new MarketService(
+  db,
+  marketGateway(async (name) => {
+    if (name !== "search_stocks") return { quotes: [] };
+    if (++attempts === 1) throw Error("timeout");
+    return { candidates: [hk] };
+  }),
+  undefined,
+  20,
+);
+assert.equal(await recovering.resolve(retryId), false);
+assert.equal((await recovering.watchlist("retry")).items[0].degraded, true);
+assert.equal(attempts, 1);
+await new Promise((resolve) => setTimeout(resolve, 60));
+assert.equal((await recovering.watchlist("retry")).items[0].secid, hk.secid);
+assert.equal(attempts, 2);
+recovering.stop();
+
+// 模拟 Phase 3 画像，忽略同名异 ID，保留用户解绑和缺字段时的权威代码。
+let calls = 0;
+const authority = new MarketService(
+  db,
+  marketGateway(async (name) => {
+    if (name !== "search_knowledge") return { quotes: [] };
+    calls++;
+    return {
+      entities: [
+        { entity_id: "unrelated", canonical_name: a.name, secid: "1.600000" },
+        { entity_id: a.name, canonical_name: a.name, secid: hk.secid },
+      ],
+    };
+  }),
+);
+await authority.refreshAuthority();
+assert.equal(calls, 6);
+assert.equal((await authority.watchlist("b")).items[0].secid, hk.secid);
+assert.equal((await authority.watchlist("a")).items[0].secid, null);
+ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名" });
+assert.equal((await authority.watchlist("b")).items[0].secid, hk.secid);
+ensureEntity(db, { kg_entity_id: a.name, canonical_name: "更名", secid: a.secid });
+assert.equal((await authority.watchlist("b")).items[0].secid, a.secid);
+
+// 上游主源 5 秒超时后返回的旧快照不应被本地提前截断。
+const fallback = new MarketService(
+  db,
+  marketGateway(async (name) => {
+    if (name === "get_stock_history") return { adjust: "qfq", secid: a.secid, bars, degraded: true };
+    await new Promise((resolve) => setTimeout(resolve, 5050));
+    return { quotes: [{ secid: a.secid, price: 12, stale: true, as_of: "2026-12-29T11:00:00+08:00" }] };
+  }),
+);
+const snapshot = await fallback.profile("b", id, "30d", now);
+assert.equal(snapshot.quote?.stale, true);
+assert.equal(snapshot.quote?.price, 12);
+assert.equal(snapshot.history_stale, true);
 db.close();
 console.log("行情迁移、账户、分批、交易日与降级测试通过");

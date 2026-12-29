@@ -215,6 +215,23 @@ ALTER TABLE watchlists ADD COLUMN market_override TEXT;
 ALTER TABLE watchlists ADD COLUMN market_override_name TEXT;
 `,
   },
+  {
+    version: 8,
+    name: "market-authority-and-watch-generation",
+    sql: `
+ALTER TABLE entities ADD COLUMN market_authoritative INTEGER NOT NULL DEFAULT 0;
+-- V7 权威画像总是写入主体全称。丢弃来自前缀别名的旧推断，保留个人选择。
+UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL
+ WHERE market_secid IS NOT NULL AND market_name <> canonical_name;
+ALTER TABLE watchlists ADD COLUMN watch_generation TEXT;
+UPDATE watchlists SET watch_generation=lower(hex(randomblob(16)));
+CREATE TRIGGER watch_generation_after_insert AFTER INSERT ON watchlists
+BEGIN
+  UPDATE watchlists SET watch_generation=lower(hex(randomblob(16)))
+    WHERE user_id=NEW.user_id AND entity_id=NEW.entity_id;
+END;
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

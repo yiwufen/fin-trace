@@ -243,7 +243,7 @@ export interface Quote {
   open: number | null; high: number | null; low: number | null;
   source: string | null; market_time: string | null; stale: boolean; as_of: string | null;
 }
-export interface WatchQuote { entity_id: string; secid: string | null; quote: Quote | null; pending: boolean }
+export interface WatchQuote { entity_id: string; secid: string | null; quote: Quote | null; pending: boolean; degraded: boolean }
 export interface Bar { date: string; open: number; close: number; high: number; low: number }
 export interface Anchor { date: string; risk: boolean; event: EventRecord }
 export type Market = { status: "unsupported" | "unbound" | "unavailable" } | {

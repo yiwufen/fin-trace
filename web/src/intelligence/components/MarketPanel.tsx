@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { intelligenceApi, errorMessage } from "../api";
-import type { Anchor, Bar, Market, Stock, WatchQuote, EventRecord } from "../types";
+import type { Anchor, Bar, Market, Stock, WatchQuote } from "../types";
 import { Button, Card, inputClass } from "./ui";
 
 const price = (x: number | null, signed = false) =>
@@ -10,7 +10,7 @@ const price = (x: number | null, signed = false) =>
       x.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 3, useGrouping: false });
 const percent = (x: number | null) => (x === null ? "—" : price(x, true) + "%");
 const tone = (x: number | null) => (!x ? "text-gray-700" : x > 0 ? "text-red-600" : "text-emerald-700");
-function time(value: string | null) {
+export function marketTime(value: string | null) {
   if (!value) return "时间未知";
   const date = new Date(/(Z|[+-]\d\d:?\d\d)$/i.test(value) ? value : value + "+08:00");
   return Number.isFinite(+date)
@@ -18,7 +18,11 @@ function time(value: string | null) {
     : "时间未知";
 }
 export function QuoteLabel({ item }: { item?: WatchQuote }) {
-  if (!item?.secid) return null;
+  if (!item?.secid) {
+    if (item?.pending) return <p className="text-xs text-gray-500">正在匹配行情</p>;
+    if (item?.degraded) return <p className="text-xs text-amber-700">行情匹配待重试</p>;
+    return null;
+  }
   const q = item.quote;
   if (!q) return <p className="text-xs text-gray-500">行情暂不可用</p>;
   return (
@@ -29,7 +33,7 @@ export function QuoteLabel({ item }: { item?: WatchQuote }) {
       <div className="text-[11px] text-gray-500">
         {q.stale && <span className="text-amber-700">过期快照 · </span>}
         {item.secid.startsWith("116.") ? "港元" : "元"} ·{" "}
-        {time(q.as_of ?? q.market_time).replace(/^\d{4}-/, "")}
+        {marketTime(q.as_of ?? q.market_time).replace(/^\d{4}-/, "")}
       </div>
     </div>
   );
@@ -42,7 +46,7 @@ function Chart({
 }: {
   bars: Bar[];
   anchors: Anchor[];
-  onPick: (events: EventRecord[]) => void;
+  onPick: (date: string | null) => void;
 }) {
   const [hover, setHover] = useState<string>();
   const byDate = new Map<string, Anchor[]>();
@@ -122,12 +126,16 @@ function Chart({
                         className="absolute left-1/2 -translate-x-1/2 w-6 h-6 flex justify-center items-center cursor-pointer rounded-full hover:bg-blue-50 focus-visible:outline-blue-500"
                         style={{ top: "calc(100% + " + (4 + marks[i] * 25) + "px)" }}
                         onFocus={() => setHover(b.date)}
-                        onClick={() => onPick(points.map((p) => p.event))}
+                        onClick={() => onPick(b.date)}
                       >
                         <span
                           className={
                             "rounded-full text-[10px] leading-4 text-white font-semibold " +
-                            (points.some((a) => a.risk) ? "bg-amber-600" : "bg-blue-600") +
+                            (points.every((a) => a.risk)
+                              ? "bg-amber-700"
+                              : points.some((a) => a.risk)
+                                ? "bg-linear-to-r from-amber-700 from-50% to-blue-700 to-50%"
+                                : "bg-blue-700") +
                             (points.length > 1 ? " w-4 h-4" : " w-2.5 h-2.5")
                           }
                         >
@@ -157,11 +165,14 @@ function Chart({
         <span>
           <span className="text-blue-600">●</span> 常规
         </span>
-        <span>{anchors.length ? "点击标记查看当日事件" : "交易日内暂无事件"}</span>
+        <span>{anchors.length ? "点击标记查看当日事件" : "交易日内暂无已缓存的重大情报"}</span>
       </div>
       {focused && (
         <p className="mt-2 bg-gray-50 text-xs text-gray-700 p-2 rounded-lg break-words line-clamp-3">
-          {focused.length} 条 · {focused.map((a) => a.event.summary || a.event.ku_id).join(" / ")}
+          {focused.length} 条 ·{" "}
+          {focused
+            .map((a) => (a.risk ? "风险 · " : "常规 · ") + (a.event.summary || a.event.ku_id))
+            .join(" / ")}
         </p>
       )}
     </div>
@@ -252,11 +263,15 @@ export function MarketPanel({
   watching,
   onPick,
   revision,
+  onAnchors,
+  coverage,
 }: {
   id: string;
   watching: boolean;
-  onPick: (events: EventRecord[]) => void;
+  onPick: (date: string | null) => void;
   revision: number;
+  onAnchors: (items: Anchor[]) => void;
+  coverage: string;
 }) {
   const [range, setRange] = useState("30d");
   const [version, setVersion] = useState(0);
@@ -269,15 +284,19 @@ export function MarketPanel({
     intelligenceApi
       .market(id, range, signal)
       .then((d) => {
-        if (!signal.aborted) setData(d);
+        if (signal.aborted) return;
+        setData(d);
+        onAnchors(d.status === "bound" ? d.anchors : []);
       })
       .catch(() => {
-        if (!signal.aborted) setData({ status: "unavailable" });
+        if (signal.aborted) return;
+        setData({ status: "unavailable" });
+        onAnchors([]);
       });
     return () => controller.abort();
-  }, [id, range, version, watching, revision]);
+  }, [id, range, version, watching, revision, onAnchors]);
   const refresh = () => {
-    onPick([]);
+    onPick(null);
     setEditing(false);
     setVersion((v) => v + 1);
   };
@@ -334,7 +353,7 @@ export function MarketPanel({
             </div>
             <p className="text-gray-500">
               {q.stale && <strong className="text-amber-700">过期快照 · </strong>}
-              {time(q.as_of ?? q.market_time)} 北京时间 ·{" "}
+              {marketTime(q.as_of ?? q.market_time)} 北京时间 ·{" "}
               {q.source === "eastmoney"
                 ? "东方财富"
                 : q.source === "tencent"
@@ -362,7 +381,7 @@ export function MarketPanel({
                   aria-pressed={r === range}
                   onClick={() => {
                     if (range !== r) {
-                      onPick([]);
+                      onPick(null);
                       setRange(r);
                     }
                   }}
@@ -372,6 +391,12 @@ export function MarketPanel({
               ))}
             </div>
           </div>
+          {bound && (
+            <p className="mt-2 text-gray-500">
+              仅标注已缓存的重大情报{" "}
+              <span className="inline-block">{coverage ? "事件覆盖 " + coverage : "事件覆盖区间未知"}</span>
+            </p>
+          )}
           {bound?.history_stale && <p className="text-amber-700 mt-2">历史行情来自缓存，可能已过期</p>}
           {bound &&
             (bound.bars.length ? (

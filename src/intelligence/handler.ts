@@ -283,7 +283,7 @@ export async function handleIntelligenceRequest(
           send(res, 400, { error: "请选择有效的股票代码" });
           return true;
         }
-        const code = await market.calibrate(userId, entityId, method === "PUT" ? secid : null, query);
+        const code = await market.calibrate(userId, entityId, method === "PUT" ? secid : null, query, watch.watch_generation);
         send(res, code, code === 200 ? { ok: true } : { error: code === 503 ? "行情搜索暂不可用" : "请重新确认关注状态与股票代码" });
         return true;
       }

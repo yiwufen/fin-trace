@@ -1,9 +1,9 @@
 // 公司档案 — 身份、同步范围、近期事件、已核验关联；事件可直接生成调查草稿
-import { MarketPanel } from "../components/MarketPanel";
-import { useCallback, useEffect, useState } from "react";
+import { MarketPanel, marketTime } from "../components/MarketPanel";
+import { useCallback, useEffect, useState, useRef } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
-import type { EntityDetail, EventRecord, RelationRecord } from "../types";
+import type { Anchor, EntityDetail, EventRecord, RelationRecord } from "../types";
 import {
   buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, formatDate,
   formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
@@ -32,10 +32,18 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<"watch" | "sync" | null>(null);
-  const [selected, setSelected] = useState<EventRecord[]>([]);
+  const [anchors, setAnchors] = useState<Anchor[]>([]);
+  const [day, setDay] = useState<string | null>(null);
+  const selected = anchors.filter(a => a.date === day);
+  const [revision, setRevision] = useState(0);
+  const sequence = useRef(0);
   const [expanded, setExpanded] = useState<string | null>(null);
 
+  const activeKu = expanded && selected.length && !selected.some(a => a.event.ku_id === expanded)
+    ? selected[0].event.ku_id : expanded;
+
   const load = useCallback(async () => {
+    const request = ++sequence.current;
     setError(null);
     try {
       const [d, ev, rel] = await Promise.all([
@@ -43,13 +51,15 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
         intelligenceApi.entityEvents(entityId, 30),
         intelligenceApi.entityRelations(entityId),
       ]);
+      if (request !== sequence.current) return;
+      setRevision(v => v + 1);
       setDetail(d);
       setEvents(ev.items);
       setRelations(rel.items);
     } catch (err) {
-      setError(errorMessage(err, "公司档案加载失败"));
+      if (request === sequence.current) setError(errorMessage(err, "公司档案加载失败"));
     } finally {
-      setLoading(false);
+      if (request === sequence.current) setLoading(false);
     }
   }, [entityId]);
 
@@ -68,7 +78,9 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   useInterval(async () => {
     if (!initializing && !syncing) return;
     try {
+      const request = sequence.current;
       const status = await intelligenceApi.entityStatus(entityId);
+      if (request !== sequence.current) return;
       setDetail((prev) => prev ? { ...prev, sync_status: status.status } : prev);
       const settled = !!status.status && status.status.status !== "initializing" && !status.status.syncing;
       if (settled) {
@@ -172,10 +184,10 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
         {notice && <p className="text-xs text-gray-500 mt-3">{notice}</p>}
       </section>
 
-      <MarketPanel id={entityId} watching={detail.watching} revision={detail.event_count} onPick={(items) => {
-        setSelected(items);
-        setExpanded(items[0]?.ku_id ?? null);
-        if (!items.length) return;
+      <MarketPanel id={entityId} watching={detail.watching} revision={revision} coverage={coverageRange(status)} onAnchors={setAnchors} onPick={(date) => {
+        setDay(date);
+        setExpanded(anchors.find(a => a.date === date)?.event.ku_id ?? null);
+        if (!date) return;
         requestAnimationFrame(() => document.getElementById("company-events")?.scrollIntoView({ block: "start" }));
       }} />
 
@@ -184,7 +196,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
         <SectionTitle extra={<Badge tone={presentation.tone}>{presentation.label}</Badge>}>数据范围</SectionTitle>
         <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3 text-sm">
           <div><dt className="text-xs text-gray-400">最近成功</dt><dd className="text-gray-800">{status?.last_success_at ? formatRelative(status.last_success_at) : "尚未完成首次同步"}</dd></div>
-          <div><dt className="text-xs text-gray-400">覆盖区间</dt><dd className="text-gray-800">{coverageRange(status) || "—"}</dd></div>
+          <div><dt className="text-xs text-gray-400">覆盖区间</dt><dd className="text-gray-800 text-balance">{coverageRange(status) || "—"}</dd></div>
           <div><dt className="text-xs text-gray-400">已缓存事件</dt><dd className="text-gray-800">{detail.event_count} 条</dd></div>
         </dl>
         {statusLine && <p className="text-xs text-gray-500 mt-3 leading-relaxed">{statusLine}</p>}
@@ -255,7 +267,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
       {/* 事件 */}
       <section id="company-events" className="scroll-mt-20 [overflow-wrap:anywhere]">
         {selected.length > 0 ? (
-          <SectionTitle extra={<Button size="sm" onClick={() => { setSelected([]); setExpanded(null); }}>返回近期事件</Button>}>
+          <SectionTitle extra={<Button size="sm" onClick={() => { setDay(null); setExpanded(null); }}>返回近期事件</Button>}>
             当日事件 ({selected.length})
           </SectionTitle>
         ) : <SectionTitle extra={<span className="text-xs text-gray-400">按事件时间排序</span>}>近期事件 <span className="text-gray-400 font-normal">({events.length})</span></SectionTitle>}
@@ -263,14 +275,18 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
           <EmptyState title={initializing ? "正在建立事件档案" : "暂无缓存事件"} description={initializing ? "首次同步会回查近 30 天，通常需要几分钟。" : "当前成功查询的范围内没有匹配事件，不代表没有风险。"} />
         ) : (
           <div className="space-y-2">
-            {(selected.length ? selected : events).map((event) => {
-              const isOpen = expanded === event.ku_id;
+            {(selected.length ? selected.map(a => a.event) : events).map((event, index) => {
+              const anchor = selected[index];
+              const isOpen = activeKu === event.ku_id;
               return (
                 <Card key={event.ku_id} className="p-3.5">
                   {/* 只有标题区是按钮：展开内容放在按钮外，避免 <button> 内嵌 <button> 与 <a> */}
                   <button type="button" className="w-full text-left" onClick={() => setExpanded(isOpen ? null : event.ku_id)}>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
-                      <span>{event.event_time ? eventTimeLabel(event) : "时间缺失"}</span>
+                      {anchor && <Badge tone={anchor.risk ? "amber" : "blue"}>{anchor.risk ? "风险" : "常规"}</Badge>}
+                      <span>{anchor && event.event_time && event.event_time.length > 10 && event.time_grain !== "day"
+                        ? marketTime(event.event_time) + " 北京时间"
+                        : event.event_time ? eventTimeLabel(event) : "时间缺失"}</span>
                       <span className="rounded bg-gray-100 px-1.5 py-0.5 text-gray-500">{eventTypeLabel(event.event_type)}</span>
                       <span className="font-mono">KU {event.ku_id}</span>
                     </div>

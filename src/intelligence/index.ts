@@ -42,8 +42,8 @@ export async function startIntelligence(): Promise<IntelligenceModule> {
       const db = await openIntelligenceDatabase(config.database_path);
       const scheduler = new IntelligenceScheduler(db, config);
       scheduler.start();
-      const market = new MarketService(db);
-      void market.backfill().catch(() => log.warn("行情匹配暂不可用"));
+      const market = new MarketService(db, undefined, config.sync.feed_event_types);
+      market.start(() => log.warn("行情匹配暂不可用"));
       current = {
         enabled: true,
         available: true,

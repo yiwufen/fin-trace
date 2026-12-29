@@ -6,7 +6,7 @@ import { readConfig } from "../../agent/config.js";
 
 type Payload = Record<string, unknown>;
 export type MarketCall = (
-  name: "search_stocks" | "get_stock_quotes" | "get_stock_history",
+  name: "search_knowledge" | "search_stocks" | "get_stock_quotes" | "get_stock_history",
   args: Payload,
   signal: AbortSignal,
 ) => Promise<unknown>;
@@ -37,7 +37,7 @@ const request: MarketCall = async (name, args, signal) => {
   }
 };
 
-export function marketGateway(call: MarketCall = request, timeoutMs = 4500) {
+export function marketGateway(call: MarketCall = request, timeoutMs?: number) {
   return async (name: Parameters<MarketCall>[0], args: Payload): Promise<Payload | null> => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -46,7 +46,8 @@ export function marketGateway(call: MarketCall = request, timeoutMs = 4500) {
         timer = setTimeout(() => {
           resolve(null);
           controller.abort();
-        }, timeoutMs);
+        // 两路供应商各有一次 5 秒请求和一次重试，给备源、旧快照和握手留出时间。
+        }, timeoutMs ?? (name === "search_stocks" ? 7000 : 25000));
       });
       const value = await Promise.race([call(name, args, controller.signal), timeout]);
       return isObject(value) && !("error" in value) ? value : null;

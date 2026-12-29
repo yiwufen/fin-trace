@@ -1,5 +1,7 @@
+import { DEFAULT_INTELLIGENCE_CONFIG } from "../config.js";
+import { extractEntityProfiles } from "../kg/normalize.js";
 import type { IntelligenceDatabase as DB } from "../db/database.js";
-import { getEntityAliases, getEventsByKuIds } from "../db/repositories.js";
+import { getEventsByKuIds } from "../db/repositories.js";
 import { isObject, marketGateway } from "../kg/market.js";
 
 export interface Stock {
@@ -38,19 +40,23 @@ const risks = new Set([
   "regulatory_action",
   "sanction",
 ]);
-function anchors(db: DB, id: string, dates: string[]) {
+function anchors(db: DB, id: string, dates: string[], allowed: string[] | null) {
   if (!dates.length) return [];
   const days = new Set(dates);
   // 只按实际发生时间定位。预筛前后各留一天，兼容带时区的原始 KU。
-  const rows = db.all<{ ku_id: string; event_time: string; time_grain: string | null }>(
-    `SELECT DISTINCT e.ku_id,e.event_time,e.time_grain FROM events e JOIN event_entities ee ON ee.ku_id=e.ku_id
+  const rows = db.all<{ ku_id: string; event_type: string; event_time: string; time_grain: string | null }>(
+    `SELECT DISTINCT e.ku_id,e.event_type,e.event_time,e.time_grain FROM events e JOIN event_entities ee ON ee.ku_id=e.ku_id
  WHERE ee.entity_id=? AND e.event_time>=? AND e.event_time<? ORDER BY e.event_time DESC,e.ku_id`,
     id,
     exchangeDate(Date.parse(dates[0]) - oneDay),
     exchangeDate(Date.parse(dates[dates.length - 1]) + 2 * oneDay),
   );
   const ids = rows
-    .filter((row) => days.has(eventDay(row.event_time, row.time_grain) ?? ""))
+    .filter(
+      (row) =>
+        (!allowed || allowed.includes(row.event_type)) &&
+        days.has(eventDay(row.event_time, row.time_grain) ?? ""),
+    )
     .map((row) => row.ku_id);
   return getEventsByKuIds(db, ids).map((event) => ({
     date: eventDay(event.event_time, event.time_grain),
@@ -67,12 +73,21 @@ const gateway = marketGateway();
 export class MarketService {
   private pending = new Map<string, Promise<boolean>>();
   private stopped = false;
+  private retry = new Map<string, ReturnType<typeof setTimeout>>();
+  private failures = new Map<string, number>();
+  private refreshTimer?: ReturnType<typeof setTimeout>;
   constructor(
     private db: DB,
     private call = gateway,
+    private eventTypes = DEFAULT_INTELLIGENCE_CONFIG.sync.feed_event_types,
+    private retryMs = 30000,
   ) {}
   stop() {
     this.stopped = true;
+    clearTimeout(this.refreshTimer);
+    for (const timer of this.retry.values()) clearTimeout(timer);
+    this.retry.clear();
+    this.failures.clear();
   }
   async search(query: string): Promise<Stock[] | null> {
     const data = await this.call("search_stocks", { query, limit: 50 });
@@ -93,33 +108,107 @@ export class MarketService {
       return [{ secid: c.secid, symbol: c.symbol, name: c.name }];
     });
   }
-  async calibrate(user: string, id: string, secid: string | null, query: string) {
+  async calibrate(user: string, id: string, secid: string | null, query: string, generation?: string) {
+    const watch = this.db.get<{ watch_generation: string }>(
+      "SELECT watch_generation FROM watchlists WHERE user_id=? AND entity_id=?",
+      user,
+      id,
+    );
+    if (!watch || (generation && generation !== watch.watch_generation)) return 403;
     const candidates = secid ? await this.search(query) : [];
     if (!candidates) return 503;
     const selected = candidates.find((c) => c.secid === secid);
     if (secid && !selected) return 400;
     const result = this.db
       .prepare(
-        "UPDATE watchlists SET market_override=?,market_override_name=? WHERE user_id=? AND entity_id=?",
+        "UPDATE watchlists SET market_override=?,market_override_name=?,watch_generation=lower(hex(randomblob(16))) WHERE user_id=? AND entity_id=? AND watch_generation=?",
       )
-      .run(secid ?? "", selected?.name ?? null, user, id);
+      .run(secid ?? "", selected?.name ?? null, user, id, watch.watch_generation);
     return result.changes ? 200 : 403;
   }
   // 启动后串行补齐旧关注。列表请求只读绑定，不触发逐股搜索。
   async backfill() {
     const rows = this.db.all<{ id: string }>(
-      bindingSql +
-        " WHERE w.user_id IS NOT NULL AND w.market_override IS NULL AND e.market_secid IS NULL GROUP BY e.id",
+      `SELECT DISTINCT e.id FROM entities e JOIN watchlists w ON w.entity_id=e.id
+       WHERE w.market_override IS NULL AND e.market_secid IS NULL AND e.resolution_status='verified'`,
     );
     for (const row of rows) {
       if (this.stopped) return;
       await this.resolve(row.id);
     }
   }
+  // 已关注主体也要接收后续画像更正。按 KG ID 校验后写入，不按名称猜测归属。
+  async refreshAuthority() {
+    const rows = this.db.all<{ id: string; kg_entity_id: string; canonical_name: string }>(
+      `SELECT DISTINCT e.id,e.kg_entity_id,e.canonical_name FROM entities e JOIN watchlists w ON w.entity_id=e.id
+       WHERE e.kg_entity_id IS NOT NULL AND e.resolution_status='verified'`,
+    );
+    for (let i = 0; i < rows.length; i += 10) {
+      const batch = rows.slice(i, i + 10);
+      const result = await this.call("search_knowledge", {
+        entities: batch.map((e) => e.canonical_name),
+        intent: "ENTITY_OVERVIEW",
+        top_k: 20,
+      });
+      if (this.stopped) return;
+      for (const profile of extractEntityProfiles(result)) {
+        const row = batch.find((e) => e.kg_entity_id === profile.kg_entity_id);
+        if (!row || !profile.secid || !validSecid(profile.secid)) continue;
+        this.db.run(
+          `UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=?,market_authoritative=1
+          WHERE id=? AND kg_entity_id=?`,
+          profile.secid,
+          profile.secid.split(".")[1],
+          profile.name,
+          Date.now(),
+          row.id,
+          row.kg_entity_id,
+        );
+      }
+    }
+  }
+
+  start(onError: () => void) {
+    const refresh = async () => {
+      try {
+        await this.refreshAuthority();
+        if (!this.stopped) await this.backfill();
+      } catch {
+        onError();
+      }
+      if (!this.stopped) this.refreshTimer = setTimeout(refresh, 6 * 3600000).unref();
+    };
+    void this.backfill().catch(onError);
+    this.refreshTimer = setTimeout(refresh, 60000).unref();
+  }
+
   resolve(id: string): Promise<boolean> {
     const existing = this.pending.get(id);
     if (existing) return existing;
-    const job = this.match(id).finally(() => this.pending.delete(id));
+    clearTimeout(this.retry.get(id));
+    this.retry.delete(id);
+    const job = this.match(id)
+      .then((ok) => {
+        if (ok) this.failures.delete(id);
+        if (!ok && !this.stopped) {
+          const failures = this.failures.get(id) ?? 0;
+          this.failures.set(id, failures + 1);
+          const timer = setTimeout(
+            () => {
+              this.retry.delete(id);
+              if (this.db.get("SELECT 1 FROM watchlists WHERE entity_id=? AND market_override IS NULL", id)) {
+                void this.resolve(id).catch(() => {
+                  /* 定期补齐会再次尝试 */
+                });
+              } else this.failures.delete(id);
+            },
+            Math.min(3600000, this.retryMs * 2 ** failures),
+          ).unref();
+          this.retry.set(id, timer);
+        }
+        return ok;
+      })
+      .finally(() => this.pending.delete(id));
     this.pending.set(id, job);
     return job;
   }
@@ -130,12 +219,8 @@ export class MarketService {
       id,
     );
     if (!row || row.secid || Date.now() - (row.market_bound_at ?? 0) < oneDay) return true;
-    // 全称可能不在证券主数据里。仅当图谱存在唯一、与全称前缀一致的简称时采用它，不猜测或截取名称。
-    const aliases = getEntityAliases(this.db, id).filter(
-      (alias) => alias.length >= 2 && alias !== row.canonical_name && row.canonical_name.startsWith(alias),
-    );
-    const query =
-      /有限公司$/.test(row.canonical_name) && aliases.length === 1 ? aliases[0] : row.canonical_name;
+    // 别名可能指向上市母公司。仅接受主体名称唯一精确命中的正股。
+    const query = row.canonical_name.trim();
     const candidates = await this.search(query);
     if (!candidates || this.stopped) return false;
     const exact = candidates.filter((c) => c.name.trim() === query.trim());
@@ -192,7 +277,7 @@ export class MarketService {
         secid: r.secid || null,
         pending: r.secid === null && pending.has(r.id),
         quote,
-        degraded: !!r.secid && (!quote || quote.stale),
+        degraded: r.secid === null ? this.retry.has(r.id) : !!r.secid && (!quote || quote.stale),
       };
     });
     return { items, degraded: items.some((i) => i.degraded) };
@@ -257,6 +342,7 @@ export class MarketService {
         this.db,
         id,
         bars.map((b) => b.date),
+        this.eventTypes,
       ),
     };
   }
