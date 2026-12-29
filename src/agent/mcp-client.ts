@@ -101,8 +101,21 @@ export class KgMcpClient {
       this.transport = new StreamableHTTPClientTransport(url, { requestInit });
     }
 
-    await this.client.connect(this.transport, { signal });
-    this.connected = true;
+    // legacy SSE 在收到 endpoint 前 SDK 的 start() 可能永不结算。
+    let rejectAbort: (reason: unknown) => void;
+    const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+    const abort = () => {
+      rejectAbort(signal?.reason);
+      void this.close().catch(() => {});
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([this.client.connect(this.transport, { signal }), aborted]);
+      signal?.throwIfAborted();
+      this.connected = true;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
   }
 
   async close(): Promise<void> {

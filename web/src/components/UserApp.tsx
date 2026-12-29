@@ -1,4 +1,4 @@
-import { sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
+import { watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
 import { lazy, Suspense, useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
@@ -172,7 +172,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     finishTurn(sessionId);
   }, [buildFinalMessage, finishTurn]);
 
-  const connectSSE = useCallback((sessionId: string): EventSource => {
+  const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
     const es = createUserSSEConnection(sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -275,7 +275,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
         };
         scheduleRecover(0);
       },
-    });
+    }, sending);
+    watchHandshake(es, sending, () => sessionsRef.current.get(sessionId), () => recoverRef.current?.(sessionId));
     return es;
   }, [syncView, refreshUser, buildFinalMessage, finishTurn, finishStopped]);
 
@@ -379,9 +380,10 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     data.segments = [];
 
     sendTurn(data, text,
-      () => connectSSE(sessionId),
-      () => sendUserChat(sessionId, text.trim()),
+      (turn) => connectSSE(sessionId, turn),
+      (turn, signal) => sendUserChat(sessionId, text.trim(), turn, signal),
       () => finishTurn(sessionId),
+      (turn) => cancelUserChat(sessionId, turn),
     );
     syncView(sessionId);
   }, [connectSSE, syncView, finishTurn]);
@@ -392,7 +394,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     const data = sessionsRef.current.get(sessionId);
     if (!data) return;
     void stopTurn(data,
-      () => cancelUserChat(sessionId),
+      (turn) => cancelUserChat(sessionId, turn),
       () => finishStopped(sessionId),
       () => syncView(sessionId),
     );

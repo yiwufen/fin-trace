@@ -318,7 +318,7 @@ async function handleSessionAction(
     return;
   }
 
-  if (sub === "cancel" && req.method === "POST") return handleCancel(sessionId, res);
+  if (sub === "cancel" && req.method === "POST") return handleCancel(sessionId, res, req);
 
   // POST /api/account/sessions/:id/chat — 发送消息（配额检查 + 复用 handleChat）
   if (sub === "chat" && req.method === "POST") {
@@ -332,13 +332,11 @@ async function handleSessionAction(
       sendJSON(res, 409, { error: "上一条消息还在处理中，请稍候", remaining: user.usage_limit - user.usage_count });
       return;
     }
-    // 确认可派发 → 计次
-    incrementUserUsage(user.id);
     // 预读取 body 并注入（handleChat 支持从 _preReadBody 读取，避免重复消费流）
     const body = await readBody(req);
     (req as unknown as Record<string, unknown>)._preReadBody = body;
     // 复用核心聊天逻辑（防并发、SSE 广播、断线恢复 buffer 全部共用）
-    await handleChat(sessionId, req, res);
+    await handleChat(sessionId, req, res, () => incrementUserUsage(user.id));
     return;
   }
 

@@ -240,12 +240,16 @@ export async function getSessionStatus(sessionId: string): Promise<{ running: bo
   return request(`/sessions/${sessionId}/status`);
 }
 
-export function cancelUserChat(sessionId: string): Promise<void> {
-  return accountRequest("/sessions/" + encodeURIComponent(sessionId) + "/cancel", { method: "POST" });
+export function cancelUserChat(sessionId: string, turn: string): Promise<void> {
+  return accountRequest("/sessions/" + encodeURIComponent(sessionId) + "/cancel", {
+    method: "POST", headers: { "X-Turn-Id": turn }, signal: AbortSignal.timeout(5000),
+  });
 }
 
-export function cancelPublicChat(token: string, sessionId: string): Promise<void> {
-  return publicRequest("/token/" + encodeURIComponent(token) + "/sessions/" + encodeURIComponent(sessionId) + "/cancel", { method: "POST" });
+export function cancelPublicChat(token: string, sessionId: string, turn: string): Promise<void> {
+  return publicRequest("/token/" + encodeURIComponent(token) + "/sessions/" + encodeURIComponent(sessionId) + "/cancel", {
+    method: "POST", headers: { "X-Turn-Id": turn }, signal: AbortSignal.timeout(5000),
+  });
 }
 
 export interface ChatSSEHandlers {
@@ -420,10 +424,10 @@ export async function getPublicTokenInfo(token: string): Promise<PublicTokenInfo
 }
 
 /** 访客发消息（计次，需指定 session_id） */
-export async function sendPublicChat(token: string, message: string, sessionId: string): Promise<void> {
+export async function sendPublicChat(token: string, message: string, sessionId: string, turn: string, signal: AbortSignal): Promise<void> {
   await publicRequest(`/token/${token}/chat`, {
-    method: "POST",
-    body: JSON.stringify({ message, session_id: sessionId }),
+    method: "POST", signal,
+    body: JSON.stringify({ turn_id: turn, message, session_id: sessionId }),
   });
 }
 
@@ -432,8 +436,9 @@ export function createPublicSSEConnection(
   token: string,
   sessionId: string,
   handlers: ChatSSEHandlers,
+  turn?: string,
 ): EventSource {
-  const es = new EventSource(`/api/public/token/${token}/stream?session=${encodeURIComponent(sessionId)}`);
+  const es = new EventSource(`/api/public/token/${token}/stream?session=${encodeURIComponent(sessionId)}` + (turn ? "&turn_id=" + encodeURIComponent(turn) : ""));
   es.addEventListener("cancelled", () => handlers.onCancelled?.());
 
   es.addEventListener("text_delta", (e) => {
@@ -652,16 +657,16 @@ export async function getUserSessionStatus(sessionId: string): Promise<{ running
 }
 
 /** 用户发送消息 */
-export async function sendUserChat(sessionId: string, message: string): Promise<{ status: string }> {
+export async function sendUserChat(sessionId: string, message: string, turn: string, signal: AbortSignal): Promise<{ status: string }> {
   return accountRequest(`/sessions/${sessionId}/chat`, {
-    method: "POST",
-    body: JSON.stringify({ message }),
+    method: "POST", signal,
+    body: JSON.stringify({ turn_id: turn, message }),
   });
 }
 
 /** 用户 SSE 连接（复用现有 SSE 事件协议） */
-export function createUserSSEConnection(sessionId: string, handlers: ChatSSEHandlers): EventSource {
-  const es = new EventSource(`/api/account/sessions/${sessionId}/stream`);
+export function createUserSSEConnection(sessionId: string, handlers: ChatSSEHandlers, turn?: string): EventSource {
+  const es = new EventSource(`/api/account/sessions/${sessionId}/stream` + (turn ? "?turn_id=" + encodeURIComponent(turn) : ""));
   es.addEventListener("cancelled", () => handlers.onCancelled?.());
 
   es.addEventListener("text_delta", (e) => {

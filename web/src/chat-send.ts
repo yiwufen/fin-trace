@@ -5,7 +5,7 @@ export interface SendFailure {
   reason: string;
 }
 
-// 连接确认前不发 POST。停止时撤销尚未发送的消息，或等 POST 获得响应再取消。
+// 连接确认前不发 POST。发送和取消共享轮次 ID，停止不依赖 POST 的返回顺序。
 function prepareSend(es: EventSource, post: () => Promise<unknown>, fail: (reason: string) => void) {
   let pending: Promise<unknown> | undefined;
   const timeout = setTimeout(connectionFailed, 10000);
@@ -34,16 +34,46 @@ export interface ChatDelivery {
   messages: ChatMessage[];
   es: EventSource | null;
   isProcessing: boolean;
+  turnId?: string;
+  request?: AbortController;
   send?: ReturnType<typeof prepareSend>;
   failure?: SendFailure;
   stopping?: boolean;
+  failedWhileStopping?: () => void;
   generation?: number;
 }
 
+// 浏览器自动重连时仍会收到 connected。后端已结束时从持久化历史恢复，
+// 仅首次发送前允许空闲握手，不能把它误判为本轮已经结束。
+export function watchHandshake(
+  es: EventSource,
+  sending: string | undefined,
+  current: () => ChatDelivery | undefined,
+  recover: () => void,
+) {
+  es.addEventListener("connected", (event) => {
+    const data = current();
+    if (!data || data.es !== es || !data.isProcessing) return;
+    const { turn_id } = JSON.parse((event as MessageEvent).data);
+    if (sending && !data.send?.pending) return;
+    if (!turn_id || (sending && sending !== turn_id)) {
+      es.close();
+      data.es = null;
+      recover();
+    } else {
+      data.turnId = turn_id;
+    }
+  });
+}
+
 export function releaseDelivery(data: ChatDelivery) {
+  data.request?.abort();
+  data.request = undefined;
+  data.turnId = undefined;
   data.send?.dispose();
   data.send = undefined;
   data.stopping = false;
+  data.failedWhileStopping = undefined;
   data.generation = (data.generation ?? 0) + 1;
   data.es?.close();
   data.es = null;
@@ -52,23 +82,33 @@ export function releaseDelivery(data: ChatDelivery) {
 export function sendTurn(
   data: ChatDelivery,
   text: string,
-  connect: () => EventSource,
-  post: () => Promise<unknown>,
+  connect: (turn: string) => EventSource,
+  post: (turn: string, signal: AbortSignal) => Promise<unknown>,
   finish: () => void,
+  cancel?: (turn: string) => Promise<void>,
 ) {
   const generation = data.generation;
+  const turn = Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, "0")).join("");
+  data.turnId = turn;
+  const request = data.request = new AbortController();
   const message: ChatMessage = { role: "user", content: text.trim(), created_at: new Date().toISOString() };
   data.messages.push(message);
   data.failure = undefined;
   function failed(reason: string) {
     if (!data.isProcessing || generation !== data.generation) return;
+    if (data.stopping) {
+      data.failedWhileStopping = () => failed(reason);
+      return;
+    }
+    // 连接中断不代表服务端没有接单，补发只针对本轮的取消。
+    if (data.send?.pending) void cancel?.(turn).catch(() => {});
     data.messages = data.messages.filter((m) => m !== message);
     data.failure = { text, reason };
     finish();
   }
   try {
-    data.es = connect();
-    data.send = prepareSend(data.es, post, failed);
+    data.es = connect(turn);
+    data.send = prepareSend(data.es, () => post(turn, request.signal), failed);
   } catch {
     failed("连接失败，请重试");
   }
@@ -77,7 +117,7 @@ export function sendTurn(
 // SSE 终态可能先于 HTTP 响应到达，跨 await 时按轮次校验。
 export async function stopTurn(
   data: ChatDelivery,
-  cancel: () => Promise<void>,
+  cancel: (turn: string) => Promise<void>,
   stopped: () => void,
   sync: () => void,
 ) {
@@ -88,14 +128,20 @@ export async function stopTurn(
     stopped();
     return;
   }
-  await data.send?.pending;
-  if (generation !== data.generation) return;
+  if (!data.turnId) {
+    // 恢复连接尚未确认轮次，不允许无条件取消其他标签页的任务。
+    data.stopping = false;
+    data.messages.push({ role: "assistant", content: "正在确认调查状态，请稍后再停止", created_at: new Date().toISOString() });
+    sync();
+    return;
+  }
   try {
-    await cancel();
+    await cancel(data.turnId);
     if (generation === data.generation) stopped();
   } catch {
     if (generation !== data.generation) return;
     data.stopping = false;
+    if (data.failedWhileStopping) return data.failedWhileStopping();
     data.messages.push({ role: "assistant", content: "停止失败，请检查网络后再次点击停止", created_at: new Date().toISOString() });
     sync();
   }

@@ -1,6 +1,6 @@
 # Agent Loop — Phase 状态机与流程
 
-> 状态: 已实现（v3 五意图架构 + v3.4 LLM API 故障分流） | 已对齐: 87977bb + #49 (2026-12-29)
+> 状态: 已实现（v3 五意图架构 + v3.4 LLM API 故障分流） | 已对齐: c0ffc03 + #49 (2026-12-29)
 >
 > 源码: `src/agent/loop.ts`（主循环 + Phase 切换）、`src/agent/error-handler.ts`
 > （决策校验/终止信号/循环检测）。上下文组装见 [context-assembly.md](context-assembly.md)，
@@ -178,3 +178,5 @@ error-handling.md 的工具级处理（retry → skip 累计）。
 ## 调查取消
 
 聊天、MCP 和 A2A 每轮传入独立的 AbortSignal。主循环将信号传给模型请求、事件分类、KG 连接、调用与重试等待。取消时关闭传输，跳过重试与故障归因，调用方忽略迟到的进度和结果。会话锁按运行实例释放。
+
+聊天在建连前生成轮次 ID，POST 请求体使用 turn_id，取消携带 X-Turn-Id。服务端在进程内保留提前到达的取消记录 5 分钟。同一会话的读写与删除按序执行，取消时保存已收到的文本、已完成的工具结果与停止提示。恢复连接时若 connected 返回空轮次，客户端重读会话历史。KG 的 legacy SSE 握手在等待 endpoint 期间也响应取消。

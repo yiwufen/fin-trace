@@ -27,7 +27,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { serializeState, deserializeState } from "./agent/state.js";
-import { cancelSession, runningExplorations, type SessionRun } from "./session-runs.js";
+import { cancelSession, wasCancelled, runningExplorations, type SessionRun } from "./session-runs.js";
 import type { StepEvent, ExplorationState } from "./agent/state.js";
 import { runExploration, initState } from "./agent/loop.js";
 import {
@@ -40,6 +40,8 @@ import {
   restoreSession,
   listArchivedSessions,
   createExploration,
+  addExploration,
+  markCancelled,
   appendStep,
   completeExploration,
   failExploration,
@@ -75,6 +77,7 @@ const log = createLogger("api");
 
 // ─── SSE 连接管理 ───
 
+const streamTurns = new WeakMap<ServerResponse, string>();
 const sseConnections = new Map<string, Set<ServerResponse>>();
 
 function addSSEConnection(sessionId: string, res: ServerResponse): void {
@@ -131,6 +134,9 @@ function broadcastSSE(sessionId: string, eventType: string, data: unknown): void
   if (!set) return;
   const payload = `event: ${eventType}\ndata: ${payloadStr}\n\n`;
   for (const res of set) {
+    const target = streamTurns.get(res);
+    const turn = runningExplorations.get(sessionId)?.explorationId ?? (data as { exploration_id?: string })?.exploration_id;
+    if (target && target !== turn) continue;
     try {
       res.write(payload);
     } catch {
@@ -141,11 +147,39 @@ function broadcastSSE(sessionId: string, eventType: string, data: unknown): void
 
 // ─── 运行中的探索（防重复启动） ───
 
-function startRun(sessionId: string, explorationId: string): SessionRun {
+function startRun(sessionId: string, explorationId: string, chat = false) {
+  const partial: ChatMessage[] = [];
+  let text = "";
+  const tools = new Map<string, Record<string, unknown>>();
+  function flushText() {
+    if (text) partial.push({ role: "assistant", content: text, created_at: new Date().toISOString() });
+    text = "";
+  }
   const run = {
     explorationId,
     abortController: new AbortController(),
+    // 完整回复已入写队列时，取消只追加提示，避免把同一段文字保存两次。
+    committing: false,
+    capture(event: string, payload: unknown) {
+      const data = payload as { text?: string; tool_use_id: string; args: Record<string, unknown>; result?: unknown };
+      if (event === "text_delta") text += data.text ?? "";
+      if (event === "tool_start") tools.set(data.tool_use_id, data.args);
+      if (event === "tool_result" && data.result) {
+        flushText();
+        const created_at = new Date().toISOString();
+        const id = data.tool_use_id;
+        partial.push(
+          { role: "assistant", created_at, content: [{ type: "tool_use", id, name: "graph_explore", input: tools.get(id) ?? {} }] },
+          { role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(data.result) }] },
+        );
+      }
+    },
     onCancel() {
+      flushText();
+      if (run.committing) partial.length = 0;
+      partial.push({ role: "assistant", content: "已停止调查", created_at: new Date().toISOString() });
+      const saved = chat ? appendChatMessages(sessionId, partial) : markCancelled(sessionId, explorationId);
+      saved.catch((err) => log.warn({ err, sessionId }, "保存取消状态失败"));
       broadcastSSE(sessionId, "cancelled", { exploration_id: explorationId });
       stepBuffers.delete(sessionId);
     },
@@ -256,7 +290,7 @@ export function sendJSON(res: ServerResponse, status: number, data: unknown): vo
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-Admin-Token",
+  "Access-Control-Allow-Headers": "Content-Type, X-Admin-Token, X-Turn-Id",
 };
 
 function corsPreflight(res: ServerResponse): void {
@@ -437,7 +471,7 @@ export async function handleApiRequest(
 
     // /api/sessions/:id/cancel — 取消探索
     if (match.action === "cancel" && req.method === "POST") {
-      handleCancel(match.sessionId, res);
+      handleCancel(match.sessionId, res, req);
       return true;
     }
 
@@ -512,22 +546,19 @@ async function handleExplore(
   const exploration = createExploration(goal, seed_entities, depth);
 
   // 保存到 session
-  const session = await getSession(sessionId);
-  if (!session) {
-    sendJSON(res, 404, { error: "Session not found" });
-    return;
-  }
-  session.explorations.push(exploration);
-  const { writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  await writeFile(
-    join(process.cwd(), "data", "sessions", `${sessionId}.json`),
-    JSON.stringify(session, null, 2),
-    "utf-8",
-  );
-
+  if (runningExplorations.has(sessionId)) return sendJSON(res, 409, { error: "Exploration already running" });
   const run = startRun(sessionId, exploration.id);
   const { signal } = run.abortController;
+  try {
+    if (!await addExploration(sessionId, exploration)) {
+      finishRun(sessionId, run);
+      return sendJSON(res, 404, { error: "Session not found" });
+    }
+  } catch (err) {
+    finishRun(sessionId, run);
+    throw err;
+  }
+  if (signal.aborted) return sendJSON(res, 200, { status: "cancelled" });
 
   // 异步启动探索
   const onStep = buildOnStepCallback(sessionId, exploration.id);
@@ -577,8 +608,13 @@ async function handleFollowup(
     return;
   }
 
+  if (runningExplorations.has(sessionId)) return sendJSON(res, 409, { error: "Exploration already running" });
+  const run = startRun(sessionId, randomUUID());
+  const { signal } = run.abortController;
   const session = await getSession(sessionId);
+  if (signal.aborted) return sendJSON(res, 200, { status: "cancelled" });
   if (!session) {
+    finishRun(sessionId, run);
     sendJSON(res, 404, { error: "Session not found" });
     return;
   }
@@ -616,17 +652,17 @@ async function handleFollowup(
   }
 
   const exploration = createExploration(goal, seeds, depth);
-  session.explorations.push(exploration);
-  const { writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  await writeFile(
-    join(process.cwd(), "data", "sessions", `${sessionId}.json`),
-    JSON.stringify(session, null, 2),
-    "utf-8",
-  );
-
-  const run = startRun(sessionId, exploration.id);
-  const { signal } = run.abortController;
+  exploration.id = run.explorationId;
+  try {
+    if (!await addExploration(sessionId, exploration)) {
+      finishRun(sessionId, run);
+      return sendJSON(res, 404, { error: "Session not found" });
+    }
+  } catch (err) {
+    finishRun(sessionId, run);
+    throw err;
+  }
+  if (signal.aborted) return sendJSON(res, 200, { status: "cancelled" });
 
   const onStep = buildOnStepCallback(sessionId, exploration.id);
   runExploration(
@@ -657,8 +693,9 @@ async function handleFollowup(
 
 // ─── 取消探索 ───
 
-export function handleCancel(sessionId: string, res: ServerResponse): void {
-  cancelSession(sessionId);
+export function handleCancel(sessionId: string, res: ServerResponse, req?: IncomingMessage): void {
+  const turn = req?.headers["x-turn-id"];
+  cancelSession(sessionId, typeof turn === "string" ? turn : undefined);
   sendJSON(res, 200, { status: "cancelled" });
 }
 
@@ -985,6 +1022,7 @@ export async function handleChat(
   sessionId: string,
   req: IncomingMessage,
   res: ServerResponse,
+  countUsage?: () => void,
 ): Promise<void> {
   // 防并发：同一 session 不能同时聊天和探索
   if (runningExplorations.has(sessionId)) {
@@ -994,7 +1032,7 @@ export async function handleChat(
 
   // 支持预读取 body（handlePublicChat 已读取，注入到 _preReadBody）
   const rawBody: string = (req as unknown as Record<string, unknown>)._preReadBody as string ?? await readBody(req);
-  const { message, mode } = JSON.parse(rawBody || "{}");
+  const { message, mode, turn_id } = JSON.parse(rawBody || "{}");
 
   if (!message || typeof message !== "string" || message.trim().length === 0) {
     sendJSON(res, 400, { error: "message is required" });
@@ -1003,9 +1041,23 @@ export async function handleChat(
 
   const chatMode = mode === "agent" ? "agent" : "human";
 
+  const turn = typeof turn_id === "string" && turn_id ? turn_id : randomUUID();
+  if (wasCancelled(sessionId, turn)) {
+    sendJSON(res, 200, { status: "cancelled" });
+    return;
+  }
+  if (runningExplorations.has(sessionId)) {
+    sendJSON(res, 409, { error: "Exploration already running" });
+    return;
+  }
+  countUsage?.();
+  const run = startRun(sessionId, turn, true);
+  const { signal } = run.abortController;
   // 读 session 获取对话历史
   const session = await getSession(sessionId);
+  if (signal.aborted) return sendJSON(res, 200, { status: "cancelled" });
   if (!session) {
+    finishRun(sessionId, run);
     sendJSON(res, 404, { error: "Session not found" });
     return;
   }
@@ -1017,13 +1069,6 @@ export async function handleChat(
   // 兼容：管理端"新会话"、访客"访客-xxx"、用户"会话"
   const isDefaultTitle = session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title);
 
-  // 读取请求和会话期间其他请求可能已获得锁。
-  if (runningExplorations.has(sessionId)) {
-    sendJSON(res, 409, { error: "Exploration already running" });
-    return;
-  }
-  const run = startRun(sessionId, "chat_" + Date.now());
-  const { signal } = run.abortController;
   // 立即持久化用户消息 + 可选的标题更新（必须在同一次文件写入中完成，避免竞态覆盖）
   const userMsg: ChatMessage = {
     role: "user",
@@ -1046,15 +1091,18 @@ export async function handleChat(
 
   // 202 Accepted — 异步处理
   res.writeHead(202, { ...CORS_HEADERS, "Content-Type": "application/json" });
-  res.end(JSON.stringify({ status: "accepted" }));
+  res.end(JSON.stringify({ status: "accepted", turn_id: turn }));
 
   if (signal.aborted) return;
   // 回复落盘后再通知完成，避免下一轮读到旧历史。
   handleUserMessage(history, message.trim(), (eventType, data) => {
-    if (!signal.aborted && eventType !== "message_complete") broadcastSSE(sessionId, eventType, data);
+    if (signal.aborted || eventType === "message_complete") return;
+    run.capture(eventType, data);
+    broadcastSSE(sessionId, eventType, data);
   }, chatMode, signal)
     .then(async (messages) => {
       if (signal.aborted) return;
+      run.committing = true;
       await appendChatMessages(sessionId, messages);
       if (!signal.aborted) broadcastSSE(sessionId, "message_complete", { messages });
     })
@@ -1196,7 +1244,7 @@ async function handlePublic(
       sendJSON(res, 404, { error: "会话不存在" });
       return;
     }
-    if (sessionStatusMatch[3] === "cancel") return handleCancel(sessionStatusMatch[2], res);
+    if (sessionStatusMatch[3] === "cancel") return handleCancel(sessionStatusMatch[2], res, req);
     sendJSON(res, 200, { running: runningExplorations.has(sessionStatusMatch[2]) });
     return;
   }
@@ -1285,14 +1333,11 @@ async function handlePublicChat(
     return;
   }
 
-  // 确认可派发 → 计次（+1）
-  incrementUsage(t.token);
-
   // 将预读取的 body 注入 req，避免 handleChat 重复读取已消费的流
   (req as unknown as Record<string, unknown>)._preReadBody = body;
 
   // 复用现有 handleChat（内部已处理并发防护、SSE 广播）
-  await handleChat(sessionId, req, res);
+  await handleChat(sessionId, req, res, () => incrementUsage(t.token));
 }
 
 // ─── 分享令牌管理（admin）───
@@ -1469,14 +1514,17 @@ export function handleSSE(
     ...CORS_HEADERS,
   });
 
+  const active = runningExplorations.get(sessionId)?.explorationId;
+  const target = new URLSearchParams(_req.url?.split("?")[1]).get("turn_id");
+  if (target || active) streamTurns.set(res, target || active!);
   // 发送初始连接确认
-  res.write(`event: connected\ndata: ${JSON.stringify({ session_id: sessionId })}\n\n`);
+  res.write(`event: connected\ndata: ${JSON.stringify({ session_id: sessionId, turn_id: active ?? null })}\n\n`);
 
   addSSEConnection(sessionId, res);
 
   // 重放缓冲的步骤事件（解决 SSE 连接竞态）
   const buffer = stepBuffers.get(sessionId);
-  if (buffer) {
+  if (buffer && (!target || target === active)) {
     for (const item of buffer) {
       res.write(`event: ${item.eventType}\ndata: ${JSON.stringify(item.data)}\n\n`);
     }

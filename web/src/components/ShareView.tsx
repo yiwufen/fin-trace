@@ -1,4 +1,4 @@
-import { sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
+import { watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
 import { useState, useCallback, useRef, useEffect } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
@@ -166,7 +166,7 @@ export function ShareView({ token }: Props) {
     finishTurn(sessionId);
   }, [buildFinalMessage, finishTurn]);
 
-  const connectSSE = useCallback((sessionId: string): EventSource => {
+  const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
     const es = createPublicSSEConnection(token, sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -274,7 +274,8 @@ export function ShareView({ token }: Props) {
         };
         scheduleRecover(0);
       },
-    });
+    }, sending);
+    watchHandshake(es, sending, () => sessionsRef.current.get(sessionId), () => recoverRef.current?.(sessionId));
     return es;
   }, [token, syncView, refreshInfo, buildFinalMessage, finishTurn, finishStopped]);
 
@@ -402,9 +403,10 @@ export function ShareView({ token }: Props) {
     data.segments = [];
 
     sendTurn(data, text,
-      () => connectSSE(sessionId),
-      () => sendPublicChat(token, text.trim(), sessionId),
+      (turn) => connectSSE(sessionId, turn),
+      (turn, signal) => sendPublicChat(token, text.trim(), sessionId, turn, signal),
       () => finishTurn(sessionId),
+      (turn) => cancelPublicChat(token, sessionId, turn),
     );
     syncView(sessionId);
   }, [token, connectSSE, syncView, finishTurn]);
@@ -415,7 +417,7 @@ export function ShareView({ token }: Props) {
     const data = sessionsRef.current.get(sessionId);
     if (!data) return;
     void stopTurn(data,
-      () => cancelPublicChat(token, sessionId),
+      (turn) => cancelPublicChat(token, sessionId, turn),
       () => finishStopped(sessionId),
       () => syncView(sessionId),
     );

@@ -7,9 +7,23 @@ export interface SessionRun {
 
 export const runningExplorations = new Map<string, SessionRun>();
 
-export function cancelSession(id: string): void {
+// 取消请求可能先于同轮 POST 到达，短期记录该轮次，不阻塞其他轮次。
+const cancelled = new Set<string>();
+
+export function wasCancelled(id: string, turn: string): boolean {
+  return cancelled.has(JSON.stringify([id, turn]));
+}
+
+export function cancelSession(id: string, turn?: string): void {
+  if (turn) {
+    const key = JSON.stringify([id, turn]);
+    if (!cancelled.has(key)) {
+      cancelled.add(key);
+      setTimeout(() => cancelled.delete(key), 5 * 60_000).unref();
+    }
+  }
   const run = runningExplorations.get(id);
-  if (!run) return;
+  if (!run || (turn && turn !== run.explorationId)) return;
   runningExplorations.delete(id);
   run.abortController.abort();
   run.onCancel();

@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { registerHooks } from "node:module";
-import { mkdtempSync, rmSync } from "node:fs";
+import { Completions } from "openai/resources/chat/completions";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ChatInput, shouldSubmitEnter } from "../../web/src/components/ChatInput.tsx";
-import { sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
+import { watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
@@ -59,13 +59,79 @@ test("建连中停止不发 POST，旧取消响应不结束新轮次", async () 
   await stopTurn(data, request, stopped, () => {});
   es.dispatchEvent(new Event("connected"));
   assert.equal(calls, 0);
+  data.turnId = "A";
   const pending = stopTurn(data, request, stopped, () => {});
-  await Promise.resolve();
   releaseDelivery(data);
   const generation = data.generation;
   await pending;
   assert.equal(calls, 1);
   assert.equal(data.generation, generation);
+});
+
+test("恢复握手落后于结束事件时重读历史，首次发送前空闲握手仍正常派发", async () => {
+  const es = Object.assign(new EventTarget(), { close() {} }) as EventSource;
+  const data: ChatDelivery = { messages: [], isProcessing: true, es, turnId: "A" };
+  let recovered = 0;
+  watchHandshake(es, "A", () => data, () => recovered++);
+  const handshake = () => es.dispatchEvent(new MessageEvent("connected", { data: '{"turn_id":null}' }));
+  handshake();
+  assert.equal(recovered, 0);
+  data.send = { dispose() {}, pending: Promise.resolve() };
+  handshake();
+  assert.equal(recovered, 1);
+  assert.equal(data.es, null);
+});
+
+test("POST 响应丢失也按原轮补发取消并保留草稿", async () => {
+  const es = new EventTarget() as EventSource;
+  const data: ChatDelivery = { messages: [], isProcessing: true, es };
+  let cancel = "";
+  sendTurn(data, "草稿", () => es, async () => { throw new Error("断开"); },
+    () => {}, async (turn) => { cancel = turn; });
+  es.dispatchEvent(new Event("connected"));
+  await data.send?.pending;
+  assert.equal(cancel, data.turnId);
+  assert.equal(data.failure?.text, "草稿");
+});
+
+test("POST 悬挂与拒绝不阻塞同轮取消", async () => {
+  const es = Object.assign(new EventTarget(), { close() {} }) as EventSource;
+  const data: ChatDelivery = { messages: [], isProcessing: true, es: null };
+  let reject!: (reason: unknown) => void;
+  let sent = "";
+  sendTurn(data, "消息", () => es, (turn) => {
+    sent = turn;
+    return new Promise((_, fail) => { reject = fail; });
+  }, () => assert.fail("停止时不得回填为失败"));
+  es.dispatchEvent(new Event("connected"));
+  let cancelled = "";
+  const stopping = stopTurn(data, async (turn) => { cancelled = turn; }, () => releaseDelivery(data), () => {});
+  assert.ok(sent && cancelled === sent);
+  reject(new Error("网络断开"));
+  await stopping;
+  assert.equal(data.failure, undefined);
+});
+
+test("legacy SSE 未返回 endpoint 时 abort 仍能结算", { timeout: 3000 }, async (t) => {
+  const { KgMcpClient } = await import("../../src/agent/mcp-client.js");
+  const server = createServer((_, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(": waiting\\n\\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const kg = new KgMcpClient({ transport: "sse", url: "http://127.0.0.1:" + address.port });
+  const controller = new AbortController();
+  const connected = once(server, "request");
+  const connecting = kg.connect(controller.signal);
+  await connected;
+  const start = performance.now();
+  controller.abort();
+  await assert.rejects(connecting, { name: "AbortError" });
+  assert.ok(performance.now() - start < 2000);
 });
 
 test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号", { timeout: 15000 }, async (t) => {
@@ -87,35 +153,26 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
   const outer: AbortSignal[] = [];
   const inner: AbortSignal[] = [];
   const releases: (() => void)[] = [];
-  const messages = {
-    stream({ signal }: { signal: AbortSignal }) {
-      outer.push(signal);
-      return {
-        on() {},
-        async finalMessage() {
-          return { content: [{ type: "tool_use", name: "graph_explore", id: "tool", input }] };
-        },
-      };
-    },
-    create({ signal }: { signal: AbortSignal }) {
-      inner.push(signal);
-      return new Promise((_, reject) => releases.push(() => reject(new Error("迟到的请求"))));
-    },
-  };
-  Object.assign(globalThis, { mockMessages: messages });
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier === "../llm/client.js") return {
-        shortCircuit: true, url: "data:text/javascript,export function createLlmClient(){return {messages:globalThis.mockMessages}}",
-      };
-      return next(specifier, context);
-    },
+  writeFileSync("config.json", JSON.stringify({
+    llm: { provider: "openai", model: "mock", max_tokens: 32000, base_url: "http://127.0.0.1:1" },
+    mcp: { servers: { knowledge_graph: { url: "http://127.0.0.1:1" } } },
+  }));
+  const calls = new EventEmitter();
+  t.mock.method(Completions.prototype, "stream", async function* (_, { signal }) {
+    outer.push(signal);
+    yield { choices: [{ delta: { content: "阶段内容", tool_calls: [
+      { index: 0, id: "tool", function: { name: "graph_explore", arguments: JSON.stringify(input) } },
+    ] } }] };
   });
-  t.after(() => { hooks.deregister(); Reflect.deleteProperty(globalThis, "mockMessages"); });
+  t.mock.method(Completions.prototype, "create", (_, { signal }) => {
+    inner.push(signal);
+    calls.emit("inner");
+    return new Promise((_, reject) => releases.push(() => reject(new Error("迟到的请求"))));
+  });
   const { KgMcpClient } = await import("../../src/agent/mcp-client.js");
   const connections: AbortSignal[] = [];
   t.mock.method(KgMcpClient.prototype, "connect", async (signal: AbortSignal) => { connections.push(signal); });
-  const { handleApiRequest, isExplorationRunning } = await import("../../src/api.js");
+  const { handleApiRequest, handleChat, isExplorationRunning } = await import("../../src/api.js");
   const { handleA2ARequest } = await import("../../src/a2a/handler.js");
   const { createUser, createUserSession } = await import("../../src/user-store.js");
   const { createToken, createTokenSession } = await import("../../src/share-store.js");
@@ -146,18 +203,35 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     const stream = await request(shared ? root + "/stream?session=" + id : path + "/stream", undefined, "GET");
     const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
     assert.match((await reader.read()).value!, /connected/);
-    const chat = () => request((shared ? root : path) + "/chat", { session_id: id, message: "测试" });
-    assert.equal((await chat()).status, 202);
+    const chat = (turn_id: string) => request((shared ? root : path) + "/chat", { session_id: id, message: "测试", turn_id });
+    const cancel = (turn: string) => fetch(base + path + "/cancel", { method: "POST", headers: { cookie, "X-Turn-Id": turn } });
+    await cancel("early");
+    assert.equal((await (await chat("early")).json()).status, "cancelled");
+    assert.equal(isExplorationRunning(id), false);
+    const firstCall = once(calls, "inner");
+    assert.equal((await chat("A")).status, 202);
+    await firstCall;
     const signal = inner.at(-1)!;
     assert.ok(signal && !signal.aborted);
     assert.equal(signal, outer.at(-1));
     assert.equal(signal, connections.at(-1));
+    const live = await request(path + "/status", undefined, "GET");
+    assert.equal((await live.json()).running, true);
     const started = performance.now();
-    assert.equal((await request(path + "/cancel")).status, 200);
+    assert.equal((await cancel("A")).status, 200);
     assert.ok(signal.aborted);
     assert.equal(isExplorationRunning(id), false);
-    assert.equal((await request(path + "/cancel")).status, 200);
-    assert.equal((await chat()).status, 202);
+    assert.equal((await cancel("A")).status, 200);
+    const late = await request(shared ? root + "/stream?session=" + id : path + "/stream", undefined, "GET");
+    const lateReader = late.body!.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await lateReader.read()).value!, /"turn_id":null/);
+    await lateReader.cancel();
+    const history = await (await request(shared ? path : path + "/messages", undefined, "GET")).json();
+    assert.deepEqual(history.messages.map((m: { content: string }) => m.content), ["测试", "阶段内容", "已停止调查"]);
+    const secondCall = once(calls, "inner");
+    assert.equal((await chat("B")).status, 202);
+    await secondCall;
+    await cancel("A");
     assert.ok(performance.now() - started < 2000);
     releases.shift()!();
     await new Promise((resolve) => setImmediate(resolve));
@@ -172,6 +246,37 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     assert.doesNotMatch(events, /event: error|event: message_complete/);
     await reader.cancel();
   }
+
+  const store = await import("../../src/session-store.js");
+  // 同一调用栈中发起删除，确保它恰好落在聊天首次异步读取期间。
+  const deleting = await store.createSession();
+  const before = outer.length;
+  const opening = handleChat(deleting.id,
+    { _preReadBody: JSON.stringify({ message: "删除" }) } as unknown as import("node:http").IncomingMessage,
+    { writeHead() {}, end() {} } as unknown as import("node:http").ServerResponse,
+  );
+  assert.ok(isExplorationRunning(deleting.id));
+  await Promise.all([opening, store.deleteSession(deleting.id)]);
+  assert.equal(outer.length, before);
+  assert.equal(await store.getSession(deleting.id), null);
+  assert.equal(isExplorationRunning(deleting.id), false);
+
+  const admin = await store.createSession();
+  const adminPath = "/api/sessions/" + admin.id;
+  for (const action of ["explore", "followup"]) {
+    const start = () => request(adminPath + "/" + action, input);
+    const responses = await Promise.all([start(), start()]);
+    assert.deepEqual(responses.map((r) => r.status).sort(), [202, 409]);
+    await request(adminPath + "/cancel");
+    assert.ok(inner.at(-1)!.aborted);
+    releases.shift()!();
+    assert.equal((await store.getSession(admin.id))!.explorations.at(-1)!.status, "cancelled");
+  }
+  const append = (content: string) => store.appendChatMessages(admin.id, [{ role: "user", content, created_at: "" }]);
+  await Promise.all([append("A"), append("B")]);
+  assert.deepEqual((await store.getSession(admin.id))!.messages.map((m) => m.content), ["A", "B"]);
+  await Promise.all([append("C"), store.deleteSession(admin.id), append("D")]);
+  assert.equal(await store.getSession(admin.id), null);
 
   const rpc = async (method: string, params: unknown) =>
     (await (await request("/a2a", { jsonrpc: "2.0", id: 1, method, params })).json()).result;
