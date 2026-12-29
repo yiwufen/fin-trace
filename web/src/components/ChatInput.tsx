@@ -29,7 +29,7 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
   const composing = useRef(false);
   const endedAt = useRef(-Infinity);
   useEffect(() => {
-    if (failure) setText(failure.text);
+    if (failure) setText((current) => current || failure.text);
   }, [failure]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -108,7 +108,7 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
             disabled={!text.trim()}
             className="px-5 py-2.5 bg-blue-600 text-white text-sm rounded-xl hover:bg-blue-700 disabled:bg-gray-300 transition-colors font-medium shrink-0"
           >
-            {failure ? "重试" : "发送"}
+            {failure && text === failure.text ? "重试" : "发送"}
           </button>
         )}
       </div>

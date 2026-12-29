@@ -1,4 +1,4 @@
-import { historyThroughTurn, matchesTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
+import { recoverTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
 import { lazy, Suspense, useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
@@ -289,21 +289,18 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const attemptRecover = useCallback(async (sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d || !d.isProcessing) return;
-    const generation = d.generation;
-    const status = await getUserSessionStatus(sessionId);
-    if (!d.isProcessing || generation !== d.generation) return;
-    if (matchesTurn(d, status)) {
-      d.reconnecting = true;
-      if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
-      d.segments = [];
-      syncView(sessionId);
-      d.es = connectSSE(sessionId);
-    } else {
-      const res = await getUserSessionMessages(sessionId);
-      if (!d.isProcessing || generation !== d.generation) return;
-      d.messages = historyThroughTurn(res.messages, d.turnId);
-      finishTurn(sessionId);
-    }
+    await recoverTurn(d,
+      () => getUserSessionStatus(sessionId),
+      async () => (await getUserSessionMessages(sessionId))?.messages ?? [],
+      () => {
+        d.reconnecting = true;
+        if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
+        d.segments = [];
+        d.es = connectSSE(sessionId);
+        syncView(sessionId);
+      },
+      () => finishTurn(sessionId),
+    );
   }, [connectSSE, syncView, finishTurn]);
 
   useEffect(() => { recoverRef.current = attemptRecover; }, [attemptRecover]);
@@ -426,7 +423,9 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       } catch { /* ignore */ }
     } else {
       const sseBroken = !data.es || data.es.readyState === EventSource.CLOSED;
-      if (sseBroken) {
+      if (sseBroken && data.isProcessing) {
+        void attemptRecover(sessionId);
+      } else if (sseBroken) {
         try {
           const generation = data.generation;
           const status = await getUserSessionStatus(sessionId);
@@ -436,17 +435,12 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
             data.isProcessing = true;
             data.segments = [];
             data.es = connectSSE(sessionId);
-          } else if (data.isProcessing && !matchesTurn(data, status)) {
-            const res = await getUserSessionMessages(sessionId);
-            if (generation !== data.generation) return;
-            data.messages = historyThroughTurn(res.messages, data.turnId);
-            finishTurn(sessionId);
           }
         } catch { /* ignore */ }
       }
     }
     syncView(sessionId);
-  }, [connectSSE, syncView, finishTurn, onSessionChange]);
+  }, [connectSSE, syncView, attemptRecover, onSessionChange]);
 
   // ─── 会话操作 ───
   // ─── 情报 → 调查草稿（T14：新建会话、只预填、不自动发送、不扣次） ───

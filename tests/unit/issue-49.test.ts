@@ -9,7 +9,7 @@ import { EventEmitter, once } from "node:events";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ChatInput, shouldSubmitEnter } from "../../web/src/components/ChatInput.tsx";
-import { historyThroughTurn, matchesTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
+import { recoverTurn, historyThroughTurn, matchesTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
@@ -96,6 +96,78 @@ test("恢复握手不能把 A 的停止目标改成 B", async () => {
   await stopTurn(data, async (turn) => { cancelled = turn; }, () => {}, () => {});
   assert.equal(cancelled, "A");
 });
+
+// 用可控的原请求模拟网络延迟，先读到 B 的快照，再放行 A。
+for (const outcome of ["延迟成功", "延迟完成", "延迟失败", "超时", "已切换新轮"]) {
+  test("恢复时仅有 B 历史，A " + outcome, async () => {
+    const es = Object.assign(new EventTarget(), { close() {} }) as EventSource;
+    const data: ChatDelivery = { messages: [], isProcessing: true, es: null };
+    const other = [{ role: "user" as const, content: "另一标签", turn_id: "B", created_at: "" }];
+    assert.equal(historyThroughTurn(other, "A"), undefined);
+    let accept!: () => void;
+    let reject!: (error: Error) => void;
+    const post = new Promise<void>((ok, fail) => { accept = ok; reject = fail; });
+    let observed!: () => void;
+    const firstRead = new Promise<void>((resolve) => { observed = resolve; });
+    const cancelled: string[] = [];
+    let sends = 0, finishes = 0, reconnects = 0, reads = 0;
+    function finish() {
+      finishes++;
+      releaseDelivery(data);
+      data.isProcessing = false;
+    }
+    sendTurn(data, "  原始草稿  ", () => es, () => { sends++; return post; }, finish,
+      async (turn) => { cancelled.push(turn); });
+    es.dispatchEvent(new Event("connected"));
+    const turn = data.turnId!;
+    const pending = data.send!.pending;
+    data.es = null;
+    const recovery = () => recoverTurn(data,
+      async () => ({ running: true, turn_id: reads && outcome === "延迟成功" ? turn : "B" }),
+      async () => {
+        if (++reads === 1) { observed(); return other; }
+        return [
+          { role: "user", turn_id: turn, content: "原始草稿", created_at: "" },
+          { role: "assistant", content: "本轮结果", created_at: "" },
+          ...other,
+        ];
+      },
+      () => { reconnects++; }, finish, outcome === "超时" ? 0 : 10000,
+    );
+    const recovering = recovery();
+    await firstRead;
+    await recovery(); // 重复恢复不能另开一次查询
+    assert.equal(finishes, 0);
+    assert.equal(data.request?.signal.aborted, false);
+    assert.equal(data.messages[0].content, "原始草稿");
+    if (outcome === "超时") {
+      await recovering;
+      accept();
+    } else if (outcome === "已切换新轮") {
+      releaseDelivery(data);
+      data.turnId = "C";
+      data.messages = [{ role: "user", content: "新输入", created_at: "" }];
+      reject(new Error("旧轮失败"));
+    } else if (outcome === "延迟失败") reject(new Error("409"));
+    else accept();
+    await Promise.all([pending, recovering]);
+    assert.equal(sends, 1);
+    assert.ok(!data.messages.some((m) => m.turn_id === "B"));
+    assert.equal(reconnects, outcome === "延迟成功" ? 1 : 0);
+    if (outcome === "延迟失败" || outcome === "超时") {
+      assert.deepEqual(cancelled, [turn]);
+      assert.equal(finishes, 1);
+      assert.equal(data.failure?.text, "  原始草稿  ");
+      assert.match(data.failure!.reason, /重试/);
+      assert.deepEqual(data.messages, []);
+    } else {
+      assert.deepEqual(cancelled, []);
+      assert.equal(data.failure, undefined);
+      if (outcome === "延迟完成") assert.equal(data.messages.at(-1)?.content, "本轮结果");
+      if (outcome === "已切换新轮") assert.equal(data.messages[0].content, "新输入");
+    }
+  });
+}
 
 test("POST 响应丢失也按原轮补发取消并保留草稿", async () => {
   const es = new EventTarget() as EventSource;

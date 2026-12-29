@@ -8,6 +8,7 @@ export interface SendFailure {
 // 连接确认前不发 POST。发送和取消共享轮次 ID，停止不依赖 POST 的返回顺序。
 function prepareSend(es: EventSource, post: () => Promise<unknown>, fail: (reason: string) => void) {
   let pending: Promise<unknown> | undefined;
+  let accepted = false;
   const timeout = setTimeout(connectionFailed, 10000);
   function dispose() {
     clearTimeout(timeout);
@@ -20,14 +21,14 @@ function prepareSend(es: EventSource, post: () => Promise<unknown>, fail: (reaso
   }
   function connected() {
     dispose();
-    pending = post().catch((err) => {
+    pending = post().then(() => { accepted = true; }).catch((err) => {
       const detail = err instanceof Error ? err.message : "";
       fail("发送失败，请重试" + (detail ? "（" + detail + "）" : ""));
     });
   }
   es.addEventListener("connected", connected);
   es.addEventListener("error", connectionFailed);
-  return { dispose, get pending() { return pending; } };
+  return { dispose, fail, get accepted() { return accepted; }, get pending() { return pending; } };
 }
 
 export interface ChatDelivery {
@@ -41,19 +42,78 @@ export interface ChatDelivery {
   stopping?: boolean;
   failedWhileStopping?: () => void;
   generation?: number;
+  recovery?: AbortController;
 }
 
 // 重读会话时，另一标签页可能已发出下一轮，当前视图只补回原轮终态。
-export function historyThroughTurn(messages: ChatMessage[], turn?: string): ChatMessage[] {
-  if (!turn) return messages;
+export function historyThroughTurn(messages: ChatMessage[], turn?: string): ChatMessage[] | undefined {
+  if (!turn) return undefined;
   const start = messages.findIndex((message) => message.turn_id === turn);
-  if (start < 0) return messages;
+  if (start < 0) return undefined;
   const end = messages.findIndex((message, index) => index > start && !!message.turn_id);
   return end < 0 ? messages : messages.slice(0, end);
 }
 
 export function matchesTurn(data: ChatDelivery, status: { running: boolean; turn_id?: string }): boolean {
   return status.running && !!data.turnId && data.turnId === status.turn_id;
+}
+
+// 另一标签的历史不能证明当前 POST 已结束。只等原请求，不重发；
+// 接单后重新读取状态，避免用接单前的快照收尾。
+export async function recoverTurn(
+  data: ChatDelivery,
+  status: () => Promise<{ running: boolean; turn_id?: string }>,
+  history: () => Promise<ChatMessage[]>,
+  reconnect: () => void,
+  finish: () => void,
+  timeoutMs = 10_000,
+) {
+  if (!data.isProcessing || data.recovery || (data.send && !data.send.pending)) return;
+  const recovery = new AbortController();
+  data.recovery = recovery;
+  const turn = data.turnId;
+  const current = () => data.recovery === recovery && data.turnId === turn && data.isProcessing;
+  const deadline = setTimeout(() => recovery.abort(), timeoutMs);
+  const expired = new Promise<void>((resolve) => {
+    recovery.signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+
+  async function check() {
+    for (let pass = 0; pass < 2; pass++) {
+      const state = await status().catch(() => ({ running: false }));
+      if (!current()) return;
+      if (matchesTurn(data, state)) {
+        try { reconnect(); } catch { recovery.abort(); }
+        return;
+      }
+      const messages = historyThroughTurn(await history().catch(() => []), turn);
+      if (!current()) return;
+      // 只有提问而没有任何回复时，接单可能刚好发生在两次查询之间。
+      if (messages && messages.at(-1)?.turn_id !== turn) {
+        data.messages = messages;
+        finish();
+        return;
+      }
+      if (pass || !data.send?.pending) break;
+      await data.send.pending;
+      if (!current()) return;
+    }
+    recovery.abort();
+  }
+
+  try {
+    await Promise.race([check(), expired]);
+    if (!current() || !recovery.signal.aborted) return;
+    if (data.send && !data.send.accepted) {
+      data.send.fail("发送未获确认，请检查网络后重试");
+    } else {
+      data.messages.push({ role: "assistant", content: "暂时无法恢复本轮调查，请刷新查看结果", created_at: new Date().toISOString() });
+      finish();
+    }
+  } finally {
+    clearTimeout(deadline);
+    if (data.recovery === recovery) data.recovery = undefined;
+  }
 }
 
 // 浏览器自动重连时仍会收到 connected。后端已结束时从持久化历史恢复，
@@ -78,6 +138,8 @@ export function watchHandshake(
 }
 
 export function releaseDelivery(data: ChatDelivery) {
+  data.recovery?.abort();
+  data.recovery = undefined;
   data.request?.abort();
   data.request = undefined;
   data.turnId = undefined;

@@ -1,4 +1,4 @@
-import { watchHandshake, historyThroughTurn, matchesTurn, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../chat-send";
+import { watchHandshake, recoverTurn, matchesTurn, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../chat-send";
 // 管理后台（/admin）：门禁、会话列表、管理端聊天、设置、分享令牌与用户管理。
 // 由 App.tsx 按路由懒加载，只有进入 /admin 才下载这部分代码。
 import { useState, useCallback, useRef, useEffect } from "react";
@@ -345,31 +345,18 @@ export default function AdminApp() {
   const attemptRecover = useCallback(async (sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d || !d.isProcessing) return;
-    const generation = d.generation;
-    try {
-      const status = await getSessionStatus(sessionId);
-      if (!d.isProcessing || generation !== d.generation) return; // 期间可能已被 finishTurn
-      if (matchesTurn(d, status)) {
+    await recoverTurn(d,
+      () => getSessionStatus(sessionId),
+      async () => (await getSession(sessionId))?.messages ?? [],
+      () => {
         d.reconnecting = true;
         if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
         d.segments = [];
         d.es = connectSSE(sessionId);
         syncView(sessionId);
-      } else {
-        // 后端已结束 → 拉最终结果收尾
-        const session = await getSession(sessionId);
-        if (generation !== d.generation) return;
-        const msgs = session?.messages ?? [];
-        messageCache.current.set(sessionId, msgs);
-        pruneCache();
-        d.messages = historyThroughTurn(msgs, d.turnId);
-        finishTurn(sessionId);
-      }
-    } catch {
-      if (generation !== d.generation) return;
-      // 查询失败：保守收尾，避免永久卡死
-      finishTurn(sessionId);
-    }
+      },
+      () => finishTurn(sessionId),
+    );
   }, [connectSSE, syncView, finishTurn]);
 
   // 暴露给 onConnectionLost
@@ -444,7 +431,7 @@ export default function AdminApp() {
     const data = sessionsRef.current.get(id);
 
     // 本地检查：EventSource 已关闭但 isProcessing 仍为 true → 清理
-    if (data?.isProcessing && data.es?.readyState === EventSource.CLOSED) {
+    if (data?.isProcessing && (!data.es || data.es.readyState === EventSource.CLOSED)) {
       recoverRef.current?.(id);
     }
 
@@ -452,9 +439,10 @@ export default function AdminApp() {
 
     // 始终检查后端运行状态（刷新后 isProcessing 为 false 但后端可能仍在处理）
     const selectedTurn = data?.turnId;
+    const generation = data?.generation;
     getSessionStatus(id).then(({ running, turn_id }) => {
       const d = sessionsRef.current.get(id);
-      if (!d || selectedTurn !== d.turnId) return;
+      if (!d || selectedTurn !== d.turnId || generation !== d.generation) return;
       if (running && turn_id && !d.isProcessing) {
         d.turnId = turn_id;
         // 后端在运行但前端不知道 → 恢复处理状态，重建 SSE 连接
@@ -470,6 +458,7 @@ export default function AdminApp() {
     getSession(id)
       .then((session) => {
         const msgs = session?.messages ?? [];
+        if (selectedTurn || generation !== sessionsRef.current.get(id)?.generation || sessionsRef.current.get(id)?.send) return;
         messageCache.current.set(id, msgs);
         pruneCache();
         const data = sessionsRef.current.get(id);
