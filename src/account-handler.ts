@@ -11,7 +11,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   findUserByEmail, getUser, createUser, listUsers,
-  incrementUserUsage, disableUser, setUserQuota, deleteUser,
+  incrementUserUsage, refundUserUsage, disableUser, setUserQuota, deleteUser,
   createUserSession, listUserSessions, getUserSession, deleteUserSession, renameUserSession,
   type User,
 } from "./user-store.js";
@@ -27,7 +27,7 @@ import { handleIntelligenceRequest } from "./intelligence/handler.js";
 import { getIntelligence } from "./intelligence/index.js";
 
 // 从 api.ts 复用的工具
-import { sendJSON, readBody, CORS_HEADERS, handleChat, handleCancel, handleSSE, isExplorationRunning } from "./api.js";
+import { sendJSON, readBody, CORS_HEADERS, handleChat, handleCancel, handleSSE, currentTurn, isExplorationRunning } from "./api.js";
 
 const log = createLogger("account");
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 天，与 auth/session.ts 的 TTL 一致
@@ -314,6 +314,7 @@ async function handleSessionAction(
     sendJSON(res, 200, {
       messages: session.messages ?? [],
       processing: isExplorationRunning(sessionId),
+      turn_id: currentTurn(sessionId),
     });
     return;
   }
@@ -336,7 +337,7 @@ async function handleSessionAction(
     const body = await readBody(req);
     (req as unknown as Record<string, unknown>)._preReadBody = body;
     // 复用核心聊天逻辑（防并发、SSE 广播、断线恢复 buffer 全部共用）
-    await handleChat(sessionId, req, res, () => incrementUserUsage(user.id));
+    await handleChat(sessionId, req, res, () => incrementUserUsage(user.id) ? () => refundUserUsage(user.id) : null);
     return;
   }
 
@@ -348,7 +349,7 @@ async function handleSessionAction(
 
   // GET /api/account/sessions/:id/status — 断线恢复状态查询
   if (sub === "status" && req.method === "GET") {
-    sendJSON(res, 200, { running: isExplorationRunning(sessionId) });
+    sendJSON(res, 200, { running: isExplorationRunning(sessionId), turn_id: currentTurn(sessionId) });
     return;
   }
 

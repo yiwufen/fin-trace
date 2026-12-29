@@ -1,4 +1,4 @@
-import { watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
+import { historyThroughTurn, matchesTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery, type SendFailure } from "../chat-send";
 import { lazy, Suspense, useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
@@ -173,6 +173,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   }, [buildFinalMessage, finishTurn]);
 
   const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
+    const target = sending ?? sessionsRef.current.get(sessionId)?.turnId;
+    if (!target) throw new Error("缺少调查轮次");
     const es = createUserSSEConnection(sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -248,6 +250,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
           ? `当前模型不可用：${error.replace(/^当前模型不可用：/, "")}`
           : `处理出错：${error}`;
         const errMsg: ChatMessage = { role: "assistant", content: text, created_at: new Date().toISOString() };
+        buildFinalMessage(sessionId);
         d.messages.push(errMsg);
         // turn 结束：清除处理中状态，恢复输入框
         finishTurn(sessionId);
@@ -275,7 +278,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
         };
         scheduleRecover(0);
       },
-    }, sending);
+    }, target);
     watchHandshake(es, sending, () => sessionsRef.current.get(sessionId), () => recoverRef.current?.(sessionId));
     return es;
   }, [syncView, refreshUser, buildFinalMessage, finishTurn, finishStopped]);
@@ -287,9 +290,9 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     const d = sessionsRef.current.get(sessionId);
     if (!d || !d.isProcessing) return;
     const generation = d.generation;
-    const { running } = await getUserSessionStatus(sessionId);
+    const status = await getUserSessionStatus(sessionId);
     if (!d.isProcessing || generation !== d.generation) return;
-    if (running) {
+    if (matchesTurn(d, status)) {
       d.reconnecting = true;
       if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
       d.segments = [];
@@ -298,7 +301,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     } else {
       const res = await getUserSessionMessages(sessionId);
       if (!d.isProcessing || generation !== d.generation) return;
-      d.messages = res.messages;
+      d.messages = historyThroughTurn(res.messages, d.turnId);
       finishTurn(sessionId);
     }
   }, [connectSSE, syncView, finishTurn]);
@@ -345,7 +348,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
           const data = createSessionData();
           data.messages = res.messages;
           sessionsRef.current.set(s.id, data);
-          if (res.processing) {
+          if (res.processing && res.turn_id) {
+            data.turnId = res.turn_id;
             data.isProcessing = true;
             data.es = connectSSE(s.id);
           }
@@ -414,7 +418,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       try {
         const res = await getUserSessionMessages(sessionId);
         data.messages = res.messages;
-        if (res.processing && !data.isProcessing) {
+        if (res.processing && res.turn_id && !data.isProcessing) {
+          data.turnId = res.turn_id;
           data.isProcessing = true;
           data.es = connectSSE(sessionId);
         }
@@ -423,14 +428,18 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       const sseBroken = !data.es || data.es.readyState === EventSource.CLOSED;
       if (sseBroken) {
         try {
-          const { running } = await getUserSessionStatus(sessionId);
-          if (running && !data.isProcessing) {
+          const generation = data.generation;
+          const status = await getUserSessionStatus(sessionId);
+          if (generation !== data.generation) return;
+          if (status.running && status.turn_id && !data.isProcessing) {
+            data.turnId = status.turn_id;
             data.isProcessing = true;
             data.segments = [];
             data.es = connectSSE(sessionId);
-          } else if (!running && data.isProcessing) {
+          } else if (data.isProcessing && !matchesTurn(data, status)) {
             const res = await getUserSessionMessages(sessionId);
-            data.messages = res.messages;
+            if (generation !== data.generation) return;
+            data.messages = historyThroughTurn(res.messages, data.turnId);
             finishTurn(sessionId);
           }
         } catch { /* ignore */ }

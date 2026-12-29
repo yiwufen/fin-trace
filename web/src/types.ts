@@ -180,6 +180,8 @@ export interface FollowupRequest {
 // ─── 聊天类型（v3 外层对话）───
 
 export interface ChatMessage {
+  /** 用户提问标记轮次起点，旧记录可缺省。 */
+  turn_id?: string;
   role: "user" | "assistant";
   content: string | ChatContentBlock[];
   created_at: string;

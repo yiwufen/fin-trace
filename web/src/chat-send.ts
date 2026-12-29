@@ -43,6 +43,19 @@ export interface ChatDelivery {
   generation?: number;
 }
 
+// 重读会话时，另一标签页可能已发出下一轮，当前视图只补回原轮终态。
+export function historyThroughTurn(messages: ChatMessage[], turn?: string): ChatMessage[] {
+  if (!turn) return messages;
+  const start = messages.findIndex((message) => message.turn_id === turn);
+  if (start < 0) return messages;
+  const end = messages.findIndex((message, index) => index > start && !!message.turn_id);
+  return end < 0 ? messages : messages.slice(0, end);
+}
+
+export function matchesTurn(data: ChatDelivery, status: { running: boolean; turn_id?: string }): boolean {
+  return status.running && !!data.turnId && data.turnId === status.turn_id;
+}
+
 // 浏览器自动重连时仍会收到 connected。后端已结束时从持久化历史恢复，
 // 仅首次发送前允许空闲握手，不能把它误判为本轮已经结束。
 export function watchHandshake(
@@ -56,12 +69,10 @@ export function watchHandshake(
     if (!data || data.es !== es || !data.isProcessing) return;
     const { turn_id } = JSON.parse((event as MessageEvent).data);
     if (sending && !data.send?.pending) return;
-    if (!turn_id || (sending && sending !== turn_id)) {
+    if (!turn_id || turn_id !== (data.turnId ?? sending)) {
       es.close();
       data.es = null;
       recover();
-    } else {
-      data.turnId = turn_id;
     }
   });
 }

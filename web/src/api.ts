@@ -160,8 +160,10 @@ export async function startFollowup(sessionId: string, params: FollowupRequest):
   });
 }
 
-export async function cancelExploration(sessionId: string): Promise<{ status: string }> {
-  return request(`/sessions/${sessionId}/cancel`, { method: "POST" });
+export async function cancelExploration(sessionId: string, turn: string): Promise<{ status: string }> {
+  return request(`/sessions/${sessionId}/cancel`, {
+    method: "POST", headers: { ...adminHeaders(), "X-Turn-Id": turn }, signal: AbortSignal.timeout(5000),
+  });
 }
 
 // ─── 设置 ───
@@ -227,16 +229,19 @@ export async function validateKGEndpoint(): Promise<ValidateResult> {
 export async function sendMessage(
   sessionId: string,
   message: string,
+  turn: string,
+  signal: AbortSignal,
 ): Promise<{ status: string }> {
   return request(`/sessions/${sessionId}/chat`, {
     method: "POST",
-    body: JSON.stringify({ message }),
+    signal,
+    body: JSON.stringify({ message, turn_id: turn }),
   });
 }
 
 // ─── 聊天 SSE ───
 
-export async function getSessionStatus(sessionId: string): Promise<{ running: boolean }> {
+export async function getSessionStatus(sessionId: string): Promise<{ running: boolean; turn_id?: string }> {
   return request(`/sessions/${sessionId}/status`);
 }
 
@@ -268,10 +273,11 @@ export interface ChatSSEHandlers {
 export function createChatSSEConnection(
   sessionId: string,
   handlers: ChatSSEHandlers,
+  turn: string,
 ): EventSource {
   // Cookie 自动携带认证信息，无需在 URL 中传递 token
   const url = `/api/sessions/${sessionId}/stream`;
-  const es = new EventSource(url);
+  const es = new EventSource(url + "?turn_id=" + encodeURIComponent(turn));
   es.addEventListener("cancelled", () => handlers.onCancelled?.());
 
   es.addEventListener("text_delta", (e) => {
@@ -523,18 +529,18 @@ export async function createPublicSession(token: string, title?: string): Promis
 }
 
 /** 访客获取指定会话的消息 */
-export async function getPublicSessionMessages(token: string, sessionId: string): Promise<{ messages: ChatMessage[]; processing: boolean }> {
+export async function getPublicSessionMessages(token: string, sessionId: string): Promise<{ messages: ChatMessage[]; processing: boolean; turn_id?: string }> {
   try {
-    return await publicRequest<{ messages: ChatMessage[]; processing: boolean }>(`/token/${token}/sessions/${sessionId}`);
+    return await publicRequest<{ messages: ChatMessage[]; processing: boolean; turn_id?: string }>(`/token/${token}/sessions/${sessionId}`);
   } catch {
     return { messages: [], processing: false };
   }
 }
 
 /** 访客查询会话是否仍在处理（轻量，用于断线重连判断后端真实状态） */
-export async function getPublicSessionStatus(token: string, sessionId: string): Promise<{ running: boolean }> {
+export async function getPublicSessionStatus(token: string, sessionId: string): Promise<{ running: boolean; turn_id?: string }> {
   try {
-    return await publicRequest<{ running: boolean }>(`/token/${token}/sessions/${sessionId}/status`);
+    return await publicRequest<{ running: boolean; turn_id?: string }>(`/token/${token}/sessions/${sessionId}/status`);
   } catch {
     return { running: false };
   }
@@ -633,7 +639,7 @@ export async function createUserSession(title?: string): Promise<{ id: string; t
 }
 
 /** 获取会话消息 + 处理状态 */
-export async function getUserSessionMessages(sessionId: string): Promise<{ messages: ChatMessage[]; processing: boolean }> {
+export async function getUserSessionMessages(sessionId: string): Promise<{ messages: ChatMessage[]; processing: boolean; turn_id?: string }> {
   return accountRequest(`/sessions/${sessionId}/messages`);
 }
 
@@ -648,9 +654,9 @@ export async function deleteUserSessionApi(sessionId: string): Promise<{ ok: boo
 }
 
 /** 查询会话是否仍在处理（断线恢复用） */
-export async function getUserSessionStatus(sessionId: string): Promise<{ running: boolean }> {
+export async function getUserSessionStatus(sessionId: string): Promise<{ running: boolean; turn_id?: string }> {
   try {
-    return await accountRequest<{ running: boolean }>(`/sessions/${sessionId}/status`);
+    return await accountRequest<{ running: boolean; turn_id?: string }>(`/sessions/${sessionId}/status`);
   } catch {
     return { running: false };
   }

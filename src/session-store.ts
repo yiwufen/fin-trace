@@ -290,34 +290,39 @@ export async function listArchivedSessions(ownerId?: string): Promise<ArchivedSe
 export async function appendChatMessages(
   sessionId: string,
   newMessages: ChatMessage[],
+  requiredTurn?: string,
 ): Promise<void> {
   return ordered(sessionId, async () => {
     const session = await readSession(sessionId);
     if (!session) return;
 
+    if (requiredTurn && !session.messages.some((m) => m.turn_id === requiredTurn)) return;
     session.messages.push(...newMessages);
     session.updated_at = new Date().toISOString();
     await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
   });
 }
 
-/**
- * 原子操作：同时更新标题和追加消息，避免竞态覆盖。
- * 用于自动命名场景——标题更新和用户消息持久化必须在同一次读写中完成。
- */
-export async function updateSessionTitleAndAppend(
-  sessionId: string,
-  newTitle: string,
-  newMessages: ChatMessage[],
-): Promise<void> {
-  return ordered(sessionId, async () => {
-    const session = await readSession(sessionId);
-    if (!session) return;
-
-    session.title = newTitle;
-    session.messages.push(...newMessages);
+// 在注册运行实例的同一调用栈入队，后到的停止记录不能抢在用户消息之前。
+export function beginChat(id: string, message: ChatMessage, reserve?: () => (() => void) | null) {
+  return ordered(id, async () => {
+    const session = await readSession(id);
+    if (!session) return "missing" as const;
+    const refund = reserve?.();
+    if (refund === null) return "exhausted" as const;
+    const history = session.messages.slice();
+    if (session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title)) {
+      session.title = String(message.content).slice(0, 40);
+    }
+    session.messages.push(message);
     session.updated_at = new Date().toISOString();
-    await writeFile(sessionPath(sessionId), JSON.stringify(session, null, 2), "utf-8");
+    try {
+      await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
+    } catch (err) {
+      refund?.();
+      throw err;
+    }
+    return history;
   });
 }
 

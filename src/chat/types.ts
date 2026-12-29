@@ -10,6 +10,8 @@ import type { Finding, EventThread, EventDataType } from "../agent/state.js";
 // ─── 对话消息 ───
 
 export interface ChatMessage {
+  /** 用户提问标记轮次起点，旧记录可缺省。 */
+  turn_id?: string;
   role: "user" | "assistant";
   content: string | ContentBlock[];
   created_at: string;

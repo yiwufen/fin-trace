@@ -156,11 +156,20 @@ export function setUserPassword(id: string, passwordHash: string): User | null {
 export function incrementUserUsage(id: string): User | null {
   const store = readStore();
   const u = store.users.find((x) => x.id === id);
-  if (!u) return null;
+  if (!u || u.disabled || u.usage_count >= u.usage_limit) return null;
   u.usage_count += 1;
   u.last_active_at = new Date().toISOString();
   writeStore(store);
   return u;
+}
+
+// 会话文件写入失败时，只退回本次计数，不覆盖其他会话的并发更新。
+export function refundUserUsage(id: string): void {
+  const store = readStore();
+  const record = store.users.find((x) => x.id === id);
+  if (!record || record.usage_count <= 0) return;
+  record.usage_count--;
+  writeStore(store);
 }
 
 export function touchUser(id: string): void {

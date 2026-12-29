@@ -1,3 +1,4 @@
+import { watchHandshake, historyThroughTurn, matchesTurn, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../chat-send";
 // 管理后台（/admin）：门禁、会话列表、管理端聊天、设置、分享令牌与用户管理。
 // 由 App.tsx 按路由懒加载，只有进入 /admin 才下载这部分代码。
 import { useState, useCallback, useRef, useEffect } from "react";
@@ -8,7 +9,7 @@ import type {
 import {
   listSessions, createSession, archiveSession as archiveSessionApi,
   getSession, sendMessage, createChatSSEConnection, getSessionStatus, cancelExploration,
-  AuthError, setAuthLostHandler, logout,
+  setAuthLostHandler, logout,
 } from "../api";
 import { SessionList } from "../components/SessionList";
 import { ChatView } from "../components/ChatView";
@@ -22,7 +23,7 @@ const MAX_CACHED_SESSIONS = 10;
 
 // ─── 每个会话的持久状态（存在 ref Map 中，切换 UI 不丢失）───
 
-interface SessionData {
+interface SessionData extends ChatDelivery {
   messages: ChatMessage[];
   isProcessing: boolean;
   segments: TurnSegment[];
@@ -76,7 +77,7 @@ export default function AdminApp() {
       const activeId = activeIdRef.current;
       if (activeId) {
         const data = sessionsRef.current.get(activeId);
-        if (data?.es) { data.es.close(); data.es = null; }
+        if (data) releaseDelivery(data);
         if (data) { data.isProcessing = false; data.segments = []; }
       }
       setAuthLost(true);
@@ -115,7 +116,7 @@ export default function AdminApp() {
   const finishTurn = useCallback((sessionId: string) => {
     const data = sessionsRef.current.get(sessionId);
     if (!data) return;
-    if (data.es) { data.es.close(); data.es = null; }
+    releaseDelivery(data);
     if (data.reconnectTimer) { clearTimeout(data.reconnectTimer); data.reconnectTimer = null; }
     data.isProcessing = false;
     data.reconnecting = false;
@@ -196,7 +197,17 @@ export default function AdminApp() {
 
   // ─── SSE 连接创建（可复用：发送消息 + 刷新恢复）───
 
-  const connectSSE = useCallback((sessionId: string): EventSource => {
+  const finishStopped = useCallback((id: string) => {
+    const data = sessionsRef.current.get(id);
+    if (!data?.isProcessing) return;
+    buildFinalMessage(id);
+    data.messages.push({ role: "assistant", content: "已停止调查", created_at: new Date().toISOString() });
+    finishTurn(id);
+  }, [buildFinalMessage, finishTurn]);
+
+  const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
+    const target = sending ?? sessionsRef.current.get(sessionId)?.turnId;
+    if (!target) throw new Error("缺少调查轮次");
     const es = createChatSSEConnection(sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -270,6 +281,7 @@ export default function AdminApp() {
         // tool_result 已携带完整 summary，finalize 仅作为完成信号
       },
 
+      onCancelled: () => finishStopped(sessionId),
       onMessageComplete: (payload) => {
         const d = sessionsRef.current.get(sessionId);
         if (d) {
@@ -296,6 +308,7 @@ export default function AdminApp() {
           content: text,
           created_at: new Date().toISOString(),
         };
+        buildFinalMessage(sessionId);
         d.messages.push(errMsg);
         finishTurn(sessionId);
       },
@@ -303,6 +316,7 @@ export default function AdminApp() {
       onConnectionLost: () => {
         const d = sessionsRef.current.get(sessionId);
         if (!d || !d.isProcessing) return;
+        if (d.send && !d.send.pending) return;
         // 不判死：后端可能仍在跑。标记重连中，启动指数退避。
         if (d.es) { d.es.close(); d.es = null; }
         d.reconnecting = true;
@@ -322,18 +336,20 @@ export default function AdminApp() {
         };
         scheduleRecover(0);
       },
-    });
+    }, target);
+    watchHandshake(es, sending, () => sessionsRef.current.get(sessionId), () => recoverRef.current?.(sessionId));
     return es;
-  }, [syncView, finishTurn, buildFinalMessage]);
+  }, [syncView, finishTurn, buildFinalMessage, finishStopped]);
 
   // attemptRecover：查后端真实状态，running 则重连 SSE，否则收尾
   const attemptRecover = useCallback(async (sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d || !d.isProcessing) return;
+    const generation = d.generation;
     try {
-      const { running } = await getSessionStatus(sessionId);
-      if (!d.isProcessing) return; // 期间可能已被 finishTurn
-      if (running) {
+      const status = await getSessionStatus(sessionId);
+      if (!d.isProcessing || generation !== d.generation) return; // 期间可能已被 finishTurn
+      if (matchesTurn(d, status)) {
         d.reconnecting = true;
         if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
         d.segments = [];
@@ -342,13 +358,15 @@ export default function AdminApp() {
       } else {
         // 后端已结束 → 拉最终结果收尾
         const session = await getSession(sessionId);
+        if (generation !== d.generation) return;
         const msgs = session?.messages ?? [];
         messageCache.current.set(sessionId, msgs);
         pruneCache();
-        if (d.messages.length === 0) d.messages = msgs;
+        d.messages = historyThroughTurn(msgs, d.turnId);
         finishTurn(sessionId);
       }
     } catch {
+      if (generation !== d.generation) return;
       // 查询失败：保守收尾，避免永久卡死
       finishTurn(sessionId);
     }
@@ -389,44 +407,26 @@ export default function AdminApp() {
     data.isProcessing = true;
     data.segments = [];
 
-    // 追加用户消息
-    const userMsg: ChatMessage = { role: "user", content: text, created_at: new Date().toISOString() };
-    data.messages.push(userMsg);
+    sendTurn(data, text,
+      (turn) => connectSSE(sessionId, turn),
+      (turn, signal) => sendMessage(sessionId, text, turn, signal),
+      () => finishTurn(sessionId),
+      async (turn) => { await cancelExploration(sessionId, turn); },
+    );
     syncView(sessionId);
-
-    // 建立 SSE 连接
-    data.es = connectSSE(sessionId);
-
-    // 发送 HTTP 请求
-    sendMessage(sessionId, text).catch((err) => {
-      if (err instanceof AuthError) return; // 401 已由全局处理，避免干扰浮层
-      console.error("[chat] send error:", err);
-      finishTurn(sessionId);
-    });
-  }, [connectSSE, finishTurn]);
+  }, [connectSSE, finishTurn, syncView]);
 
   const handleStop = useCallback(() => {
     const sessionId = activeIdRef.current;
     if (!sessionId) return;
     const data = sessionsRef.current.get(sessionId);
-    if (!data?.isProcessing) return;
-
-    // 通知后端取消
-    cancelExploration(sessionId).catch(() => {});
-
-    if (data.es) { data.es.close(); data.es = null; }
-
-    // 标记正在运行的 tool segment 为 completed（截断）
-    for (const seg of data.segments) {
-      if (seg.type === "tool" && seg.status === "running") {
-        seg.status = "completed";
-      }
-    }
-
-    // 用当前 segments 构建最终消息
-    buildFinalMessage(sessionId);
-    finishTurn(sessionId);
-  }, [finishTurn, buildFinalMessage]);
+    if (!data) return;
+    void stopTurn(data,
+      async (turn) => { await cancelExploration(sessionId, turn); },
+      () => finishStopped(sessionId),
+      () => syncView(sessionId),
+    );
+  }, [finishStopped, syncView]);
 
   // ─── 会话切换：只改视角，不清理数据 ───
 
@@ -445,27 +445,25 @@ export default function AdminApp() {
 
     // 本地检查：EventSource 已关闭但 isProcessing 仍为 true → 清理
     if (data?.isProcessing && data.es?.readyState === EventSource.CLOSED) {
-      buildFinalMessage(id);
-      finishTurn(id);
+      recoverRef.current?.(id);
     }
 
     syncView(id);
 
     // 始终检查后端运行状态（刷新后 isProcessing 为 false 但后端可能仍在处理）
-    getSessionStatus(id).then(({ running }) => {
+    const selectedTurn = data?.turnId;
+    getSessionStatus(id).then(({ running, turn_id }) => {
       const d = sessionsRef.current.get(id);
-      if (!d) return;
-      if (running && !d.isProcessing) {
+      if (!d || selectedTurn !== d.turnId) return;
+      if (running && turn_id && !d.isProcessing) {
+        d.turnId = turn_id;
         // 后端在运行但前端不知道 → 恢复处理状态，重建 SSE 连接
         d.isProcessing = true;
         d.segments = [];
         d.es = connectSSE(id);
         syncView(id);
-      } else if (!running && d.isProcessing) {
-        // 后端已停止但前端仍显示处理中 → 清理
-        if (d.es) { d.es.close(); d.es = null; }
-        buildFinalMessage(id);
-        finishTurn(id);
+      } else if (d.isProcessing && !matchesTurn(d, { running, turn_id }) && !d.send) {
+        recoverRef.current?.(id);
       }
     }).catch(() => {});
 
@@ -509,7 +507,7 @@ export default function AdminApp() {
       data.isProcessing = false;
       data.segments = [];
     }
-    cancelExploration(id).catch(() => {});
+    if (data?.turnId) void cancelExploration(id, data.turnId).catch(() => {});
 
     sessionsRef.current.delete(id);
     messageCache.current.delete(id);
@@ -607,6 +605,7 @@ export default function AdminApp() {
                 messages={chatMessages}
                 isProcessing={isActiveProcessing}
                 segments={segments}
+                failure={sessionsRef.current.get(activeId)?.failure}
                 onSend={handleSend}
                 onStop={handleStop}
               />

@@ -4,12 +4,12 @@ import { Completions } from "openai/resources/chat/completions";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { EventEmitter, once } from "node:events";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ChatInput, shouldSubmitEnter } from "../../web/src/components/ChatInput.tsx";
-import { watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
+import { historyThroughTurn, matchesTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type ChatDelivery } from "../../web/src/chat-send.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
@@ -80,6 +80,21 @@ test("恢复握手落后于结束事件时重读历史，首次发送前空闲�
   handshake();
   assert.equal(recovered, 1);
   assert.equal(data.es, null);
+});
+
+test("恢复握手不能把 A 的停止目标改成 B", async () => {
+  const es = Object.assign(new EventTarget(), { close() {} }) as EventSource;
+  const data: ChatDelivery = { messages: [], isProcessing: true, es, turnId: "A" };
+  assert.ok(!matchesTurn(data, { running: true, turn_id: "B" }));
+  assert.ok(matchesTurn(data, { running: true, turn_id: "A" }));
+  let recovered = false;
+  watchHandshake(es, undefined, () => data, () => { recovered = true; });
+  es.dispatchEvent(new MessageEvent("connected", { data: '{"turn_id":"B"}' }));
+  assert.ok(recovered);
+  assert.equal(data.es, null);
+  let cancelled = "";
+  await stopTurn(data, async (turn) => { cancelled = turn; }, () => {}, () => {});
+  assert.equal(cancelled, "A");
 });
 
 test("POST 响应丢失也按原轮补发取消并保留草稿", async () => {
@@ -157,14 +172,18 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     llm: { provider: "openai", model: "mock", max_tokens: 32000, base_url: "http://127.0.0.1:1" },
     mcp: { servers: { knowledge_graph: { url: "http://127.0.0.1:1" } } },
   }));
+  let failStream = false;
+  let failTool = false;
   const calls = new EventEmitter();
   t.mock.method(Completions.prototype, "stream", async function* (_, { signal }) {
     outer.push(signal);
+    if (failStream) throw new Error("ECONNRESET");
     yield { choices: [{ delta: { content: "阶段内容", tool_calls: [
       { index: 0, id: "tool", function: { name: "graph_explore", arguments: JSON.stringify(input) } },
     ] } }] };
   });
   t.mock.method(Completions.prototype, "create", (_, { signal }) => {
+    if (failTool) throw Object.assign(new Error("mock"), { status: 401 });
     inner.push(signal);
     calls.emit("inner");
     return new Promise((_, reject) => releases.push(() => reject(new Error("迟到的请求"))));
@@ -172,15 +191,25 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
   const { KgMcpClient } = await import("../../src/agent/mcp-client.js");
   const connections: AbortSignal[] = [];
   t.mock.method(KgMcpClient.prototype, "connect", async (signal: AbortSignal) => { connections.push(signal); });
+  t.mock.method(KgMcpClient.prototype, "close", async () => {
+    if (failTool) {
+      failTool = false;
+      failStream = true;
+      throw new Error("工具请求失败");
+    }
+  });
   const { handleApiRequest, handleChat, isExplorationRunning } = await import("../../src/api.js");
   const { handleA2ARequest } = await import("../../src/a2a/handler.js");
-  const { createUser, createUserSession } = await import("../../src/user-store.js");
+  const { createUser, createUserSession, getUser } = await import("../../src/user-store.js");
   const { createToken, createTokenSession } = await import("../../src/share-store.js");
   const { createSessionToken, USER_COOKIE_NAME } = await import("../../src/auth/session.js");
   const user = createUser({ email: "test@example.com", password_hash: "unused", usage_limit: 10 });
   const cookie = USER_COOKIE_NAME + "=" + createSessionToken(user.id);
   const { token } = createToken({ label: "test", usage_limit: 10 });
   const server = createServer(async (req, res) => {
+    if (req.headers["x-paused"]) req.on("newListener", (name) => {
+      if (name === "data") calls.emit("reading");
+    });
     if (!await handleA2ARequest(req, res)) await handleApiRequest(req, res);
   });
   server.listen(0, "127.0.0.1");
@@ -216,7 +245,7 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     assert.equal(signal, outer.at(-1));
     assert.equal(signal, connections.at(-1));
     const live = await request(path + "/status", undefined, "GET");
-    assert.equal((await live.json()).running, true);
+    assert.deepEqual(await live.json(), { running: true, turn_id: "A" });
     const started = performance.now();
     assert.equal((await cancel("A")).status, 200);
     assert.ok(signal.aborted);
@@ -227,10 +256,23 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     assert.match((await lateReader.read()).value!, /"turn_id":null/);
     await lateReader.cancel();
     const history = await (await request(shared ? path : path + "/messages", undefined, "GET")).json();
-    assert.deepEqual(history.messages.map((m: { content: string }) => m.content), ["测试", "阶段内容", "已停止调查"]);
+    assert.equal(history.messages[0].turn_id, "A");
+    assert.equal(history.messages[1].content, "阶段内容");
+    assert.equal(history.messages[2].content[0].type, "tool_use");
+    assert.equal(history.messages[3].content[0].is_error, true);
+    assert.equal(history.messages[4].content, "已停止调查");
     const secondCall = once(calls, "inner");
     assert.equal((await chat("B")).status, 202);
     await secondCall;
+    assert.deepEqual(await (await request(path + "/status", undefined, "GET")).json(), { running: true, turn_id: "B" });
+    const stale = await request(shared ? root + "/stream?session=" + id + "&turn_id=A" : path + "/stream?turn_id=A", undefined, "GET");
+    const staleReader = stale.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const greeting = (await staleReader.read()).value!;
+    assert.match(greeting, /"turn_id":"B"/);
+    assert.doesNotMatch(greeting, /tool_start|text_delta/);
+    await staleReader.cancel();
+    const updated = await (await request(shared ? path : path + "/messages", undefined, "GET")).json();
+    assert.deepEqual(historyThroughTurn(updated.messages, "A"), history.messages);
     await cancel("A");
     assert.ok(performance.now() - started < 2000);
     releases.shift()!();
@@ -261,13 +303,73 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
   assert.equal(await store.getSession(deleting.id), null);
   assert.equal(isExplorationRunning(deleting.id), false);
 
+  const { cancelSession } = await import("../../src/session-runs.js");
+  const immediate = await store.createSession();
+  const pending = handleChat(immediate.id,
+    { _preReadBody: JSON.stringify({ message: "马上停止", turn_id: "early" }) } as unknown as import("node:http").IncomingMessage,
+    { writeHead() {}, end() {} } as unknown as import("node:http").ServerResponse,
+  );
+  cancelSession(immediate.id, "early");
+  await pending;
+  assert.deepEqual((await store.getSession(immediate.id))!.messages.map((m) => m.content), ["马上停止", "已停止调查"]);
+
+  const limited = createUser({ email: "limited@example.com", password_hash: "unused", usage_limit: 1 });
+  const a = (await createUserSession(limited.id))!;
+  const b = (await createUserSession(limited.id))!;
+  const limitedCookie = USER_COOKIE_NAME + "=" + createSessionToken(limited.id);
+  const account = base + "/api/account/sessions/";
+  const reading = once(calls, "reading");
+  const slow = httpRequest(account + a.id + "/chat", { method: "POST", headers: { cookie: limitedCookie, "X-Paused": "1" } });
+  const response = once(slow, "response");
+  slow.write('{"message":');
+  await reading;
+  const accepted = once(calls, "inner");
+  const fast = await fetch(account + b.id + "/chat", {
+    method: "POST", headers: { cookie: limitedCookie }, body: JSON.stringify({ message: "先接单" }),
+  });
+  assert.equal(fast.status, 202);
+  await accepted;
+  slow.end('"后到"}');
+  const [rejected] = await response;
+  rejected.resume();
+  assert.equal(rejected.statusCode, 403);
+  assert.equal(getUser(limited.id)!.usage_count, 1);
+  assert.equal((await store.getSession(a.id))!.messages.length, 0);
+  assert.ok(!isExplorationRunning(a.id));
+  cancelSession(b.id);
+  releases.shift()!();
+
+  const failed = await store.createSession();
+  failTool = true;
+  const errorPath = "/api/sessions/" + failed.id;
+  const errorStream = await request(errorPath + "/stream?turn_id=error", undefined, "GET");
+  const errors = errorStream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  assert.equal((await request(errorPath + "/chat", { message: "错误", turn_id: "error" })).status, 202);
+  let events = "";
+  while (!events.includes("event: error")) events += (await errors.read()).value;
+  await errors.cancel();
+  failStream = false;
+  const failedMessages = (await store.getSession(failed.id))!.messages;
+  assert.match(JSON.stringify(failedMessages), /工具请求失败/);
+  assert.match(String(failedMessages.at(-1)!.content), /当前模型不可用|处理出错/);
+
   const admin = await store.createSession();
   const adminPath = "/api/sessions/" + admin.id;
   for (const action of ["explore", "followup"]) {
+    if (action === "followup") {
+      for (const extra_seeds of [{}, 42, ["甲", null]]) {
+        assert.equal((await request(adminPath + "/followup", { ...input, extra_seeds })).status, 400);
+        assert.ok(!isExplorationRunning(admin.id));
+      }
+    }
     const start = () => request(adminPath + "/" + action, input);
     const responses = await Promise.all([start(), start()]);
     assert.deepEqual(responses.map((r) => r.status).sort(), [202, 409]);
-    await request(adminPath + "/cancel");
+    const turn = (await (await request(adminPath + "/status", undefined, "GET")).json()).turn_id;
+    assert.ok(turn);
+    await fetch(base + adminPath + "/cancel", { method: "POST", headers: { "X-Turn-Id": "stale" } });
+    assert.ok(isExplorationRunning(admin.id));
+    await fetch(base + adminPath + "/cancel", { method: "POST", headers: { "X-Turn-Id": turn } });
     assert.ok(inner.at(-1)!.aborted);
     releases.shift()!();
     assert.equal((await store.getSession(admin.id))!.explorations.at(-1)!.status, "cancelled");
