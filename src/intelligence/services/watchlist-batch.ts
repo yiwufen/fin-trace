@@ -311,30 +311,32 @@ export function commitBatchWatchlist(
   const alreadyWatched: string[] = [];
   const failed: BatchAddFailure[] = [];
 
-  for (const item of uniqueItems) {
-    const res = addWatch(db, userId, item.entity_id, config, now, item.query);
-    if (!res.ok) {
-      failed.push({
-        entity_id: item.entity_id,
-        code: res.code ?? "error",
-        error: res.message ?? "无法关注",
-      });
-    } else if (res.created && res.entry) {
-      added.push(res.entry);
-    } else {
-      alreadyWatched.push(item.entity_id);
+  return db.transaction(() => {
+    for (const item of uniqueItems) {
+      const res = addWatch(db, userId, item.entity_id, config, now, item.query);
+      if (!res.ok) {
+        failed.push({
+          entity_id: item.entity_id,
+          code: res.code ?? "error",
+          error: res.message ?? "无法关注",
+        });
+      } else if (res.created && res.entry) {
+        added.push(res.entry);
+      } else {
+        alreadyWatched.push(item.entity_id);
+      }
     }
-  }
 
-  const count = countWatches(db, userId);
-  const limit = config.limits.watchlist_per_user;
-  return {
-    ok: true,
-    added,
-    already_watched: alreadyWatched,
-    failed,
-    count,
-    limit,
-    remaining: Math.max(0, limit - count),
-  };
+    const count = countWatches(db, userId);
+    const limit = config.limits.watchlist_per_user;
+    return {
+      ok: true as const,
+      added,
+      already_watched: alreadyWatched,
+      failed,
+      count,
+      limit,
+      remaining: Math.max(0, limit - count),
+    };
+  });
 }

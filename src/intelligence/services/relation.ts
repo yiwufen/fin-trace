@@ -584,6 +584,7 @@ async function fetchRelatedEntitiesEvents(
   relatedEntities: EntityRecord[],
   now: number,
   limitations: Set<string>,
+  newlyAddedRelatedIds: ReadonlySet<string> = new Set(),
 ): Promise<number> {
   const syncClient = deps.syncClient;
   const lookbackMs = deps.config.sync.lookback_days * DAY_MS;
@@ -596,65 +597,93 @@ async function fetchRelatedEntitiesEvents(
 
   if (syncClient && syncClient.isAvailable(now) && withKgId.length > 0) {
     const scopeKey = `relfeed:${target.id}`;
-    let cursor = getSyncCursor(deps.db, scopeKey)?.cursor ?? null;
-    let cursorResetRetried = false;
-    let routeFallback = false;
+    // 区分首次同步的新增关联方（无游标按 since 回溯）与已同步过的关联方（带共享游标增量续传），避免新增关系漏掉旧游标前的回溯事件
+    const freshList = withKgId.filter((e) => newlyAddedRelatedIds.has(e.id));
+    const incrementalList = withKgId.filter((e) => !newlyAddedRelatedIds.has(e.id));
 
-    for (let offset = 0; offset < withKgId.length; offset += FEED_BATCH_LIMIT) {
-      const chunk = withKgId.slice(offset, offset + FEED_BATCH_LIMIT);
-      const chunkScope = offset === 0 ? scopeKey : `${scopeKey}:${Math.floor(offset / FEED_BATCH_LIMIT)}`;
-      if (offset > 0) cursor = getSyncCursor(deps.db, chunkScope)?.cursor ?? null;
+    const pullBatch = async (
+      list: Array<EntityRecord & { kg_entity_id: string }>,
+      useSharedCursor: boolean,
+      seedSharedCursor: boolean,
+    ): Promise<boolean> => {
+      for (let offset = 0; offset < list.length; offset += FEED_BATCH_LIMIT) {
+        const chunk = list.slice(offset, offset + FEED_BATCH_LIMIT);
+        const chunkScope = offset === 0 ? scopeKey : `${scopeKey}:${Math.floor(offset / FEED_BATCH_LIMIT)}`;
+        let cursor = useSharedCursor ? (getSyncCursor(deps.db, chunkScope)?.cursor ?? null) : null;
+        let cursorResetRetried = false;
 
-      for (let pageIndex = 0; pageIndex < deps.config.sync.sync_api_max_pages; pageIndex += 1) {
-        try {
-          calls += 1;
-          const page = await syncClient.getEventsFeed({
-            entity_ids: chunk.map((e) => e.kg_entity_id),
-            ...(cursor ? { cursor } : { since: sinceIso }),
-            limit: Math.min(200, Math.max(deps.config.sync.sync_api_page_limit, 100)),
-            include_superseded: false,
-          });
-          const units: NormalizedUnit[] = [];
-          for (const rawItem of page.items) {
-            const unit = normalizeSyncEventItem(rawItem);
-            if (!unit || unit.status === "superseded") continue;
-            units.push(unit);
-          }
-          const lastIngestedAt = units.length > 0 ? units[units.length - 1].ingested_at ?? null : null;
-          const nextSyncCursor = page.sync_cursor ?? page.next_cursor ?? cursor;
-          deps.db.transaction(() => {
-            persistUnits(deps.db, units, now);
-            upsertSyncCursor(deps.db, {
-              scope_key: chunkScope,
-              endpoint: "/events/feed",
-              cursor: nextSyncCursor,
-              corpus_version: page.corpus_version ?? null,
-              last_ingested_at: lastIngestedAt,
-            }, now);
-          });
-          if (page.has_more && page.next_cursor) {
-            cursor = page.next_cursor;
-          } else {
+        for (let pageIndex = 0; pageIndex < deps.config.sync.sync_api_max_pages; pageIndex += 1) {
+          try {
+            calls += 1;
+            const page = await syncClient.getEventsFeed({
+              entity_ids: chunk.map((e) => e.kg_entity_id),
+              ...(cursor ? { cursor } : { since: sinceIso }),
+              limit: Math.min(200, Math.max(deps.config.sync.sync_api_page_limit, 100)),
+              include_superseded: false,
+            });
+            const units: NormalizedUnit[] = [];
+            for (const rawItem of page.items) {
+              const unit = normalizeSyncEventItem(rawItem);
+              if (!unit || unit.status === "superseded") continue;
+              units.push(unit);
+            }
+            const lastIngestedAt = units.length > 0 ? units[units.length - 1].ingested_at ?? null : null;
+            const cursorStuck = page.has_more && !!page.next_cursor && page.next_cursor === cursor;
+            const hasNextPage = page.has_more && !!page.next_cursor && !cursorStuck;
+            const persistedCursor = hasNextPage
+              ? page.next_cursor
+              : (page.sync_cursor ?? page.next_cursor ?? cursor);
+
+            deps.db.transaction(() => {
+              persistUnits(deps.db, units, now);
+              if (useSharedCursor || seedSharedCursor) {
+                upsertSyncCursor(deps.db, {
+                  scope_key: chunkScope,
+                  endpoint: "/events/feed",
+                  cursor: persistedCursor,
+                  corpus_version: page.corpus_version ?? null,
+                  last_ingested_at: lastIngestedAt,
+                }, now);
+              }
+            });
+
+            if (cursorStuck) {
+              limitations.add("关联方事件分页游标未推进，本批已提前停止，稍后重试");
+              break;
+            }
+            if (hasNextPage) {
+              cursor = page.next_cursor;
+            } else {
+              break;
+            }
+          } catch (err) {
+            if (err instanceof SyncClientError && err.code === "INVALID_CURSOR" && useSharedCursor && !cursorResetRetried) {
+              cursorResetRetried = true;
+              deleteSyncCursor(deps.db, chunkScope);
+              cursor = null;
+              pageIndex -= 1;
+              continue;
+            }
+            if (err instanceof SyncClientError && err.isRouteMissing) {
+              return true;
+            }
+            limitations.add("关联方批量事件拉取暂时异常，稍后自动重试");
             break;
           }
-        } catch (err) {
-          if (err instanceof SyncClientError && err.code === "INVALID_CURSOR" && !cursorResetRetried) {
-            cursorResetRetried = true;
-            deleteSyncCursor(deps.db, chunkScope);
-            cursor = null;
-            pageIndex -= 1;
-            continue;
-          }
-          if (err instanceof SyncClientError && err.isRouteMissing) {
-            routeFallback = true;
-            fallbackEntities.push(...withKgId);
-          } else {
-            limitations.add("关联方批量事件拉取暂时异常，稍后自动重试");
-          }
-          break;
         }
       }
-      if (routeFallback) break;
+      return false;
+    };
+
+    let routeFallback = false;
+    if (freshList.length > 0) {
+      routeFallback = await pullBatch(freshList, false, incrementalList.length === 0);
+    }
+    if (!routeFallback && incrementalList.length > 0) {
+      routeFallback = await pullBatch(incrementalList, true, false);
+    }
+    if (routeFallback) {
+      fallbackEntities.push(...withKgId);
     }
   } else {
     fallbackEntities.push(...withKgId);
@@ -753,17 +782,26 @@ export async function syncRelations(
     })
     .slice(0, config.limits.relations_per_entity);
 
-  // 3. 批量拉取所有待监控关联方的新事件
+  // 3. 批量拉取所有待监控关联方的新事件（对 last_sync_at 为空的新增关系按 since 回溯补拉，避免漏掉共享游标前事件）
   const relatedEntityMap = new Map<string, EntityRecord>();
+  const newlyAddedRelatedIds = new Set<string>();
   for (const relation of watchedRelations) {
     const relatedId = relation.from_id === entity.id ? relation.to_id : relation.from_id;
+    if (relation.last_sync_at === null) newlyAddedRelatedIds.add(relatedId);
     if (relatedEntityMap.has(relatedId)) continue;
     const related = getEntity(deps.db, relatedId);
     if (related) relatedEntityMap.set(relatedId, related);
   }
 
   if (relatedEntityMap.size > 0) {
-    totalCalls += await fetchRelatedEntitiesEvents(deps, entity, [...relatedEntityMap.values()], now, limitations);
+    totalCalls += await fetchRelatedEntitiesEvents(
+      deps,
+      entity,
+      [...relatedEntityMap.values()],
+      now,
+      limitations,
+      newlyAddedRelatedIds,
+    );
   }
 
   // 4. 5 道防噪音门禁 + 多边命中同一事件去重（优先级 RISK > OWNERSHIP > COMMERCIAL > GOVERNANCE > LEGACY）

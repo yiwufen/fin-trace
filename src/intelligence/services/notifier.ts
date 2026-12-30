@@ -443,31 +443,33 @@ export class NotificationWorker {
       if (channels.length === 0) continue;
 
       const entry = rowToDigestEntry(rows);
+      const clock = getLocalClock(now, settings.timezone);
+      const quiet = settings.quiet_hours_enabled === 1
+        && isInQuietHours(clock.minutesOfDay, settings.quiet_start, settings.quiet_end);
 
-      // 门禁 5：同一用户 × 同一目标公司 × 同一关联方 24h 内最多触发 2 条实时间接预警（超额仍留站内流与日报）
-      if (entry.kind === "indirect" && entry.alert_meta?.actor_entity_id) {
-        const pairKey = `${userId}\0${entry.target_entity_id}\0${entry.alert_meta.actor_entity_id}`;
-        let usedCount = indirectBatchCounts.get(pairKey);
-        if (usedCount === undefined) {
-          usedCount = countRecentIndirectRealtimePushes(
+      // 门禁 5：非勿扰时段下，同一用户 × 同一目标公司 × 同一关联方 24h 内最多触发 2 条实时间接预警（勿扰时段记为 quiet_deferred 不占实时配额）
+      let indirectPairKey: string | null = null;
+      let indirectUsedCount = 0;
+      if (!quiet && entry.kind === "indirect" && entry.alert_meta?.actor_entity_id) {
+        indirectPairKey = `${userId}\0${entry.target_entity_id}\0${entry.alert_meta.actor_entity_id}`;
+        const cached = indirectBatchCounts.get(indirectPairKey);
+        indirectUsedCount = cached !== undefined
+          ? cached
+          : countRecentIndirectRealtimePushes(
             this.db,
             userId,
             entry.target_entity_id,
             entry.alert_meta.actor_entity_id,
             now - DAY_MS,
           );
-        }
-        if (usedCount >= INDIRECT_REALTIME_MAX_PER_24H) {
+        if (indirectUsedCount >= INDIRECT_REALTIME_MAX_PER_24H) {
           continue;
         }
-        indirectBatchCounts.set(pairKey, usedCount + 1);
       }
 
       const payload: DeliveryPayload = { kind: "realtime", entry };
       const title = payloadTitle(payload);
-      const clock = getLocalClock(now, settings.timezone);
-      const quiet = settings.quiet_hours_enabled === 1
-        && isInQuietHours(clock.minutesOfDay, settings.quiet_start, settings.quiet_end);
+      let insertedPendingForEntry = 0;
 
       for (const channel of channels) {
         const res = insertNotificationDelivery(this.db, {
@@ -487,7 +489,14 @@ export class NotificationWorker {
             : null,
           now,
         });
-        if (res.inserted && !quiet) enqueuedPending += 1;
+        if (res.inserted && !quiet) {
+          enqueuedPending += 1;
+          insertedPendingForEntry += 1;
+        }
+      }
+
+      if (indirectPairKey && insertedPendingForEntry > 0) {
+        indirectBatchCounts.set(indirectPairKey, indirectUsedCount + 1);
       }
     }
 

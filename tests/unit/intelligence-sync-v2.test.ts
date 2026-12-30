@@ -358,6 +358,100 @@ await test("syncWatchedBatchViaFeed 批量拉取精确分发多实体并汇报 u
   db.close();
 });
 
+// 8. P1-1: 中间页同时返回 next_cursor 与 sync_cursor 时中断恢复必须持久化 next_cursor 而非 sync_cursor
+await test("P1-1: 中间页中断持久化 next_cursor 而非尾部 sync_cursor，且 next_cursor 停滞立即停止不死循环", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({ sync: { sync_api_page_limit: 2, sync_api_max_pages: 5 } });
+  const entity = ensureEntity(db, { kg_entity_id: "kg_p1", canonical_name: "分页测试公司", entity_type: "Company" });
+  const fakeGw = makeFakeGateway();
+
+  let callIdx = 0;
+  const clientInterrupt: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents(_id, params) {
+      callIdx += 1;
+      if (!params?.cursor) {
+        return {
+          items: [{
+            ku_id: "ku_mid_1",
+            unit_type: "financial_performance",
+            summary: "第 1 页事件",
+            ingested_at: "2026-12-28T01:00:00Z",
+            time: { event_time: "2026-12-28T00:00:00Z" },
+            entities: [{ mention: "分页测试公司", entity_id: "kg_p1", entity_type: "Company", role: "subject" }],
+          }],
+          count: 1,
+          has_more: true,
+          next_cursor: "cur_p2",
+          sync_cursor: "cur_tail",
+          corpus_version: 20,
+        };
+      }
+      if (params.cursor === "cur_p2" && callIdx === 2) {
+        throw new SyncClientError("overloaded", { status: 503, code: "LANE_OVERLOADED", retryable: true });
+      }
+      assert.equal(params.cursor, "cur_p2", "续传必须携带 cur_p2 而非 cur_tail");
+      return {
+        items: [{
+          ku_id: "ku_mid_2",
+          unit_type: "investment",
+          summary: "第 2 页事件",
+          ingested_at: "2026-12-29T01:00:00Z",
+          time: { event_time: "2026-12-29T00:00:00Z" },
+          entities: [{ mention: "分页测试公司", entity_id: "kg_p1", entity_type: "Company", role: "subject" }],
+        }],
+        count: 1,
+        has_more: false,
+        next_cursor: null,
+        sync_cursor: "cur_tail",
+        corpus_version: 20,
+      };
+    },
+    async getEventsFeed() { throw new Error("unused"); },
+    async getEntityRelations() { throw new Error("unused"); },
+  };
+
+  const now = Date.parse("2026-12-30T10:00:00Z");
+  const first = await syncDirectEntity({ db, gateway: fakeGw.gateway, config, syncClient: clientInterrupt, now: () => now }, entity);
+  assert.equal(first.status, "partial");
+  assert.equal(getSyncCursor(db, `entity:${entity.id}`)?.cursor, "cur_p2", "中间页中断必须持久化 next_cursor=cur_p2");
+
+  const second = await syncDirectEntity({ db, gateway: fakeGw.gateway, config, syncClient: clientInterrupt, now: () => now + 60_000 }, entity);
+  assert.equal(second.status, "ready");
+  assert.equal(getSyncCursor(db, `entity:${entity.id}`)?.cursor, "cur_tail", "末页完成应持久化 sync_cursor=cur_tail");
+  assert.equal(listEventsForEntity(db, entity.id, 10).length, 2);
+
+  // 游标停滞（next_cursor === cursor）防空转死循环
+  const stuckEntity = ensureEntity(db, { kg_entity_id: "kg_stuck", canonical_name: "停滞测试公司", entity_type: "Company" });
+  db.run(
+    "INSERT INTO sync_cursors (scope_key, endpoint, cursor, last_sync_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    `entity:${stuckEntity.id}`, "/entities/kg_stuck/events", "cur_same", now, now,
+  );
+  let stuckCalls = 0;
+  const clientStuck: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents() {
+      stuckCalls += 1;
+      return {
+        items: [],
+        count: 0,
+        has_more: true,
+        next_cursor: "cur_same",
+        sync_cursor: "cur_same",
+      };
+    },
+    async getEventsFeed() { throw new Error("unused"); },
+    async getEntityRelations() { throw new Error("unused"); },
+  };
+  const stuckOut = await syncDirectEntity({ db, gateway: fakeGw.gateway, config, syncClient: clientStuck, now: () => now }, stuckEntity);
+  assert.equal(stuckCalls, 1, "next_cursor 与当前 cursor 相同时应立即终止，不得重复请求 maxPages 次");
+  assert.equal(stuckOut.status, "partial");
+  assert.ok(stuckOut.limitations.some((l) => l.includes("游标未推进")));
+  db.close();
+});
+
 if (failures.length > 0) {
   console.error(`\n✗ ${failures.length} 个测试失败:`);
   for (const f of failures) console.error(`  - ${f}`);

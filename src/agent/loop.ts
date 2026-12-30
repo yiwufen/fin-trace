@@ -622,18 +622,22 @@ const SUSPICIOUS_TYPES = new Set([
 export function extractAndAddEntities(results: ToolResult[], state: ExplorationState): string[] {
   const extracted = new Map<string, ExtractedEntity>();
 
+  const NON_ENTITY_NODE_TYPES = new Set(["EventCluster", "Cluster", "Event"]);
+
   const ingestGraphNodes = (nodes: unknown[]) => {
     for (const node of nodes) {
       const n = node as Record<string, unknown>;
-      // expand_graph_detail 顶层 nodes 包含 EventCluster 节点，绝不能把聚类标题当实体塞入 frontier
-      if (typeof n.type === "string" && n.type !== "Entity") continue;
+      // 仅排除非实体图节点（如 EventCluster），兼容 search_knowledge graph_data.nodes 中 type 为 Company/Person 等历史格式
+      if (typeof n.type === "string" && NON_ENTITY_NODE_TYPES.has(n.type)) continue;
       const name = (typeof n.canonical_name === "string" && n.canonical_name) ||
                    (typeof n.name === "string" && n.name);
       if (!name) continue;
       const entity_id = (typeof n.entity_id === "string" && n.entity_id) ||
                         (typeof n.id === "string" && n.id) ||
                         undefined;
-      const etype = typeof n.entity_type === "string" ? n.entity_type : undefined;
+      const etype = typeof n.entity_type === "string"
+        ? n.entity_type
+        : (typeof n.type === "string" && n.type !== "Entity" ? n.type : undefined);
 
       if (entity_id && name) registerNameAliases(name, undefined, entity_id, state);
 

@@ -130,6 +130,28 @@ await test("expand 真实上游 {nodes, edges, paths} 格式化输出非空且�
   const ford = state.frontier.find((f) => f.name === "福特汽车");
   assert.equal(ford?.entity_id, "ent_2");
   assert.ok(ford?.source_reason.includes("战略合作协议"));
+
+  // P2-1: graph_data.nodes 兼容 type="Company"/"Person" 旧格式节点，同时排除 Cluster/Event
+  const legacyGraphResult: ToolResult = {
+    tool_name: "lookup",
+    args: { entities: ["宁德时代"] },
+    success: true,
+    total_count: 1,
+    data: {
+      graph_data: {
+        nodes: [
+          { id: "ent_legacy_1", type: "Company", name: "松下电器" },
+          { id: "cluster_legacy_1", type: "Cluster", name: "旧聚类节点" },
+          { id: "event_legacy_1", type: "Event", name: "旧事件节点" },
+        ],
+      },
+    },
+  };
+  extractAndAddEntities([legacyGraphResult], state);
+  const updatedNames = state.frontier.map((f) => f.name);
+  assert.ok(updatedNames.includes("松下电器"), "graph_data.nodes 中 type=Company 的旧格式节点应进入 frontier");
+  assert.ok(!updatedNames.includes("旧聚类节点"), "Cluster 节点不应进入 frontier");
+  assert.ok(!updatedNames.includes("旧事件节点"), "Event 节点不应进入 frontier");
 });
 
 // 3. 上游 warnings 提取、LLM 注入、reliability_note 汇总与状态序列化向后兼容

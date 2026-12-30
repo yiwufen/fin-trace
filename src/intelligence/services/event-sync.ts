@@ -298,7 +298,12 @@ async function syncDirectViaSyncApi(
       }
 
       const lastIngestedAt = units.length > 0 ? units[units.length - 1].ingested_at ?? null : null;
-      const nextSyncCursor = page.sync_cursor ?? page.next_cursor ?? cursor;
+      const cursorStuck = page.has_more && !!page.next_cursor && page.next_cursor === cursor;
+      const hasNextPage = page.has_more && !!page.next_cursor && !cursorStuck;
+      // 中间页必须持久化 next_cursor（避免中断时提前推进到尾部 sync_cursor 而跳过剩余页）；仅最后一页持久化 sync_cursor
+      const persistedCursor = hasNextPage
+        ? page.next_cursor
+        : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
       // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传
       deps.db.transaction(() => {
@@ -317,7 +322,7 @@ async function syncDirectViaSyncApi(
         upsertSyncCursor(deps.db, {
           scope_key: scopeKey,
           endpoint,
-          cursor: nextSyncCursor,
+          cursor: persistedCursor,
           corpus_version: page.corpus_version ?? null,
           last_ingested_at: lastIngestedAt,
         }, now);
@@ -325,7 +330,12 @@ async function syncDirectViaSyncApi(
 
       totalUnits += units.length;
 
-      if (page.has_more && page.next_cursor) {
+      if (cursorStuck) {
+        hasMoreRemaining = true;
+        limitations.add("同步分页游标未推进，本批已提前停止，稍后重试");
+        break;
+      }
+      if (hasNextPage) {
         cursor = page.next_cursor;
         if (pageIndex === maxPages - 1) {
           hasMoreRemaining = true;
@@ -641,7 +651,11 @@ export async function syncWatchedBatchViaFeed(
         }
 
         const lastIngestedAt = units.length > 0 ? units[units.length - 1].ingested_at ?? null : null;
-        const nextSyncCursor = page.sync_cursor ?? page.next_cursor ?? cursor;
+        const cursorStuck = page.has_more && !!page.next_cursor && page.next_cursor === cursor;
+        const hasNextPage = page.has_more && !!page.next_cursor && !cursorStuck;
+        const persistedCursor = hasNextPage
+          ? page.next_cursor
+          : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
         deps.db.transaction(() => {
           totalNewEvents += persistUnits(deps.db, units, now);
@@ -684,13 +698,14 @@ export async function syncWatchedBatchViaFeed(
           upsertSyncCursor(deps.db, {
             scope_key: scopeKey,
             endpoint: "/events/feed",
-            cursor: nextSyncCursor,
+            cursor: persistedCursor,
             corpus_version: page.corpus_version ?? null,
             last_ingested_at: lastIngestedAt,
           }, now);
         });
 
-        if (page.has_more && page.next_cursor) {
+        if (cursorStuck) break;
+        if (hasNextPage) {
           cursor = page.next_cursor;
         } else {
           break;

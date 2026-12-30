@@ -371,6 +371,93 @@ await test("passesRelationGate 精准白名单正反例验证", () => {
   assert.ok(meta.relation_basis.includes("高管任职关联"));
 });
 
+// 7. P2-2 & P2-3: 新增关系不沿用旧共享游标按 since 回溯 + 勿扰时段同批 3 条全部记录为 quiet_deferred
+await test("P2-2 & P2-3: 新增关系按 since 回溯不漏事件；勿扰时段同批 3 条间接预警均记入 quiet_deferred", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  // 2026-12-30 23:00 Asia/Shanghai（处于 22:30-07:30 勿扰时段）
+  const quietNow = Date.parse("2026-12-30T15:00:00Z");
+
+  const target = ensureEntity(db, { kg_entity_id: "kg_qt", canonical_name: "静默目标", entity_type: "Company" });
+  insertWatch(db, "uq", target.id, { notify_direct: true, notify_indirect: true }, quietNow - 3_600_000, null, null);
+
+  // 预先写入旧共享游标（模拟此前已有其他关系推进过游标）
+  db.run(
+    "INSERT INTO sync_cursors (scope_key, endpoint, cursor, last_sync_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    `relfeed:${target.id}`, "/events/feed", "old_shared_cursor", quietNow - 3_600_000, quietNow - 3_600_000,
+  );
+
+  const feedCalls: Array<{ cursor?: string | null; since?: string | null; entity_ids?: string[] }> = [];
+  const syncClient: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents() { throw new Error("unused"); },
+    async getEntityRelations() {
+      return {
+        relations: [{
+          relation_type: "COMMERCIAL",
+          subtype: "供应",
+          direction: "incoming",
+          counterpart: { entity_id: "kg_new_sup", canonical_name: "新增供应商", entity_type: "Company" },
+          confidence: 0.9,
+          evidence_count: 1,
+          source_ku_ids: ["ku_new_rel"],
+        }],
+        count: 1,
+        has_more: false,
+      };
+    },
+    async getEventsFeed(params) {
+      feedCalls.push({ cursor: params?.cursor, since: params?.since, entity_ids: params?.entity_ids });
+      return {
+        items: [1, 2, 3].map((idx) => ({
+          ku_id: `ku_quiet_${idx}`,
+          unit_type: "debt_default",
+          summary: `新增供应商第 ${idx} 次违约`,
+          time: { event_time: `2026-12-30T1${idx}:00:00Z` },
+          entities: [{ mention: "新增供应商", entity_id: "kg_new_sup", entity_type: "Company", role: "subject" }],
+        })),
+        count: 3,
+        has_more: false,
+        next_cursor: null,
+        sync_cursor: "new_shared_cursor",
+      };
+    },
+  };
+
+  const relRes = await syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => quietNow }, target, quietNow);
+  assert.equal(relRes.createdItemIds.length, 3);
+  assert.equal(feedCalls.length, 1);
+  assert.equal(feedCalls[0].cursor, undefined, "新增关系首次同步不得携带旧共享游标");
+  assert.ok(feedCalls[0].since, "新增关系首次同步必须按 since 回溯");
+
+  const notifier = new NotificationWorker(db, config, {
+    listActiveUserIds: () => new Set(["uq"]),
+    now: () => quietNow,
+    lookup: async () => [{ address: "1.2.3.4", family: 4 }],
+    webhookPoster: async () => ({ statusCode: 200, bodyText: '{"code":0}' }),
+  });
+  const saved = await notifier.saveSettings("uq", {
+    feishu_enabled: true,
+    feishu_webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/quiet-test",
+    realtime_enabled: true,
+    quiet_hours_enabled: true,
+    quiet_start: "22:30",
+    quiet_end: "07:30",
+    timezone: "Asia/Shanghai",
+  });
+  assert.equal(saved.ok, true);
+
+  const pending = notifier.enqueueRealtimeForItems(relRes.createdItemIds, { isInitial: false });
+  assert.equal(pending, 0, "勿扰时段不应有 pending 实时推送");
+  const deferredRows = db.all<{ status: string }>(
+    "SELECT status FROM notification_deliveries WHERE user_id = ? AND kind = 'realtime' AND status = 'skipped'",
+    "uq",
+  );
+  assert.equal(deferredRows.length, 3, "勿扰时段同批 3 条间接预警均应记录为 skipped 供次日晨报并入");
+  db.close();
+});
+
 if (failures.length > 0) {
   console.error(`\n✗ ${failures.length} 个测试失败:`);
   for (const f of failures) console.error(`  - ${f}`);
