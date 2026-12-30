@@ -57,6 +57,7 @@ export function FeedCard({
   researchBusy,
   saveBusy,
   readBusy,
+  dismissBusy,
   compact,
 }: {
   item: FeedItem;
@@ -68,6 +69,7 @@ export function FeedCard({
   researchBusy?: boolean;
   saveBusy?: boolean;
   readBusy?: boolean;
+  dismissBusy?: boolean;
   compact?: boolean;
 }): ReactNode {
   const kind = kindPresentation(item.kind);
@@ -152,6 +154,7 @@ export function FeedCard({
                 size="sm"
                 variant="ghost"
                 onClick={() => onDismiss(item)}
+                disabled={dismissBusy}
                 className="text-gray-500 hover:text-red-600"
               >
                 忽略

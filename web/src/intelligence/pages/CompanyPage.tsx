@@ -44,6 +44,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   const [day, setDay] = useState<string | null>(null);
   const selected = anchors.filter(a => a.date === day);
   const [revision, setRevision] = useState(0);
+  const [eventsReloadKey, setEventsReloadKey] = useState(0);
   const sequence = useRef(0);
   const eventsSeq = useRef(0);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -93,6 +94,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
       ]);
       if (request !== sequence.current) return;
       setRevision(v => v + 1);
+      if (request > 1) setEventsReloadKey(v => v + 1);
       setDetail(d);
       setRelations(rel.items);
     } catch (err) {
@@ -118,7 +120,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
 
   useEffect(() => {
     void loadEvents({ topic: eventTopic, eventType: eventTypeFilter, cursor: null, append: false });
-  }, [loadEvents, eventTopic, eventTypeFilter, revision]);
+  }, [loadEvents, eventTopic, eventTypeFilter, eventsReloadKey]);
 
   const loadMoreEvents = useCallback(() => {
     if (!eventsCursor || loadingMoreEvents) return;

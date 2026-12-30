@@ -8,7 +8,7 @@ import {
   serializeFeedFilterParams, syncStatusPresentation, type FeedFilterState,
 } from "../format";
 import { useMe, useWorkspace } from "../../workspace/context";
-import { currentPath, notifyUnreadChanged, useDebouncedValue, useInterval } from "../hooks";
+import { currentPath, notifyUnreadChanged, useBrowserPath, useDebouncedValue, useInterval } from "../hooks";
 import { itemPath, withFrom } from "../../workspace/back";
 import { FeedCard } from "../components/FeedCard";
 import { FeedFilterBar } from "../components/FeedFilterBar";
@@ -17,6 +17,7 @@ import { Button, EmptyState, ErrorState, Loading, Badge } from "../components/ui
 interface DismissToastState {
   item: FeedItem;
   index: number;
+  requestSeq: number;
   reason: DismissReason | null;
   undoing: boolean;
 }
@@ -35,10 +36,19 @@ function buildFeedQuery(filters: FeedFilterState, debouncedQ: string, cursor?: s
   };
 }
 
+function reinsertItem(items: FeedItem[], item: FeedItem, index: number): FeedItem[] {
+  if (items.some((x) => x.id === item.id)) return items;
+  const next = [...items];
+  const insertAt = Math.min(Math.max(index, 0), next.length);
+  next.splice(insertAt, 0, item);
+  return next;
+}
+
 export function FeedPage(): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
   const me = useMe();
   const indirectOn = me.intelligence_indirect !== false;
+  const browserPath = useBrowserPath();
 
   const [filters, setFilters] = useState<FeedFilterState>(() => parseFeedFilterParams(window.location.search));
   const debouncedQ = useDebouncedValue(filters.q.trim(), 300);
@@ -53,11 +63,14 @@ export function FeedPage(): ReactNode {
   const [researchId, setResearchId] = useState<string | null>(null);
   const [saveBusyId, setSaveBusyId] = useState<string | null>(null);
   const [readBusyId, setReadBusyId] = useState<string | null>(null);
+  const [dismissBusyIds, setDismissBusyIds] = useState<Record<string, boolean>>({});
   const [markingAll, setMarkingAll] = useState(false);
   const [dismissToast, setDismissToast] = useState<DismissToastState | null>(null);
 
   const requestSeq = useRef(0);
+  const hasLoadedMoreRef = useRef(false);
   const pendingMutations = useRef(0);
+  const inFlightDismissRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
 
   const clearToastTimer = useCallback(() => {
@@ -76,6 +89,18 @@ export function FeedPage(): ReactNode {
   }, [clearToastTimer]);
 
   useEffect(() => () => clearToastTimer(), [clearToastTimer]);
+
+  // 监听同路由 URL 变化（导航栏点击「情报」或浏览器前进/后退）并回同步筛选状态
+  useEffect(() => {
+    const qIdx = browserPath.indexOf("?");
+    const pathname = qIdx >= 0 ? browserPath.slice(0, qIdx) : browserPath;
+    if (pathname !== "/app" && pathname !== "/app/") return;
+    const search = qIdx >= 0 ? browserPath.slice(qIdx + 1) : "";
+    const parsed = parseFeedFilterParams(search);
+    setFilters((prev) =>
+      serializeFeedFilterParams(prev) === serializeFeedFilterParams(parsed) ? prev : parsed,
+    );
+  }, [browserPath]);
 
   // 同步筛选状态到 URL Query（replaceState，天然兼容 ?from= 返回保留筛选）
   useEffect(() => {
@@ -103,6 +128,8 @@ export function FeedPage(): ReactNode {
 
   const load = useCallback(async (options?: { silent?: boolean }) => {
     const seq = ++requestSeq.current;
+    hasLoadedMoreRef.current = false;
+    setLoadingMore(false);
     if (!options?.silent) setLoading(true);
     setError(null);
     try {
@@ -138,9 +165,12 @@ export function FeedPage(): ReactNode {
 
   const loadMore = useCallback(async () => {
     if (!data?.next_cursor || loadingMore) return;
+    const seq = requestSeq.current;
     setLoadingMore(true);
     try {
       const next = await intelligenceApi.feed(buildFeedQuery(filters, debouncedQ, data.next_cursor));
+      if (seq !== requestSeq.current) return;
+      hasLoadedMoreRef.current = true;
       setData((prev) => prev ? {
         ...prev,
         items: [...prev.items, ...next.items],
@@ -149,24 +179,21 @@ export function FeedPage(): ReactNode {
         coverage: next.coverage,
       } : next);
     } catch (err) {
-      setError(errorMessage(err, "加载更多失败"));
+      if (seq === requestSeq.current) setError(errorMessage(err, "加载更多失败"));
     } finally {
-      setLoadingMore(false);
+      if (seq === requestSeq.current) setLoadingMore(false);
     }
   }, [data, filters, debouncedQ, loadingMore]);
 
   // 定时静默刷新第一页（仅在无进行中乐观变更且未翻页时）
   useInterval(() => {
-    if (loading || loadingMore || refreshing || pendingMutations.current > 0) return;
+    if (loading || loadingMore || refreshing || pendingMutations.current > 0 || hasLoadedMoreRef.current) return;
     void (async () => {
       const seq = requestSeq.current;
       try {
         const result = await intelligenceApi.feed(buildFeedQuery(filters, debouncedQ));
-        if (seq !== requestSeq.current || pendingMutations.current > 0) return;
-        setData((prev) => {
-          if (!prev || prev.items.length > 20) return prev;
-          return { ...result, coverage: result.coverage };
-        });
+        if (seq !== requestSeq.current || pendingMutations.current > 0 || hasLoadedMoreRef.current) return;
+        setData((prev) => prev ? { ...result, coverage: result.coverage } : prev);
       } catch { /* 静默 */ }
     })();
   }, 60_000);
@@ -199,8 +226,10 @@ export function FeedPage(): ReactNode {
   }, []);
 
   const toggleRead = useCallback(async (item: FeedItem) => {
-    const prevSnapshot = data;
-    const markAsRead = item.read_at === null;
+    const seq = requestSeq.current;
+    const prevReadAt = item.read_at;
+    const markAsRead = prevReadAt === null;
+    const origIndex = data?.items.findIndex((x) => x.id === item.id) ?? -1;
     setReadBusyId(item.id);
     pendingMutations.current += 1;
 
@@ -225,35 +254,69 @@ export function FeedPage(): ReactNode {
       notifyUnreadChanged();
       void loadWatchlist();
     } catch (err) {
-      if (prevSnapshot) setData(prevSnapshot);
+      // 按 item.id 精准回滚，不覆盖同期其他卡片的乐观更新
+      if (seq === requestSeq.current) {
+        setData((prev) => {
+          if (!prev) return prev;
+          if (prev.items.some((x) => x.id === item.id)) {
+            return {
+              ...prev,
+              items: prev.items.map((x) => x.id === item.id ? { ...x, read_at: prevReadAt } : x),
+            };
+          }
+          if (markAsRead && filters.unreadOnly && origIndex >= 0) {
+            return { ...prev, items: reinsertItem(prev.items, { ...item, read_at: prevReadAt }, origIndex) };
+          }
+          return prev;
+        });
+      }
       setError(errorMessage(err, markAsRead ? "标记已读失败" : "标为未读失败"));
     } finally {
       pendingMutations.current = Math.max(0, pendingMutations.current - 1);
-      setReadBusyId(null);
+      setReadBusyId((prev) => (prev === item.id ? null : prev));
     }
   }, [data, filters.unreadOnly, loadWatchlist]);
 
   const dismissCard = useCallback(async (item: FeedItem) => {
-    if (!data) return;
+    if (!data || inFlightDismissRef.current.has(item.id)) return;
     const index = data.items.findIndex((x) => x.id === item.id);
     if (index < 0) return;
-    const prevSnapshot = data;
+    const seq = requestSeq.current;
 
     pendingMutations.current += 1;
+    setDismissBusyIds((prev) => ({ ...prev, [item.id]: true }));
     setData((prev) => prev ? { ...prev, items: prev.items.filter((x) => x.id !== item.id) } : prev);
-    setDismissToast({ item, index, reason: null, undoing: false });
+    setDismissToast({ item, index, requestSeq: seq, reason: null, undoing: false });
     scheduleToastDismiss(8_000);
 
+    const reqPromise = intelligenceApi.dismissItem(item.id);
+    inFlightDismissRef.current.set(item.id, reqPromise);
     try {
-      await intelligenceApi.dismissItem(item.id);
+      await reqPromise;
       notifyUnreadChanged();
       void loadWatchlist();
     } catch (err) {
-      setData(prevSnapshot);
-      clearToastTimer();
-      setDismissToast(null);
+      if (seq === requestSeq.current) {
+        setData((prev) => prev ? { ...prev, items: reinsertItem(prev.items, item, index) } : prev);
+      }
+      setDismissToast((prev) => {
+        if (prev?.item.id === item.id) {
+          clearToastTimer();
+          return null;
+        }
+        return prev;
+      });
       setError(errorMessage(err, "忽略操作失败"));
     } finally {
+      if (inFlightDismissRef.current.get(item.id) === reqPromise) {
+        inFlightDismissRef.current.delete(item.id);
+      }
+      setDismissBusyIds((prev) => {
+        if (!prev[item.id]) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
       pendingMutations.current = Math.max(0, pendingMutations.current - 1);
     }
   }, [data, scheduleToastDismiss, clearToastTimer, loadWatchlist]);
@@ -263,29 +326,44 @@ export function FeedPage(): ReactNode {
     const targetId = dismissToast.item.id;
     setDismissToast((prev) => prev && prev.item.id === targetId ? { ...prev, reason } : prev);
     scheduleToastDismiss(4_000);
-    try {
+    const prevPending = inFlightDismissRef.current.get(targetId);
+    const chained = (async () => {
+      if (prevPending) {
+        try { await prevPending; } catch { /* 初始忽略失败时不再补原因 */ return; }
+      }
       await intelligenceApi.dismissItem(targetId, reason);
+    })();
+    inFlightDismissRef.current.set(targetId, chained);
+    try {
+      await chained;
     } catch (err) {
       setError(errorMessage(err, "提交反馈原因失败"));
+    } finally {
+      if (inFlightDismissRef.current.get(targetId) === chained) {
+        inFlightDismissRef.current.delete(targetId);
+      }
     }
   }, [dismissToast, scheduleToastDismiss]);
 
   const undoDismiss = useCallback(async () => {
     if (!dismissToast || dismissToast.undoing) return;
-    const { item, index } = dismissToast;
+    const { item, index, requestSeq: dismissedSeq } = dismissToast;
     setDismissToast((prev) => prev ? { ...prev, undoing: true } : prev);
     clearToastTimer();
     pendingMutations.current += 1;
     try {
+      // 等待进行中的 POST /dismiss 完成，避免 DELETE /dismiss 抢跑导致服务端状态残留为 dismissed
+      const pending = inFlightDismissRef.current.get(item.id);
+      if (pending) {
+        try { await pending; } catch { /* 忽略失败则条目本未忽略，仍允许幂等撤销 */ }
+      }
       await intelligenceApi.undismissItem(item.id);
-      setData((prev) => {
-        if (!prev) return prev;
-        if (prev.items.some((x) => x.id === item.id)) return prev;
-        const nextItems = [...prev.items];
-        const insertAt = Math.min(Math.max(index, 0), nextItems.length);
-        nextItems.splice(insertAt, 0, item);
-        return { ...prev, items: nextItems };
-      });
+      if (dismissedSeq !== requestSeq.current) {
+        // 期间切换过筛选或刷新过列表：静默重拉当前视图，避免把旧筛选条目错插进当前列表
+        void load({ silent: true });
+      } else {
+        setData((prev) => prev ? { ...prev, items: reinsertItem(prev.items, item, index) } : prev);
+      }
       setDismissToast(null);
       notifyUnreadChanged();
       void loadWatchlist();
@@ -296,7 +374,7 @@ export function FeedPage(): ReactNode {
     } finally {
       pendingMutations.current = Math.max(0, pendingMutations.current - 1);
     }
-  }, [dismissToast, clearToastTimer, scheduleToastDismiss, loadWatchlist]);
+  }, [dismissToast, clearToastTimer, scheduleToastDismiss, load, loadWatchlist]);
 
   // 全部已读：服务端处理当前关注范围（或当前筛选公司）的全部未读
   const hasUnread = data?.items.some((item) => item.read_at === null) ?? false;
@@ -411,6 +489,7 @@ export function FeedPage(): ReactNode {
                 researchBusy={researchBusy && researchId === item.id}
                 saveBusy={saveBusyId === item.id}
                 readBusy={readBusyId === item.id}
+                dismissBusy={!!dismissBusyIds[item.id]}
               />
             ))}
           </div>

@@ -1057,7 +1057,7 @@ export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[]
   );
 }
 
-/** 统计当前筛选条件（不含 signal_level/cursor）下被隐藏的弱提及事件数 */
+/** 统计当前筛选条件（不含 signal_level/cursor）下被隐藏的弱提及事件数（仅统计组内全部可见条目均为 low 的事件组） */
 export function countHiddenLowFeed(
   db: IntelligenceDatabase,
   q: Pick<FeedQuery, "userId" | "entityId" | "kind" | "topics" | "unreadOnly" | "q">,
@@ -1065,15 +1065,18 @@ export function countHiddenLowFeed(
   const params: SqlParam[] = [q.userId, q.userId];
   const where: string[] = [];
   appendFeedBaseFilters(db, q, where, params);
-  where.push("i.signal_level = 'low'");
   const row = db.get<{ n: number }>(
-    `SELECT COUNT(DISTINCT ${FEED_GROUP_KEY}) AS n
-     FROM intelligence_items i
-     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
-     JOIN entities e ON e.id = i.target_entity_id
-     JOIN events ev ON ev.ku_id = i.event_id
-     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${where.join(" AND ")}`,
+    `SELECT COUNT(*) AS n FROM (
+       SELECT ${FEED_GROUP_KEY} AS g
+       FROM intelligence_items i
+       JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+       JOIN entities e ON e.id = i.target_entity_id
+       JOIN events ev ON ev.ku_id = i.event_id
+       LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+       WHERE ${where.join(" AND ")}
+       GROUP BY g
+       HAVING SUM(CASE WHEN i.signal_level != 'low' THEN 1 ELSE 0 END) = 0
+     )`,
     ...params,
   );
   return row?.n ?? 0;

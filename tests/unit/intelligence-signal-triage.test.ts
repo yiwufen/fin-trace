@@ -319,6 +319,51 @@ await test("多维筛选、hidden_low_count、LIKE 转义与多页游标稳定",
   db.close();
 });
 
+await test("hidden_low_count: 跨公司同事件一高一低时不重复计入隐藏弱提及", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const userId = "u_cross_low";
+  const a = ensureEntity(db, { kg_entity_id: "kg_ca", canonical_name: "核心主体A" }, now);
+  const b = ensureEntity(db, { kg_entity_id: "kg_cb", canonical_name: "陪跑公司B" }, now);
+  insertWatch(db, userId, a.id, { notify_direct: true, notify_indirect: true }, now);
+  insertWatch(db, userId, b.id, { notify_direct: true, notify_indirect: true }, now);
+
+  // 同一事件 5 家参与方：A 角色明确（high），B 角色 unknown（low）
+  upsertEvent(db, {
+    ku_id: "ku_cross", event_type: "restructuring", summary: "跨公司并购", description: "跨公司并购",
+    event_time: "2026-12-29T10:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_cross", { mention: "核心主体A", entity_id: a.id, role: "收购方", resolved: true });
+  upsertEventParticipant(db, "ku_cross", { mention: "陪跑公司B", entity_id: b.id, role: "unknown", resolved: true });
+  for (let i = 1; i <= 3; i += 1) {
+    upsertEventParticipant(db, "ku_cross", { mention: `其他${i}`, role: "unknown" });
+  }
+  upsertIntelligenceItem(db, {
+    target_entity_id: a.id, event_id: "ku_cross", kind: "direct",
+    title: "跨公司并购", summary: "跨公司并购", relevance_reason: "A",
+  }, now);
+  upsertIntelligenceItem(db, {
+    target_entity_id: b.id, event_id: "ku_cross", kind: "direct",
+    title: "跨公司并购", summary: "跨公司并购", relevance_reason: "B",
+  }, now);
+
+  // 全局视角：卡片已通过 A(high) 呈现，不应报告 hidden_low_count = 1
+  const all = getFeed(db, userId, DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in all);
+  assert.equal(all.response.items.length, 1);
+  assert.equal(all.response.items[0].signal_level, "high");
+  assert.equal(all.response.hidden_low_count, 0);
+
+  // 单看公司 B 视角：B 对该事件是 low，列表为空且 hidden_low_count = 1
+  const onlyB = getFeed(db, userId, DEFAULT_INTELLIGENCE_CONFIG, {
+    entityId: b.id, kind: null, unreadOnly: false, cursor: null, limit: 20,
+  });
+  assert.ok("response" in onlyB);
+  assert.equal(onlyB.response.items.length, 0);
+  assert.equal(onlyB.response.hidden_low_count, 1);
+
+  db.close();
+});
+
 await test("单条标已读/标未读（含基线前历史条目）、忽略/撤销、兄弟联动与未读数口径", async () => {
   const db = await openIntelligenceDatabase(":memory:");
   const userId = "u_state";
