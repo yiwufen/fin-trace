@@ -205,3 +205,140 @@ export interface EvidenceResponse {
   relation: RelationRecord | null;
   limitations: string[];
 }
+
+// ─── #55 今日重点速览、定时日报与多通道推送 ───
+
+export interface DigestQuoteSnapshot {
+  entity_id: string;
+  entity_name: string;
+  secid: string;
+  symbol: string;
+  price: number | null;
+  change: number | null;
+  change_pct: number | null;
+  market_time: string | null;
+  stale: boolean;
+}
+
+export interface DigestEntry {
+  group_key: string;
+  item_id: string;
+  ku_id: string;
+  target_entity_id: string;
+  target_entity_name: string;
+  target_entity_names: string[];
+  kind: IntelligenceKind;
+  signal_level: SignalLevel;
+  event_type: string;
+  title: string;
+  summary: string;
+  relevance_reason: string;
+  impact_status: ImpactStatus;
+  event_time: string | null;
+  time_resolution: string | null;
+  time_grain: string | null;
+  source_name: string | null;
+  source_url: string | null;
+  sort_at: number;
+  read_at: number | null;
+  related_count: number;
+  quiet_deferred?: boolean;
+  quote: DigestQuoteSnapshot | null;
+}
+
+export interface DigestStats {
+  total_effective: number;
+  high_count: number;
+  indirect_count: number;
+  routine_count: number;
+  filtered_low_count: number;
+  quiet_deferred_count: number;
+}
+
+export interface DigestResult {
+  generated_at: number;
+  window_start_ms: number;
+  window_end_ms: number;
+  window_hours: number;
+  timezone: string;
+  has_effective_updates: boolean;
+  stats: DigestStats;
+  highlights: DigestEntry[];
+  indirect_clues: DigestEntry[];
+  routine: DigestEntry[];
+  quotes: DigestQuoteSnapshot[];
+  quotes_degraded: boolean;
+}
+
+export type NotificationChannel = "feishu" | "wecom" | "email";
+export type NotificationKind = "realtime" | "digest_morning" | "digest_evening" | "test";
+export type DeliveryStatus = "pending" | "sending" | "sent" | "failed" | "skipped";
+export type DigestSlot = "morning" | "evening";
+
+export interface NotificationSettingsView {
+  feishu_enabled: boolean;
+  feishu_webhook_configured: boolean;
+  feishu_webhook_masked: string | null;
+  feishu_secret_configured: boolean;
+  wecom_enabled: boolean;
+  wecom_webhook_configured: boolean;
+  wecom_webhook_masked: string | null;
+  email_enabled: boolean;
+  email_address: string | null;
+  realtime_enabled: boolean;
+  quiet_hours_enabled: boolean;
+  quiet_start: string;
+  quiet_end: string;
+  morning_digest_enabled: boolean;
+  morning_digest_time: string;
+  evening_digest_enabled: boolean;
+  evening_digest_time: string;
+  weekend_mute: boolean;
+  timezone: string;
+  updated_at: number | null;
+}
+
+export interface NotificationSettingsPatch {
+  feishu_enabled?: boolean;
+  feishu_webhook_url?: string | null;
+  feishu_secret?: string | null;
+  wecom_enabled?: boolean;
+  wecom_webhook_url?: string | null;
+  email_enabled?: boolean;
+  email_address?: string | null;
+  realtime_enabled?: boolean;
+  quiet_hours_enabled?: boolean;
+  quiet_start?: string;
+  quiet_end?: string;
+  morning_digest_enabled?: boolean;
+  morning_digest_time?: string;
+  evening_digest_enabled?: boolean;
+  evening_digest_time?: string;
+  weekend_mute?: boolean;
+  timezone?: string;
+}
+
+export interface NotificationCapabilities {
+  email_available: boolean;
+  email_unavailable_reason: string | null;
+  default_email: string;
+  webhook_allowed_hosts: string[];
+}
+
+export interface NotificationSettingsResponse {
+  settings: NotificationSettingsView;
+  capabilities: NotificationCapabilities;
+}
+
+export interface DeliveryLogItem {
+  id: string;
+  channel: NotificationChannel;
+  kind: NotificationKind;
+  status: DeliveryStatus;
+  title: string;
+  attempts: number;
+  http_status: number | null;
+  last_error: string | null;
+  created_at: number;
+  sent_at: number | null;
+}

@@ -56,6 +56,33 @@
       "kg_timeout_ms": 20000,
       "max_candidates": 8,
       "cache_ttl_ms": 300000
+    },
+    "notify": {
+      "enabled": true,
+      "base_url": "",
+      "tick_interval_ms": 30000,
+      "lease_ms": 120000,
+      "concurrency": 3,
+      "max_attempts": 4,
+      "backoff_base_ms": 60000,
+      "request_timeout_ms": 10000,
+      "digest_grace_minutes": 180,
+      "realtime_max_age_hours": 48,
+      "webhook_allowed_hosts": [
+        "open.feishu.cn",
+        "open.larksuite.com",
+        "qyapi.weixin.qq.com"
+      ],
+      "smtp": {
+        "host": "",
+        "port": 465,
+        "secure": true,
+        "user": "",
+        "pass": "",
+        "from": "",
+        "from_name": "fin-trace 金融情报",
+        "timeout_ms": 15000
+      }
     }
   }
 }

@@ -39,6 +39,8 @@ export interface SyncOutcome {
   status: SyncStatusKind;
   newEvents: number;
   newItems: number;
+  createdItemIds: string[];
+  isInitial: boolean;
   calls: number;
   truncated: boolean;
   limitations: string[];
@@ -229,21 +231,23 @@ function directItem(
 function createDirectItems(
   db: IntelligenceDatabase, entity: EntityRecord, units: NormalizedUnit[], now: number,
   feedEventTypes: string[] | null, options: { backfill?: boolean } = {},
-): number {
+): string[] {
   const allowed = feedEventTypes ? new Set(feedEventTypes) : null;
-  let created = 0;
+  const createdIds: string[] = [];
   for (const unit of units) {
     if (allowed && !allowed.has(unit.event_type)) continue;
     const matched = unit.participants.some((p) => participantMatchesEntity(db, p, entity));
     if (!matched) continue;
-    if (upsertIntelligenceItem(db, directItem(entity, unit.ku_id, unit.summary, unit.description), now).created) created += 1;
+    const res = upsertIntelligenceItem(db, directItem(entity, unit.ku_id, unit.summary, unit.description), now);
+    if (res.created) createdIds.push(res.id);
   }
-  if (!options.backfill) return created;
+  if (!options.backfill) return createdIds;
   for (const event of listEventsForEntity(db, entity.id, BACKFILL_LIMIT)) {
     if (allowed && !allowed.has(event.event_type)) continue;
-    if (upsertIntelligenceItem(db, directItem(entity, event.ku_id, event.summary, event.description), now).created) created += 1;
+    const res = upsertIntelligenceItem(db, directItem(entity, event.ku_id, event.summary, event.description), now);
+    if (res.created) createdIds.push(res.id);
   }
-  return created;
+  return createdIds;
 }
 
 function previousCoverageFrom(state: { coverage_from: string | null } | null, start: string): string {
@@ -267,6 +271,8 @@ export async function syncDirectEntity(
         status: "empty",
         newEvents: 0,
         newItems: 0,
+        createdItemIds: [],
+        isInitial: false,
         calls: 0,
         truncated: false,
         limitations: ["直接与间接提醒均已关闭，本次同步已跳过"],
@@ -342,9 +348,10 @@ export async function syncDirectEntity(
   const units = [...unique.values()];
 
   const newEvents = persistUnits(deps.db, units, now);
-  const newItems = options.createDirectItems === false
-    ? 0
+  const createdItemIds = options.createDirectItems === false
+    ? []
     : createDirectItems(deps.db, entity, units, now, config.sync.feed_event_types, { backfill: isInitial });
+  const newItems = createdItemIds.length;
 
   const status: SyncStatusKind = failed
     ? units.length > 0 ? "partial" : "failed"
@@ -393,6 +400,8 @@ export async function syncDirectEntity(
     status,
     newEvents,
     newItems,
+    createdItemIds,
+    isInitial,
     calls: state.calls,
     truncated: state.truncated,
     limitations: [...limitations],

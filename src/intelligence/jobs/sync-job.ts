@@ -15,6 +15,10 @@ export interface JobExecutionResult {
   nextRunAt?: number;
   /** 按当前提醒偏好无需执行：结束本轮且不再续排，由对账在开关开启后补回 */
   idle?: boolean;
+  /** 本次同步新建的情报条目 ID（供实时推送钩子消费） */
+  createdItemIds?: string[];
+  /** 是否为首次建档同步（首次回补 30 天历史不触发实时推送） */
+  isInitial?: boolean;
 }
 
 export async function runSyncJob(
@@ -41,13 +45,19 @@ export async function runSyncJob(
   try {
     const deps = { db, gateway, config, now: () => now };
     if (job.type === "relation") {
-      await syncRelations(deps, entity, now);
-      return { status: "done" };
+      const relOutcome = await syncRelations(deps, entity, now);
+      return { status: "done", createdItemIds: relOutcome.createdItemIds, isInitial: false };
     }
     const state = getSyncState(db, entity.id);
     const outcome = await syncDirectEntity(deps, entity, { initial: !state?.last_success_at });
     if (outcome.skippedByPreference) return { status: "done", idle: true };
-    return { status: outcome.status === "failed" ? "failed" : "done", error: outcome.error, nextRunAt: outcome.nextRunAt };
+    return {
+      status: outcome.status === "failed" ? "failed" : "done",
+      error: outcome.error,
+      nextRunAt: outcome.nextRunAt,
+      createdItemIds: outcome.createdItemIds,
+      isInitial: outcome.isInitial,
+    };
   } finally {
     await gateway.close();
   }

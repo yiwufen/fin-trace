@@ -39,6 +39,29 @@ export interface IntelligenceConfig {
     max_candidates: number;
     cache_ttl_ms: number;
   };
+  notify: {
+    enabled: boolean;
+    base_url: string;
+    tick_interval_ms: number;
+    lease_ms: number;
+    concurrency: number;
+    max_attempts: number;
+    backoff_base_ms: number;
+    request_timeout_ms: number;
+    digest_grace_minutes: number;
+    realtime_max_age_hours: number;
+    webhook_allowed_hosts: string[];
+    smtp: {
+      host: string;
+      port: number;
+      secure: boolean;
+      user: string;
+      pass: string;
+      from: string;
+      from_name: string;
+      timeout_ms: number;
+    };
+  };
 }
 
 export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
@@ -84,6 +107,33 @@ export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
     max_candidates: 8,
     cache_ttl_ms: 5 * 60_000,
   },
+  notify: {
+    enabled: true,
+    base_url: "",
+    tick_interval_ms: 30_000,
+    lease_ms: 120_000,
+    concurrency: 3,
+    max_attempts: 4,
+    backoff_base_ms: 60_000,
+    request_timeout_ms: 10_000,
+    digest_grace_minutes: 180,
+    realtime_max_age_hours: 48,
+    webhook_allowed_hosts: [
+      "open.feishu.cn",
+      "open.larksuite.com",
+      "qyapi.weixin.qq.com",
+    ],
+    smtp: {
+      host: "",
+      port: 465,
+      secure: true,
+      user: "",
+      pass: "",
+      from: "",
+      from_name: "fin-trace 金融情报",
+      timeout_ms: 15_000,
+    },
+  },
 };
 
 type RawConfig = Record<string, unknown> | undefined;
@@ -111,6 +161,23 @@ function section(raw: RawConfig, key: string): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
+function stringOr(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value.trim() : fallback;
+}
+
+function resolveBaseUrl(configured: unknown): string {
+  const raw = stringOr(configured, "") || (process.env.BASE_URL ?? "").trim() || `http://localhost:${process.env.PORT ?? 3001}`;
+  return raw.replace(/\/+$/, "");
+}
+
+function resolveWebhookHosts(value: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const hosts = value
+    .filter((v): v is string => typeof v === "string" && !!v.trim())
+    .map((v) => v.trim().toLowerCase().replace(/\.$/, ""));
+  return hosts.length > 0 ? [...new Set(hosts)] : [...fallback];
+}
+
 /** 合并 config.json 的 intelligence 节；未知字段忽略，非法数值回落默认值 */
 export function resolveIntelligenceConfig(raw: RawConfig): IntelligenceConfig {
   const d = DEFAULT_INTELLIGENCE_CONFIG;
@@ -118,6 +185,12 @@ export function resolveIntelligenceConfig(raw: RawConfig): IntelligenceConfig {
   const sync = section(raw, "sync");
   const limits = section(raw, "limits");
   const search = section(raw, "search");
+  const notify = section(raw, "notify");
+  const smtp = section(notify, "smtp");
+  const envSmtpPass = process.env.FIN_TRACE_SMTP_PASS;
+  const smtpPass = typeof envSmtpPass === "string" && envSmtpPass.length > 0
+    ? envSmtpPass
+    : (typeof smtp.pass === "string" ? smtp.pass : d.notify.smtp.pass);
 
   return {
     enabled: boolOr(raw?.enabled, d.enabled),
@@ -155,6 +228,29 @@ export function resolveIntelligenceConfig(raw: RawConfig): IntelligenceConfig {
       kg_timeout_ms: numberOr(search.kg_timeout_ms, d.search.kg_timeout_ms),
       max_candidates: numberOr(search.max_candidates, d.search.max_candidates),
       cache_ttl_ms: numberOr(search.cache_ttl_ms, d.search.cache_ttl_ms),
+    },
+    notify: {
+      enabled: boolOr(notify.enabled, d.notify.enabled),
+      base_url: resolveBaseUrl(notify.base_url),
+      tick_interval_ms: numberOr(notify.tick_interval_ms, d.notify.tick_interval_ms),
+      lease_ms: numberOr(notify.lease_ms, d.notify.lease_ms),
+      concurrency: numberOr(notify.concurrency, d.notify.concurrency),
+      max_attempts: numberOr(notify.max_attempts, d.notify.max_attempts),
+      backoff_base_ms: numberOr(notify.backoff_base_ms, d.notify.backoff_base_ms),
+      request_timeout_ms: numberOr(notify.request_timeout_ms, d.notify.request_timeout_ms),
+      digest_grace_minutes: numberOr(notify.digest_grace_minutes, d.notify.digest_grace_minutes),
+      realtime_max_age_hours: numberOr(notify.realtime_max_age_hours, d.notify.realtime_max_age_hours),
+      webhook_allowed_hosts: resolveWebhookHosts(notify.webhook_allowed_hosts, d.notify.webhook_allowed_hosts),
+      smtp: {
+        host: stringOr(smtp.host, d.notify.smtp.host),
+        port: numberOr(smtp.port, d.notify.smtp.port),
+        secure: boolOr(smtp.secure, d.notify.smtp.secure),
+        user: stringOr(smtp.user, d.notify.smtp.user),
+        pass: smtpPass,
+        from: stringOr(smtp.from, d.notify.smtp.from),
+        from_name: stringOr(smtp.from_name, d.notify.smtp.from_name) || d.notify.smtp.from_name,
+        timeout_ms: numberOr(smtp.timeout_ms, d.notify.smtp.timeout_ms),
+      },
     },
   };
 }

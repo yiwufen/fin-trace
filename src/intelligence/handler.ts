@@ -14,8 +14,12 @@ import {
   getUnreadBreakdown, getUnreadCount, markAllRead, markReadDetailed, markUnread, setSaved, undismiss,
 } from "./services/feed.js";
 import { isValidDismissReason, isValidFeedTopic, isValidSignalLevel } from "./services/signal.js";
+import { buildUserDigest } from "./services/digest.js";
+import { NotificationWorker } from "./services/notifier.js";
 import { searchEntities } from "./kg/entity-resolver.js";
-import type { DismissReason, FeedTopic, IntelligenceKind, SignalLevel } from "./types.js";
+import type {
+  DismissReason, FeedTopic, IntelligenceKind, NotificationChannel, NotificationSettingsPatch, SignalLevel,
+} from "./types.js";
 
 const log = createLogger("intelligence-api");
 const MAX_BODY_BYTES = 1_000_000;
@@ -114,6 +118,124 @@ export async function handleIntelligenceRequest(
   }
 
   const db = module.db;
+  const getNotifier = (): NotificationWorker =>
+    module.notifier ?? new NotificationWorker(db, module.config, { market: module.market });
+
+  // ─── 今日重点速览与多通道推送配置（固定路径先于动态 ID） ───
+  if (path === "/api/account/digest" && method === "GET") {
+    const rawHours = parseQuery(req).get("hours");
+    let hours = 24;
+    if (rawHours !== null && rawHours !== "") {
+      if (!/^\d+$/.test(rawHours)) {
+        send(res, 400, { error: "hours 参数须为 1–168 的整数" });
+        return true;
+      }
+      hours = Number(rawHours);
+      if (!Number.isInteger(hours) || hours < 1 || hours > 168) {
+        send(res, 400, { error: "hours 参数须为 1–168 的整数" });
+        return true;
+      }
+    }
+    const digest = await buildUserDigest(db, userId, module.config, {
+      windowHours: hours,
+      includeQuotes: true,
+      market: module.market,
+    });
+    send(res, 200, digest);
+    return true;
+  }
+
+  if (path === "/api/account/notifications/settings" && method === "GET") {
+    send(res, 200, getNotifier().getSettingsResponse(userId));
+    return true;
+  }
+
+  if (path === "/api/account/notifications/settings" && method === "PUT") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+      return true;
+    }
+    const patch: NotificationSettingsPatch = {};
+    const boolKeys = [
+      "feishu_enabled", "wecom_enabled", "email_enabled", "realtime_enabled",
+      "quiet_hours_enabled", "morning_digest_enabled", "evening_digest_enabled", "weekend_mute",
+    ] as const;
+    for (const key of boolKeys) {
+      if (typeof body[key] === "boolean") patch[key] = body[key] as boolean;
+    }
+    const nullableStringKeys = [
+      "feishu_webhook_url", "feishu_secret", "wecom_webhook_url", "email_address",
+    ] as const;
+    for (const key of nullableStringKeys) {
+      if (Object.prototype.hasOwnProperty.call(body, key)) {
+        const val = body[key];
+        if (val === null || typeof val === "string") patch[key] = val;
+        else {
+          send(res, 400, { error: `字段 ${key} 类型无效`, field: key });
+          return true;
+        }
+      }
+    }
+    const stringKeys = [
+      "quiet_start", "quiet_end", "morning_digest_time", "evening_digest_time", "timezone",
+    ] as const;
+    for (const key of stringKeys) {
+      if (Object.prototype.hasOwnProperty.call(body, key)) {
+        const val = body[key];
+        if (typeof val === "string") patch[key] = val;
+        else {
+          send(res, 400, { error: `字段 ${key} 类型无效`, field: key });
+          return true;
+        }
+      }
+    }
+    const result = await getNotifier().saveSettings(userId, patch);
+    if (!result.ok) {
+      send(res, 400, { error: result.error, ...(result.field ? { field: result.field } : {}) });
+      return true;
+    }
+    send(res, 200, { ok: true, settings: result.settings });
+    return true;
+  }
+
+  if (path === "/api/account/notifications/test" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+      return true;
+    }
+    const channel = body.channel;
+    if (channel !== "feishu" && channel !== "wecom" && channel !== "email") {
+      send(res, 400, { error: "无效的推送通道" });
+      return true;
+    }
+    const result = await getNotifier().sendTest(userId, channel as NotificationChannel);
+    if (result.status !== 200) {
+      send(res, result.status, { error: result.error });
+      return true;
+    }
+    send(res, 200, { ok: result.ok, ...(result.error ? { error: result.error } : {}), delivery: result.delivery });
+    return true;
+  }
+
+  if (path === "/api/account/notifications/logs" && method === "GET") {
+    const rawLimit = parseQuery(req).get("limit");
+    let limit = 10;
+    if (rawLimit !== null && rawLimit !== "") {
+      if (!/^\d+$/.test(rawLimit)) {
+        send(res, 400, { error: "limit 参数须为 1–50 的整数" });
+        return true;
+      }
+      limit = Math.min(Math.max(Number(rawLimit), 1), 50);
+    }
+    send(res, 200, { items: getNotifier().getRecentLogs(userId, limit) });
+    return true;
+  }
 
   // ─── 实体搜索（固定路径先于动态 ID） ───
   if (path === "/api/account/entities/search" && method === "GET") {
