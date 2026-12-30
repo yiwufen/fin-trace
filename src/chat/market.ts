@@ -39,10 +39,14 @@ const tradingDate = (now: number) => iso(new Date(now + 8 * 3600000));
 // 仅匹配独立、目标明确的短问句。复合问题和上下文指代留给外层模型。
 export function directMarketQuery(message: string, now = Date.now()) {
   if (message.length > 120) return;
-  const text = message.replace(/\s+/g, "").replace(/[？?。！!]+$/, "")
-    .replace(/^(?:请问|麻烦|帮我|请)*(?:查一下|看看|查询|查查|看一下|查)?/, "")
+  const compact = message.replace(/\s+/g, "").replace(/[？?。！!]+$/, "")
+    .replace(/^(?:请问|麻烦|帮我|请)+/, "");
+  if (/^(?:再|还|还有|那|另外|顺便|以及)/.test(compact)) return;
+  const text = compact
+    .replace(/^(?:查一下|看看|查询|查查|看一下|查)/, "")
     .replace(/^(?:今天|今日|现在|当前|实时)/, "");
-  if (/为什么|为何|原因|归因|风险|影响|关系|分析|如何看|逻辑|预测|事件|关联|供应链|消息|新闻|昨天|昨日|上周|上月|去年|今年|本周|本月|年初/.test(text)) return;
+  if (/为什么|为何|原因|归因|风险|影响|关系|分析|如何看|逻辑|预测|事件|关联|供应链|消息|新闻|昨天|昨日|上周|上月|去年|今年|本周|本月|年初|这周|这月|半年|近[半两二四五六七八九十]|20\d\d年/.test(text)) return;
+  if (/这|那|该|上述|前面|上面|刚|它们?|两家|这只|那只|前者|后者/.test(text)) return;
   if (/^(?:(?:0|1|116)\.)?\d{5,6}(?:\.(?:SH|SZ|HK))?$/i.test(text)) {
     return { name: "get_stock_quotes" as const, input: { symbols: [text] } };
   }
@@ -51,7 +55,7 @@ export function directMarketQuery(message: string, now = Date.now()) {
   const [, target, period = ""] = match;
   if (!period && !/股价|行情|价格|现价|最新价|报价|市价|涨|跌|走势|K线|收盘价|多少钱/.test(text.slice(target.length))) return;
   const symbols = target.split(/、|，|,|以及|(?<=.{2})[和与](?=.{2})/);
-  if (symbols.some(s => !/^[\p{Script=Han}\w.*-]{2,16}$/u.test(s) || /^(它们?|这只股|该股|这家|公司|股票|前者|后者|最近|过去|今天|今日|现在|当前|实时)$|最近|近一|过去|涨跌|走势|行情|股价|多少|帮我|对比|比较|看看/.test(s))) return;
+  if (symbols.some(s => !/^[\p{Script=Han}\w.*-]{2,16}$/u.test(s) || /^(?:公司|股票|最近|过去|今天|今日|现在|当前|实时)$|最近|近一|过去|涨跌|走势|行情|股价|多少|帮我|对比|比较|看看|\d{1,2}月/.test(s))) return;
   if (symbols.some(s => /港股|^[AH]股|今天|今日|现在|目前|当前|最新|实时|近\d|近三|能否|会不会|怎么|什么|哪个|大盘|基金净值|黄金价格/i.test(s))) return;
   if (/月$|\d天$/.test(period)) {
     if (symbols.length !== 1) return;
@@ -130,6 +134,9 @@ export async function queryMarket(name: MarketName, args: Args, signal?: AbortSi
   // 原样保留上游字段；仅附加本地展示信息，不把缺失数值补成零。
   const result = { ...data, ...base };
   if (Array.isArray(data.candidates)) {
+    if (!data.candidates.length && typeof data.note === "string" && data.note.includes("failed")) {
+      return { ...result, notice: unavailable };
+    }
     return { ...result, notice: data.candidates.length ? "请确认标的并回复完整代码。" : coverage };
   }
   if (Array.isArray(data.unresolved) && data.unresolved.length) {

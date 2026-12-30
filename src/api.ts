@@ -159,7 +159,7 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
     flushText();
     const created_at = new Date().toISOString();
     partial.push(
-      { role: "assistant", created_at, content: [{ type: "tool_use", id, ...tools.get(id)! }] },
+      { role: "assistant", created_at, content: [{ type: "tool_use", id, ...(tools.get(id) ?? { name: "graph_explore", input: {} }) }] },
       { role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] },
     );
     tools.delete(id);

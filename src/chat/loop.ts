@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import type { ChatMessage, ContentBlock, TextBlock, ToolUseBlock, ToolResultBlock } from "./types.js";
 import { getSystemPrompt, getEnvironmentContext, type ChatMode } from "./prompt.js";
 import { formatExplorationResult, sanitizeToolResultForLlm } from "./result-formatter.js";
-import { createLlmClient } from "../llm/client.js";
+import { createLlmClient, type LlmClient } from "../llm/client.js";
 import { toLlmApiError } from "../llm/errors.js";
 import { createLogger } from "../logger.js";
 import { readConfig } from "../agent/config.js";
@@ -94,6 +94,7 @@ export async function handleUserMessage(
   mode: ChatMode = "human",
   signal?: AbortSignal,
   marketCall?: MarketCall,
+  llmClient?: LlmClient,
 ): Promise<ChatMessage[]> {
   const direct = directMarketQuery(userMessage);
   if (direct) {
@@ -121,7 +122,7 @@ export async function handleUserMessage(
     content: userMessage,
   });
 
-  return runOuterTurn(apiMessages, broadcast, mode, signal, marketCall);
+  return runOuterTurn(apiMessages, broadcast, mode, signal, marketCall, llmClient);
 }
 
 // ─── ChatMessage[] → MessageParam[] ───
@@ -131,7 +132,14 @@ export async function handleUserMessage(
 // 持久化的 tool_result 含工作台字段（reliability_note / evidence_records），
 // 送 LLM 前经 sanitizeToolResultForLlm 剔除：只改写送 LLM 的副本，不改持久化消息。
 
-function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
+const FAST_PATH_ACK = "已展示上述行情查询结果。";
+
+function isToolResultMessage(msg: MessageParam | undefined): boolean {
+  return !!msg && msg.role === "user" && Array.isArray(msg.content) &&
+    msg.content.some((block) => block.type === "tool_result");
+}
+
+export function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
   const result: MessageParam[] = [];
 
   for (const msg of history) {
@@ -175,7 +183,21 @@ function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
     }
   }
 
-  return result;
+  // 快路径直出持久化仅包含 [tool_use, tool_result]，拆出后末尾为 user(tool_result)。
+  // 若紧跟 user 消息（含即将追加的当前轮用户消息），在送往 LLM 的副本中补一条轻量 assistant 文本，
+  // 保证 Anthropic 角色严格交替、OpenAI/DeepSeek 不出现 tool 后直接跟 user。
+  const normalized: MessageParam[] = [];
+  for (const msg of result) {
+    if (msg.role === "user" && isToolResultMessage(normalized.at(-1))) {
+      normalized.push({ role: "assistant", content: FAST_PATH_ACK });
+    }
+    normalized.push(msg);
+  }
+  if (isToolResultMessage(normalized.at(-1))) {
+    normalized.push({ role: "assistant", content: FAST_PATH_ACK });
+  }
+
+  return normalized;
 }
 
 function blockToApiBlock(block: ContentBlock): LlmContentBlock {
@@ -202,6 +224,7 @@ async function runOuterTurn(
   mode: ChatMode,
   signal?: AbortSignal,
   marketCall?: MarketCall,
+  llmClient?: LlmClient,
 ): Promise<ChatMessage[]> {
   const newMessages: ChatMessage[] = [];
   const config = readConfig();
@@ -217,7 +240,7 @@ async function runOuterTurn(
       break;
     }
 
-    const llm = createLlmClient();
+    const llm = llmClient ?? createLlmClient();
 
     // ─── 流式调用 LLM ───
     const stream = llm.messages.stream({

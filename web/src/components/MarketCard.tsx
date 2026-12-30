@@ -71,6 +71,9 @@ export function MarketCard({ result }: { result: MarketResult }) {
       </div>
       <Metadata row={result} fallback={label(range.end)} />
     </div>}
+    {label(result.warning).trim() && <p role="alert" className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+      {label(result.warning).trim()}
+    </p>}
     {label(result.notice) && <p>{label(result.notice)}</p>}
     {!range && !quotes.length && !!(result.degraded || result.stale || result.as_of) && <Metadata row={result} />}
     <Candidates items={rows(result.candidates)} />
