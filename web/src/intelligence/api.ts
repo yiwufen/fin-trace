@@ -1,7 +1,8 @@
 // 情报模块 API — 同源携带 fin-trace-user cookie；错误带 HTTP 状态码供页面区分 404/409/503
 import type {
-  EntitySearchResponse, EntityDetail, EntityEventsResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse,
-  IntelligenceStatus, RelationsResponse, SavedResponse, SyncStatus, WatchlistEntry, WatchlistResponse, WatchSettings,
+  DismissReason, EntityDetail, EntityEventsQuery, EntityEventsResponse, EntitySearchResponse,
+  EvidenceResponse, FeedItem, FeedQuery, FeedResponse, IntelligenceStatus, RelationsResponse,
+  SavedResponse, SyncStatus, UnreadCountResponse, WatchlistEntry, WatchlistResponse, WatchSettings,
 } from "./types";
 
 export class IntelligenceApiError extends Error {
@@ -59,8 +60,15 @@ export const intelligenceApi = {
   entityStatus: (entityId: string) =>
     request<{ status: SyncStatus | null }>(`/entities/${encode(entityId)}/status`),
 
-  entityEvents: (entityId: string, limit = 20) =>
-    request<EntityEventsResponse>(`/entities/${encode(entityId)}/events?limit=${limit}`),
+  entityEvents: (entityId: string, options: number | EntityEventsQuery = 20) => {
+    const query: EntityEventsQuery = typeof options === "number" ? { limit: options } : options;
+    return request<EntityEventsResponse>(withQuery(`/entities/${encode(entityId)}/events`, {
+      limit: query.limit ?? 20,
+      cursor: query.cursor,
+      event_type: query.event_type,
+      topic: query.topic,
+    }));
+  },
 
   entityRelations: (entityId: string) =>
     request<RelationsResponse>(`/entities/${encode(entityId)}/relations`),
@@ -88,19 +96,51 @@ export const intelligenceApi = {
 
   feed: (query: FeedQuery = {}) =>
     request<FeedResponse>(withQuery("/feed", {
-      kind: query.kind, unread: query.unread ? 1 : undefined, cursor: query.cursor, limit: query.limit ?? 20,
+      entity_id: query.entity_id,
+      kind: query.kind,
+      signal_level: query.signal_level,
+      hide_low: query.hide_low === false ? 0 : undefined,
+      topic: query.topic,
+      unread: query.unread ? 1 : undefined,
+      q: query.q?.trim() || undefined,
+      cursor: query.cursor,
+      limit: query.limit ?? 20,
     })),
 
-  unreadCount: () => request<{ count: number }>("/feed/unread-count"),
+  unreadCount: (includeLow = false) =>
+    request<UnreadCountResponse>(withQuery("/feed/unread-count", { include_low: includeLow ? 1 : undefined })),
 
   item: (itemId: string) => request<{ item: FeedItem }>(`/feed/${encode(itemId)}`),
 
   evidence: (itemId: string) => request<EvidenceResponse>(`/feed/${encode(itemId)}/evidence`),
 
-  markRead: (itemId: string) => request<{ ok: boolean }>(`/feed/${encode(itemId)}/read`, { method: "POST" }),
+  markRead: (itemId: string) =>
+    request<{ ok: boolean; read_at?: number; unread_count?: number }>(`/feed/${encode(itemId)}/read`, { method: "POST" }),
+
+  markUnread: (itemId: string) =>
+    request<{ ok: boolean; read_at: null; unread_count: number }>(`/feed/${encode(itemId)}/read`, { method: "DELETE" }),
+
+  dismissItem: (itemId: string, reason?: DismissReason | null) =>
+    request<{ ok: boolean; dismissed_at: number; dismiss_reason: DismissReason | null; unread_count: number }>(
+      `/feed/${encode(itemId)}/dismiss`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason === undefined ? {} : { reason }),
+      },
+    ),
+
+  undismissItem: (itemId: string) =>
+    request<{ ok: boolean; dismissed_at: null; dismiss_reason: null; unread_count: number }>(
+      `/feed/${encode(itemId)}/dismiss`,
+      { method: "DELETE" },
+    ),
 
   /** 把当前关注范围内的全部未读情报标为已读，返回处理的条数与剩余未读数 */
-  markAllRead: () => request<{ ok: boolean; marked: number; count: number }>("/feed/read-all", { method: "POST" }),
+  markAllRead: (entityId?: string | null) =>
+    request<{ ok: boolean; marked: number; count: number }>("/feed/read-all", {
+      method: "POST",
+      body: JSON.stringify(entityId ? { entity_id: entityId } : {}),
+    }),
 
   setSaved: (itemId: string, saved: boolean) =>
     request<{ ok: boolean; saved: boolean }>(`/feed/${encode(itemId)}/save`, { method: saved ? "PUT" : "DELETE" }),

@@ -7,6 +7,7 @@ import {
   lowerWatchBaselinesToSyncStart, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
   listWatchPreferences, nowIso, type ItemUpsert,
 } from "../db/repositories.js";
+import { recomputeSignalLevelsForEvent } from "./signal.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
 import { normalizeKgPayload, type NormalizedUnit } from "../kg/normalize.js";
 import { participantMatchesEntity, resolveParticipant } from "../kg/entity-resolver.js";
@@ -197,7 +198,11 @@ function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], now: nu
         resolved: !!resolved,
       });
     }
-    if (!existed) newEvents += 1;
+    if (existed) {
+      recomputeSignalLevelsForEvent(db, unit.ku_id);
+    } else {
+      newEvents += 1;
+    }
   }
   return newEvents;
 }

@@ -3,11 +3,11 @@ import { MarketPanel } from "../components/MarketPanel";
 import { useCallback, useEffect, useState, useRef } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
-import type { Anchor, EntityDetail, EventRecord, RelationRecord } from "../types";
+import type { Anchor, EntityDetail, EntityEventItem, FeedTopic, RelationRecord } from "../types";
 import {
-  buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, formatDate,
-  formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
-      companyEventTime, eventTypeLabel, participantLabel, syncBadgePresentation,
+  buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, FEED_TOPICS, formatDate,
+  formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation,
+  signalLevelPresentation, syncStatusLine, companyEventTime, eventTypeLabel, participantLabel, syncBadgePresentation,
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
@@ -26,7 +26,15 @@ export function CompanyPage(props: CompanyProps): ReactNode {
 function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
   const [detail, setDetail] = useState<EntityDetail | null>(null);
-  const [events, setEvents] = useState<EventRecord[]>([]);
+  const [events, setEvents] = useState<EntityEventItem[]>([]);
+  const [eventsTotal, setEventsTotal] = useState(0);
+  const [eventsCursor, setEventsCursor] = useState<string | null>(null);
+  const [availableEventTypes, setAvailableEventTypes] = useState<string[]>([]);
+  const [eventTopic, setEventTopic] = useState<FeedTopic | null>(null);
+  const [eventTypeFilter, setEventTypeFilter] = useState<string>("");
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [loadingMoreEvents, setLoadingMoreEvents] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
   const [relations, setRelations] = useState<RelationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -37,24 +45,55 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   const selected = anchors.filter(a => a.date === day);
   const [revision, setRevision] = useState(0);
   const sequence = useRef(0);
+  const eventsSeq = useRef(0);
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const activeKu = expanded && selected.length && !selected.some(a => a.event.ku_id === expanded)
     ? selected[0].event.ku_id : expanded;
 
+  const loadEvents = useCallback(async (opts: {
+    topic: FeedTopic | null;
+    eventType: string;
+    cursor: string | null;
+    append: boolean;
+  }) => {
+    const seq = ++eventsSeq.current;
+    if (opts.append) setLoadingMoreEvents(true);
+    else setEventsLoading(true);
+    setEventsError(null);
+    try {
+      const res = await intelligenceApi.entityEvents(entityId, {
+        limit: 20,
+        cursor: opts.cursor,
+        topic: opts.topic,
+        event_type: opts.eventType || null,
+      });
+      if (seq !== eventsSeq.current) return;
+      setEvents((prev) => opts.append ? [...prev, ...res.items] : res.items);
+      setEventsCursor(res.next_cursor ?? null);
+      setEventsTotal(res.total_count ?? res.items.length);
+      if (res.available_event_types) setAvailableEventTypes(res.available_event_types);
+    } catch (err) {
+      if (seq === eventsSeq.current) setEventsError(errorMessage(err, "事件加载失败"));
+    } finally {
+      if (seq === eventsSeq.current) {
+        setEventsLoading(false);
+        setLoadingMoreEvents(false);
+      }
+    }
+  }, [entityId]);
+
   const load = useCallback(async () => {
     const request = ++sequence.current;
     setError(null);
     try {
-      const [d, ev, rel] = await Promise.all([
+      const [d, rel] = await Promise.all([
         intelligenceApi.entity(entityId),
-        intelligenceApi.entityEvents(entityId, 30),
         intelligenceApi.entityRelations(entityId),
       ]);
       if (request !== sequence.current) return;
       setRevision(v => v + 1);
       setDetail(d);
-      setEvents(ev.items);
       setRelations(rel.items);
     } catch (err) {
       if (request === sequence.current) setError(errorMessage(err, "公司档案加载失败"));
@@ -67,10 +106,24 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
     setLoading(true);
     setDetail(null);
     setEvents([]);
+    setEventsTotal(0);
+    setEventsCursor(null);
+    setAvailableEventTypes([]);
+    setEventTopic(null);
+    setEventTypeFilter("");
     setRelations([]);
     setExpanded(null);
     void load();
   }, [load]);
+
+  useEffect(() => {
+    void loadEvents({ topic: eventTopic, eventType: eventTypeFilter, cursor: null, append: false });
+  }, [loadEvents, eventTopic, eventTypeFilter, revision]);
+
+  const loadMoreEvents = useCallback(() => {
+    if (!eventsCursor || loadingMoreEvents) return;
+    void loadEvents({ topic: eventTopic, eventType: eventTypeFilter, cursor: eventsCursor, append: true });
+  }, [eventsCursor, loadingMoreEvents, loadEvents, eventTopic, eventTypeFilter]);
 
   const initializing = !detail?.sync_status || detail.sync_status.status === "initializing";
   const syncing = !!detail?.sync_status?.syncing;
@@ -270,53 +323,136 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
           <SectionTitle extra={<Button size="sm" onClick={() => { setDay(null); setExpanded(null); }}>返回近期事件</Button>}>
             当日事件 ({selected.length})
           </SectionTitle>
-        ) : <SectionTitle extra={<span className="text-xs text-gray-400">按事件时间排序</span>}>近期事件 <span className="text-gray-400 font-normal">({events.length})</span></SectionTitle>}
-        {!selected.length && events.length === 0 ? (
-          <EmptyState title={initializing ? "正在建立事件档案" : "暂无缓存事件"} description={initializing ? "首次同步会回查近 30 天，通常需要几分钟。" : "当前成功查询的范围内没有匹配事件，不代表没有风险。"} />
         ) : (
-          <div className="space-y-2">
-            {(selected.length ? selected.map(a => a.event) : events).map((event, index) => {
-              const anchor = selected[index];
-              const isOpen = activeKu === event.ku_id;
-              return (
-                <Card key={event.ku_id} className="p-3.5">
-                  {/* 只有标题区是按钮：展开内容放在按钮外，避免 <button> 内嵌 <button> 与 <a> */}
-                  <button type="button" className="w-full text-left" onClick={() => setExpanded(isOpen ? null : event.ku_id)}>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
-                      {anchor && <Badge tone={anchor.risk ? "amber" : "blue"}>{anchor.risk ? "风险" : "常规"}</Badge>}
-                      <span>{event.event_time ? companyEventTime(event, anchor?.date) : "时间缺失"}</span>
-                      <span className="rounded bg-gray-100 px-1.5 py-0.5 text-gray-500">{eventTypeLabel(event.event_type)}</span>
-                      <span className="font-mono">KU {event.ku_id}</span>
-                    </div>
-                    <p className="text-sm text-gray-800 mt-1.5 leading-6">{event.summary || "（缺少摘要）"}</p>
+          <SectionTitle
+            extra={
+              <span className="text-xs text-gray-400">
+                {events.length < eventsTotal ? `已展示 ${events.length} / ${eventsTotal} 条` : "按事件时间排序"}
+              </span>
+            }
+          >
+            近期事件 <span className="text-gray-400 font-normal">({eventsTotal})</span>
+          </SectionTitle>
+        )}
+
+        {/* 主题与类型筛选栏（非交易日锚点模式） */}
+        {!selected.length && (eventsTotal > 0 || eventTopic !== null || eventTypeFilter !== "" || availableEventTypes.length > 0) && (
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setEventTopic(null)}
+                className={`px-2.5 py-1 rounded-full text-xs font-medium border whitespace-nowrap shrink-0 transition-colors ${
+                  eventTopic === null
+                    ? "bg-blue-600 border-blue-600 text-white"
+                    : "bg-white border-gray-200 text-gray-600 hover:bg-gray-50"
+                }`}
+              >
+                全部
+              </button>
+              {FEED_TOPICS.map((topic) => {
+                const active = eventTopic === topic.value;
+                return (
+                  <button
+                    key={topic.value}
+                    type="button"
+                    onClick={() => setEventTopic(active ? null : topic.value)}
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium border whitespace-nowrap shrink-0 transition-colors ${
+                      active
+                        ? "bg-blue-600 border-blue-600 text-white"
+                        : "bg-white border-gray-200 text-gray-600 hover:bg-gray-50"
+                    }`}
+                  >
+                    {topic.label}
                   </button>
-                  {isOpen && (
-                    <div className="mt-3 space-y-2">
-                      {event.description && event.description !== event.summary && (
-                        <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap">{event.description}</p>
-                      )}
-                      {event.evidence_texts?.map((text, i) => (
-                        <blockquote key={i} className="border-l-2 border-blue-200 pl-3 text-sm text-gray-700">{text}</blockquote>
-                      ))}
-                      {event.participants.length > 0 && (
-<p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
-                      )}
-                      <p className="text-xs text-gray-400">
-                        来源：{event.source_name ?? "上游未提供"}
-                        {event.source_url && <a href={event.source_url} target="_blank" rel="noreferrer" className="ml-2 text-blue-600 underline underline-offset-2">原文链接</a>}
-                        {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
-                      </p>
-                      <div className="pt-1">
-                        <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event, anchor?.date), `调查：${companyLabel}`)}>
-                          就此事件生成调查草稿
-                        </Button>
-                      </div>
-                    </div>
-                    )}
-                </Card>
-              );
-            })}
+                );
+              })}
+            </div>
+            {availableEventTypes.length > 0 && (
+              <select
+                value={eventTypeFilter}
+                onChange={(e) => setEventTypeFilter(e.target.value)}
+                aria-label="按事件类型筛选"
+                className="ml-auto rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs text-gray-700 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">全部类型</option>
+                {availableEventTypes.map((type) => (
+                  <option key={type} value={type}>{eventTypeLabel(type)}</option>
+                ))}
+              </select>
+            )}
           </div>
+        )}
+
+        {eventsError && <ErrorState message={eventsError} onRetry={() => void loadEvents({ topic: eventTopic, eventType: eventTypeFilter, cursor: null, append: false })} />}
+
+        {!selected.length && eventsLoading && events.length === 0 ? (
+          <Loading label="正在加载事件…" />
+        ) : !selected.length && events.length === 0 ? (
+          <EmptyState
+            title={eventTopic || eventTypeFilter
+              ? "当前筛选下暂无事件"
+              : (initializing ? "正在建立事件档案" : "暂无缓存事件")}
+            description={eventTopic || eventTypeFilter
+              ? "可以切换主题或重置事件类型查看全部缓存事件。"
+              : (initializing ? "首次同步会回查近 30 天，通常需要几分钟。" : "当前成功查询的范围内没有匹配事件，不代表没有风险。")}
+            action={(eventTopic || eventTypeFilter)
+              ? <Button variant="secondary" onClick={() => { setEventTopic(null); setEventTypeFilter(""); }}>重置筛选</Button>
+              : undefined}
+          />
+        ) : (
+          <>
+            <div className="space-y-2">
+              {(selected.length ? selected.map(a => a.event as EntityEventItem) : events).map((event, index) => {
+                const anchor = selected[index];
+                const isOpen = activeKu === event.ku_id;
+                const isHigh = event.signal_level === "high";
+                return (
+                  <Card key={event.ku_id} className={`p-3.5 ${isHigh ? "border-l-[3px] border-l-red-500" : ""}`}>
+                    {/* 只有标题区是按钮：展开内容放在按钮外，避免 <button> 内嵌 <button> 与 <a> */}
+                    <button type="button" className="w-full text-left" onClick={() => setExpanded(isOpen ? null : event.ku_id)}>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
+                        {isHigh && <Badge tone={signalLevelPresentation("high").tone}>{signalLevelPresentation("high").label}</Badge>}
+                        {anchor && <Badge tone={anchor.risk ? "amber" : "blue"}>{anchor.risk ? "风险" : "常规"}</Badge>}
+                        <span>{event.event_time ? companyEventTime(event, anchor?.date) : "时间缺失"}</span>
+                        <span className="rounded bg-gray-100 px-1.5 py-0.5 text-gray-500">{eventTypeLabel(event.event_type)}</span>
+                        <span className="font-mono">KU {event.ku_id}</span>
+                      </div>
+                      <p className="text-sm text-gray-800 mt-1.5 leading-6">{event.summary || "（缺少摘要）"}</p>
+                    </button>
+                    {isOpen && (
+                      <div className="mt-3 space-y-2">
+                        {event.description && event.description !== event.summary && (
+                          <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap">{event.description}</p>
+                        )}
+                        {event.evidence_texts?.map((text, i) => (
+                          <blockquote key={i} className="border-l-2 border-blue-200 pl-3 text-sm text-gray-700">{text}</blockquote>
+                        ))}
+                        {event.participants.length > 0 && (
+                          <p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
+                        )}
+                        <p className="text-xs text-gray-400">
+                          来源：{event.source_name ?? "上游未提供"}
+                          {event.source_url && <a href={event.source_url} target="_blank" rel="noreferrer" className="ml-2 text-blue-600 underline underline-offset-2">原文链接</a>}
+                          {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
+                        </p>
+                        <div className="pt-1">
+                          <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event, anchor?.date), `调查：${companyLabel}`)}>
+                            就此事件生成调查草稿
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </Card>
+                );
+              })}
+            </div>
+            {!selected.length && eventsCursor && (
+              <div className="flex justify-center pt-3">
+                <Button variant="secondary" onClick={loadMoreEvents} loading={loadingMoreEvents}>加载更多</Button>
+              </div>
+            )}
+          </>
         )}
       </section>
     </div>

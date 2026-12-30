@@ -54,7 +54,7 @@ const iso = new Date(now).toISOString();
 
 await test("迁移版本与表结构", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 10);
+  assert.equal(row?.user_version, 11);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
   for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
@@ -68,6 +68,12 @@ await test("迁移版本与表结构", () => {
   const watchCols = db.all<{ name: string }>("PRAGMA table_info(watchlists)").map((c) => c.name);
   for (const col of ["baseline_ms", "display_name"]) {
     assert.ok(watchCols.includes(col), `watchlists 应含列 ${col}`);
+  }
+  const itemCols = db.all<{ name: string }>("PRAGMA table_info(intelligence_items)").map((c) => c.name);
+  assert.ok(itemCols.includes("signal_level"), "intelligence_items 应含 signal_level");
+  const stateCols = db.all<{ name: string }>("PRAGMA table_info(user_item_states)").map((c) => c.name);
+  for (const col of ["dismissed_at", "dismiss_reason", "manual_unread"]) {
+    assert.ok(stateCols.includes(col), `user_item_states 应含列 ${col}`);
   }
 });
 

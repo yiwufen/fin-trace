@@ -3,15 +3,20 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  countUnread, getEntity, getEventsByKuIds, getItemVisibleToUser, getRelation,
-  isDirectSyncActive, listPaths, listSiblingRows, listWatches, markAllItemsRead, markItemRead, queryFeed, querySaved, setItemSaved,
-  type FeedCursor, type FeedItemRow,
+  countHiddenLowFeed, countUnread, countUnreadBreakdown, dismissItem, getEntity, getEventsByKuIds,
+  getItemVisibleToUser, getRelation, isDirectSyncActive, listPaths, listSiblingRows, listWatches,
+  markAllItemsRead, markItemRead, markItemUnread, queryEntityEvents, queryFeed, querySaved, setItemSaved,
+  undismissItem, type EntityEventsCursor, type FeedCursor, type FeedItemRow, type UnreadCountBreakdown,
 } from "../db/repositories.js";
 import type {
-  EventRecord, EvidenceResponse, FeedItem, FeedRelatedItem, FeedResponse, IntelligenceKind, IntelligenceItemRecord,
-  RelationRecord, SyncStatus,
+  DismissReason, EntityEventItem, EntityEventsResponse, EventRecord, EvidenceResponse, FeedItem,
+  FeedRelatedItem, FeedResponse, FeedTopic, IntelligenceKind, IntelligenceItemRecord, RelationRecord,
+  SignalLevel, SyncStatus,
 } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
+import {
+  classifySignal, countDistinctParticipants, eventTypesForTopics, highestSignalLevel,
+} from "./signal.js";
 
 /** 游标记录本页最后一条记录的三个排序键：事件时间、入库时间、id */
 function encodeCursor(row: FeedItemRow): string {
@@ -76,6 +81,7 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     target_entity_name: row.target_entity_name,
     event_id: row.event_id,
     kind: row.kind as IntelligenceKind,
+    signal_level: (row.signal_level as SignalLevel) || "normal",
     title: row.title,
     summary: row.summary,
     relevance_reason: reasonForUser(row.relevance_reason, row.target_canonical_name, row.target_entity_name),
@@ -83,6 +89,8 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     created_at: row.created_at,
     read_at: row.read_at,
     saved_at: row.saved_at,
+    dismissed_at: row.dismissed_at ?? null,
+    dismiss_reason: (row.dismiss_reason as DismissReason | null) ?? null,
     is_unwatched: row.is_unwatched === 1,
     paths,
     event,
@@ -98,8 +106,13 @@ function attachParticipants(db: IntelligenceDatabase, rows: FeedItemRow[]): Feed
 }
 
 export interface FeedQueryInput {
+  entityId?: string | null;
   kind: IntelligenceKind | null;
+  signalLevels?: SignalLevel[] | null;
+  hideLow?: boolean;
+  topics?: FeedTopic[] | null;
   unreadOnly: boolean;
+  q?: string | null;
   cursor: string | null;
   limit: number;
 }
@@ -109,13 +122,41 @@ export function getFeed(
 ): { response: FeedResponse } | { error: string } {
   const cursor = decodeCursor(input.cursor);
   if (input.cursor && !cursor) return { error: "分页游标无效" };
-  const limit = Math.min(Math.max(input.limit, 1), 50);
+  const rawLimit = Number.isFinite(input.limit) ? input.limit : 20;
+  const limit = Math.min(Math.max(rawLimit, 1), 50);
   // 同一事件的多条记录合并成一张卡片：多取一段记录，保证按卡片计满一页，且游标落在整组记录之后
   const windowSize = limit * 6 + 1;
-  const rows = queryFeed(db, { userId, kind: input.kind, unreadOnly: input.unreadOnly, limit: windowSize, cursor });
+  const hideLow = input.hideLow ?? true;
+  const signalLevels = input.signalLevels && input.signalLevels.length > 0 ? input.signalLevels : null;
+  const topics = input.topics && input.topics.length > 0 ? input.topics : null;
+  const entityId = input.entityId?.trim() || null;
+  const q = input.q?.trim() || null;
+
+  const rows = queryFeed(db, {
+    userId,
+    entityId,
+    kind: input.kind,
+    signalLevels,
+    hideLow,
+    topics,
+    unreadOnly: input.unreadOnly,
+    q,
+    limit: windowSize,
+    cursor,
+  });
   const { groups, cut } = groupFeedRows(rows, limit);
   const hasMore = cut < rows.length - 1 || rows.length === windowSize;
   const page = rows.slice(0, cut + 1);
+  const hiddenLowCount = !signalLevels && hideLow
+    ? countHiddenLowFeed(db, {
+      userId,
+      entityId,
+      kind: input.kind,
+      topics,
+      unreadOnly: input.unreadOnly,
+      q,
+    })
+    : 0;
   const watches = listWatches(db, userId);
   const lastSuccess = watches.reduce<number | null>((max, w) => {
     const value = w.sync_status?.last_success_at ?? null;
@@ -132,6 +173,7 @@ export function getFeed(
     response: {
       items: buildFeedItems(db, groups),
       next_cursor: hasMore && page.length > 0 ? encodeCursor(page[page.length - 1]) : null,
+      hidden_low_count: hiddenLowCount,
       coverage: {
         watchlist_count: watches.length,
         ready_count: watches.filter((w) => ["ready", "empty", "partial"].includes(w.sync_status?.status ?? "")).length,
@@ -181,6 +223,7 @@ function toRelatedItem(row: FeedItemRow): FeedRelatedItem {
     target_entity_id: row.target_entity_id,
     target_entity_name: row.target_entity_name,
     kind: row.kind as IntelligenceKind,
+    signal_level: (row.signal_level as SignalLevel) || "normal",
     title: row.title,
     source_name: row.source_name,
     event_time: row.event_time,
@@ -213,6 +256,8 @@ function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][]): Feed
     const readTimes = rows.flatMap((row) => (row.read_at === null ? [] : [row.read_at]));
     // 组内只要有一条没读过，卡片就按未读显示
     item.read_at = readTimes.length === rows.length ? Math.min(...readTimes) : null;
+    // 归并卡片取组内最高信号等级
+    item.signal_level = highestSignalLevel(rows.map((row) => (row.signal_level as SignalLevel) || "normal"));
     return attachRelated(item, rows);
   });
 }
@@ -222,8 +267,14 @@ function timeGrainLabel(grain: string): string {
   return labels[grain] ?? grain;
 }
 
-export function getUnreadCount(db: IntelligenceDatabase, userId: string): number {
-  return countUnread(db, userId);
+export function getUnreadCount(db: IntelligenceDatabase, userId: string, includeLow = false): number {
+  return countUnread(db, userId, includeLow);
+}
+
+export function getUnreadBreakdown(
+  db: IntelligenceDatabase, userId: string, includeLow = false,
+): UnreadCountBreakdown {
+  return countUnreadBreakdown(db, userId, includeLow);
 }
 
 export function getItemDetail(
@@ -281,8 +332,10 @@ export function getEvidence(
 }
 
 /** 把当前关注范围内的全部未读情报标为已读，返回处理的条数 */
-export function markAllRead(db: IntelligenceDatabase, userId: string, now = Date.now()): number {
-  return markAllItemsRead(db, userId, now);
+export function markAllRead(
+  db: IntelligenceDatabase, userId: string, now = Date.now(), entityId?: string | null,
+): number {
+  return markAllItemsRead(db, userId, now, entityId);
 }
 
 export function markRead(db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now()): boolean {
@@ -290,6 +343,137 @@ export function markRead(db: IntelligenceDatabase, userId: string, itemId: strin
   if (!row) return false;
   markItemRead(db, userId, itemId, now);
   return true;
+}
+
+export function markReadDetailed(
+  db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now(),
+): { ok: true; read_at: number; unread_count: number } | null {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return null;
+  const readAt = markItemRead(db, userId, itemId, now);
+  return { ok: true, read_at: readAt, unread_count: countUnread(db, userId) };
+}
+
+export function markUnread(
+  db: IntelligenceDatabase, userId: string, itemId: string,
+): { ok: true; read_at: null; unread_count: number } | null {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return null;
+  markItemUnread(db, userId, itemId);
+  return { ok: true, read_at: null, unread_count: countUnread(db, userId) };
+}
+
+export function dismiss(
+  db: IntelligenceDatabase,
+  userId: string,
+  itemId: string,
+  reason: DismissReason | null | undefined,
+  now = Date.now(),
+): { ok: true; dismissed_at: number; dismiss_reason: DismissReason | null; unread_count: number } | null {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return null;
+  const state = dismissItem(db, userId, itemId, reason, now);
+  return {
+    ok: true,
+    dismissed_at: state.dismissed_at,
+    dismiss_reason: state.dismiss_reason,
+    unread_count: countUnread(db, userId),
+  };
+}
+
+export function undismiss(
+  db: IntelligenceDatabase, userId: string, itemId: string,
+): { ok: true; dismissed_at: null; dismiss_reason: null; unread_count: number } | null {
+  const row = getItemVisibleToUser(db, userId, itemId);
+  if (!row) return null;
+  undismissItem(db, userId, itemId);
+  return {
+    ok: true,
+    dismissed_at: null,
+    dismiss_reason: null,
+    unread_count: countUnread(db, userId),
+  };
+}
+
+function encodeEntityEventsCursor(sortAt: number, kuId: string): string {
+  return Buffer.from(`${sortAt}:${kuId}`).toString("base64url");
+}
+
+function decodeEntityEventsCursor(cursor: string | null): EntityEventsCursor | null {
+  if (!cursor) return null;
+  try {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf-8");
+    const colonIndex = decoded.indexOf(":");
+    if (colonIndex <= 0) return null;
+    const sortAtStr = decoded.slice(0, colonIndex);
+    const kuId = decoded.slice(colonIndex + 1);
+    const sortAt = Number(sortAtStr);
+    if (!Number.isFinite(sortAt) || !kuId) return null;
+    return { sortAt, kuId };
+  } catch {
+    return null;
+  }
+}
+
+export interface EntityEventsInput {
+  limit: number;
+  cursor: string | null;
+  eventTypes?: string[] | null;
+  topics?: FeedTopic[] | null;
+}
+
+export function getEntityEvents(
+  db: IntelligenceDatabase, entityId: string, input: EntityEventsInput,
+): { response: EntityEventsResponse } | { error: string } {
+  const cursor = decodeEntityEventsCursor(input.cursor);
+  if (input.cursor && !cursor) return { error: "分页游标无效" };
+  const rawLimit = Number.isFinite(input.limit) ? input.limit : 20;
+  const limit = Math.min(Math.max(rawLimit, 1), 50);
+
+  let effectiveEventTypes: string[] | null = null;
+  const topicTypes = input.topics && input.topics.length > 0 ? eventTypesForTopics(input.topics) : null;
+  const explicitTypes = input.eventTypes && input.eventTypes.length > 0 ? input.eventTypes : null;
+  if (explicitTypes && topicTypes) {
+    const topicSet = new Set(topicTypes);
+    effectiveEventTypes = explicitTypes.filter((t) => topicSet.has(t));
+  } else if (explicitTypes) {
+    effectiveEventTypes = explicitTypes;
+  } else if (topicTypes) {
+    effectiveEventTypes = topicTypes;
+  }
+
+  const queried = queryEntityEvents(db, entityId, {
+    limit,
+    cursor,
+    eventTypes: effectiveEventTypes,
+  });
+
+  const items: EntityEventItem[] = queried.events.map((event) => {
+    const participantCount = countDistinctParticipants(event.participants);
+    const targetRoles = event.participants
+      .filter((p) => p.entity_id === entityId)
+      .map((p) => p.role);
+    const signalLevel = classifySignal({
+      eventType: event.event_type,
+      participantCount,
+      targetRoles,
+    });
+    return { ...event, signal_level: signalLevel };
+  });
+
+  const nextCursor = queried.hasMore && items.length > 0 && queried.lastSortAt !== null
+    ? encodeEntityEventsCursor(queried.lastSortAt, items[items.length - 1].ku_id)
+    : null;
+
+  return {
+    response: {
+      items,
+      next_cursor: nextCursor,
+      total_count: queried.totalCount,
+      available_event_types: queried.availableEventTypes,
+      coverage: entitySyncStatus(db, entityId),
+    },
+  };
 }
 
 export function setSaved(
@@ -350,6 +534,7 @@ export function itemRecordFromFeed(item: FeedItem): IntelligenceItemRecord {
     target_entity_name: item.target_entity_name,
     event_id: item.event_id,
     kind: item.kind,
+    signal_level: item.signal_level,
     title: item.title,
     summary: item.summary,
     relevance_reason: item.relevance_reason,
@@ -357,6 +542,8 @@ export function itemRecordFromFeed(item: FeedItem): IntelligenceItemRecord {
     created_at: item.created_at,
     read_at: item.read_at,
     saved_at: item.saved_at,
+    dismissed_at: item.dismissed_at,
+    dismiss_reason: item.dismiss_reason,
     is_unwatched: item.is_unwatched,
     paths: item.paths,
   };

@@ -3,8 +3,8 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button } from "./ui";
 import {
-    feedCompaniesLabel, feedHeadline, formatEventRelative, impactPresentation, kindPresentation, relationTypeLabel,
-    relatedSummary, sameText, verificationPresentation,
+    eventTypeLabel, feedCompaniesLabel, feedHeadline, formatEventRelative, impactPresentation, kindPresentation,
+    relationTypeLabel, relatedSummary, sameText, signalLevelPresentation, verificationPresentation,
 } from "../format";
 import type { FeedItem, FeedRelatedItem } from "../types";
 
@@ -47,27 +47,54 @@ export function RelatedRecords({ related, onOpen }: { related: FeedRelatedItem[]
     );
 }
 
-export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy, saveBusy, compact }: {
+export function FeedCard({
+  item,
+  onOpen,
+  onResearch,
+  onToggleSave,
+  onToggleRead,
+  onDismiss,
+  researchBusy,
+  saveBusy,
+  readBusy,
+  compact,
+}: {
   item: FeedItem;
   onOpen: (id: string) => void;
   onResearch: (item: FeedItem) => void;
   onToggleSave: (item: FeedItem) => void;
+  onToggleRead?: (item: FeedItem) => void;
+  onDismiss?: (item: FeedItem) => void;
   researchBusy?: boolean;
   saveBusy?: boolean;
+  readBusy?: boolean;
   compact?: boolean;
 }): ReactNode {
   const kind = kindPresentation(item.kind);
   const impact = impactPresentation(item.impact_status);
+  const signalLevel = item.signal_level ?? "normal";
+  const signal = signalLevelPresentation(signalLevel);
   const unread = item.read_at === null;
   const path = item.paths?.[0];
   // 上游没有独立标题，长摘要的标题会被截断：此时直接显示完整摘要，不再重复一遍
   const headline = feedHeadline(item);
 
+  const cardSurface = signalLevel === "high"
+    ? "bg-gradient-to-r from-red-50/40 to-white border-gray-200 border-l-[3px] border-l-red-500"
+    : signalLevel === "low"
+      ? "bg-gray-50/70 border-gray-200/80"
+      : `bg-white border-gray-200 ${unread ? "border-l-2 border-l-blue-500" : ""}`;
+
   return (
-    <article className={`bg-white border border-gray-200 rounded-xl shadow-sm ${compact ? "p-3.5" : "p-4 sm:p-5"} ${unread ? "border-l-2 border-l-blue-500" : ""}`}>
+    <article className={`border rounded-xl shadow-sm ${compact ? "p-3.5" : "p-4 sm:p-5"} ${cardSurface}`}>
       {/* 收藏入口只保留底部操作栏一处，避免卡片上出现两个收藏按钮 */}
       <div className="flex flex-wrap items-center gap-1.5">
+        {signalLevel === "high" && <Badge tone={signal.tone}>{signal.label}</Badge>}
+        {signalLevel === "low" && <Badge tone={signal.tone}>{signal.label}</Badge>}
         <Badge tone={kind.tone}>{kind.label}</Badge>
+        {item.event.event_type && item.event.event_type !== "unknown" && (
+          <Badge tone="gray">{eventTypeLabel(item.event.event_type)}</Badge>
+        )}
         <Badge tone={impact.tone}>{impact.label}</Badge>
         {item.is_unwatched && <Badge tone="gray">已取消关注</Badge>}
         {unread && <span className="text-[11px] text-blue-600">未读</span>}
@@ -77,8 +104,8 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
         {/* 短标题加粗便于扫读；上游长摘要按正文字重排，避免一整段加粗压过卡片其余信息 */}
         <h3
           className={`group-hover:text-blue-700 transition-colors ${headline.length > 60
-            ? "text-sm sm:text-[15px] font-medium text-gray-900 leading-relaxed"
-            : "text-sm sm:text-base font-semibold text-gray-900 leading-snug"}`}
+            ? `text-sm sm:text-[15px] font-medium leading-relaxed ${signalLevel === "low" ? "text-gray-700" : "text-gray-900"}`
+            : `text-sm sm:text-base font-semibold leading-snug ${signalLevel === "low" ? "text-gray-700" : "text-gray-900"}`}`}
         >
           {headline}
         </h3>
@@ -113,6 +140,25 @@ export function FeedCard({ item, onOpen, onResearch, onToggleSave, researchBusy,
         <Button size="sm" variant="ghost" onClick={() => onToggleSave(item)} disabled={saveBusy}>
           {item.saved_at ? "已收藏" : "收藏"}
         </Button>
+        {(onToggleRead || onDismiss) && (
+          <div className="sm:ml-auto flex items-center gap-1">
+            {onToggleRead && (
+              <Button size="sm" variant="ghost" onClick={() => onToggleRead(item)} disabled={readBusy}>
+                {unread ? "标为已读" : "标为未读"}
+              </Button>
+            )}
+            {onDismiss && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => onDismiss(item)}
+                className="text-gray-500 hover:text-red-600"
+              >
+                忽略
+              </Button>
+            )}
+          </div>
+        )}
       </div>
     </article>
   );

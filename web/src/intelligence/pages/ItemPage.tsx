@@ -5,7 +5,7 @@ import { IntelligenceApiError, intelligenceApi, errorMessage } from "../api";
 import type { EvidenceResponse, FeedItem } from "../types";
 import {
   buildResearchDraft, feedCompaniesLabel, feedHeadline, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
-      eventTimeLabel, eventTypeLabel, participantRoleLabel, sameText, verificationPresentation,
+  eventTimeLabel, eventTypeLabel, participantRoleLabel, sameText, signalLevelPresentation, verificationPresentation,
 } from "../format";
 import { currentPath, notifyUnreadChanged } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
@@ -39,6 +39,8 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
   const [error, setError] = useState<{ message: string; status?: number } | null>(null);
   const [saved, setSaved] = useState(false);
   const [saveBusy, setSaveBusy] = useState(false);
+  const [readBusy, setReadBusy] = useState(false);
+  const [undismissBusy, setUndismissBusy] = useState(false);
   const [readMarked, setReadMarked] = useState(false);
 
   const load = useCallback(async () => {
@@ -50,8 +52,12 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
       setSaved(result.item.saved_at !== null);
       if (result.item.read_at === null && !readMarked) {
         try {
-          await intelligenceApi.markRead(itemId);
+          const marked = await intelligenceApi.markRead(itemId);
           setReadMarked(true);
+          setEvidence((prev) => prev ? {
+            ...prev,
+            item: { ...prev.item, read_at: marked.read_at ?? Date.now() },
+          } : prev);
           notifyUnreadChanged();
         } catch { /* 已读标记失败不影响阅读 */ }
       }
@@ -84,6 +90,41 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
     }
   }, [itemId, saved]);
 
+  const toggleRead = useCallback(async () => {
+    if (!evidence) return;
+    setReadBusy(true);
+    try {
+      if (evidence.item.read_at === null) {
+        const res = await intelligenceApi.markRead(itemId);
+        setEvidence((prev) => prev ? { ...prev, item: { ...prev.item, read_at: res.read_at ?? Date.now() } } : prev);
+      } else {
+        await intelligenceApi.markUnread(itemId);
+        setEvidence((prev) => prev ? { ...prev, item: { ...prev.item, read_at: null } } : prev);
+      }
+      notifyUnreadChanged();
+    } catch (err) {
+      setError({ message: errorMessage(err, "更新已读状态失败") });
+    } finally {
+      setReadBusy(false);
+    }
+  }, [evidence, itemId]);
+
+  const handleUndismiss = useCallback(async () => {
+    setUndismissBusy(true);
+    try {
+      await intelligenceApi.undismissItem(itemId);
+      setEvidence((prev) => prev ? {
+        ...prev,
+        item: { ...prev.item, dismissed_at: null, dismiss_reason: null },
+      } : prev);
+      notifyUnreadChanged();
+    } catch (err) {
+      setError({ message: errorMessage(err, "撤销忽略失败") });
+    } finally {
+      setUndismissBusy(false);
+    }
+  }, [itemId]);
+
   const research = useCallback(async () => {
     if (!evidence) return;
     const item: FeedItem = { ...evidence.item, event: evidence.event };
@@ -105,6 +146,9 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
   const { item, event, target, relation, limitations } = evidence;
   const kind = kindPresentation(item.kind);
   const impact = impactPresentation(item.impact_status);
+  const signalLevel = item.signal_level ?? "normal";
+  const signal = signalLevelPresentation(signalLevel);
+  const isDismissed = item.dismissed_at !== null && item.dismissed_at !== undefined;
   const path = item.paths?.[0];
   // 标题是被截断的摘要时用完整摘要，避免半句话与下文重复
   const headline = feedHeadline(item);
@@ -120,8 +164,11 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
     <div className="max-w-3xl mx-auto px-4 md:px-6 pt-4 pb-24 md:py-6 space-y-5">
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
         <div className="flex flex-wrap items-center gap-1.5">
+          {signalLevel === "high" && <Badge tone={signal.tone}>{signal.label}</Badge>}
+          {signalLevel === "low" && <Badge tone={signal.tone}>{signal.label}</Badge>}
           <Badge tone={kind.tone}>{kind.label}</Badge>
           <Badge tone={impact.tone}>{impact.label}</Badge>
+          {isDismissed && <Badge tone="gray">已忽略</Badge>}
           {item.is_unwatched && <Badge tone="gray">已取消关注</Badge>}
         </div>
         <h2 className="text-base sm:text-lg font-semibold text-gray-900 leading-snug mt-2">{headline}</h2>
@@ -230,6 +277,14 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
       <div className="sticky bottom-16 md:static bg-white border border-gray-200 rounded-xl p-3 shadow-sm flex flex-wrap items-center gap-2">
         <Button variant="primary" loading={researchBusy} onClick={() => void research()} title="生成调查草稿，确认发送后才扣次数">深入调查</Button>
         <Button variant="secondary" loading={saveBusy} onClick={() => void toggleSave()}>{saved ? "已收藏" : "收藏"}</Button>
+        <Button variant="ghost" loading={readBusy} onClick={() => void toggleRead()}>
+          {item.read_at === null ? "标为已读" : "标为未读"}
+        </Button>
+        {isDismissed && (
+          <Button variant="secondary" loading={undismissBusy} onClick={() => void handleUndismiss()}>
+            撤销忽略
+          </Button>
+        )}
         <Button variant="ghost" onClick={() => navigate(withFrom(companyPath(target.id), currentPath()))}>公司档案</Button>
         <span className="text-[11px] text-gray-400 ml-auto">深入调查只预填草稿，确认发送才扣次数</span>
       </div>
