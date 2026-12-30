@@ -10,7 +10,7 @@ import {
 } from "../db/repositories.js";
 import type {
   DismissReason, EntityEventItem, EntityEventsResponse, EventRecord, EvidenceResponse, FeedItem,
-  FeedRelatedItem, FeedResponse, FeedTopic, IntelligenceKind, IntelligenceItemRecord, RelationRecord,
+  FeedRelatedItem, FeedResponse, FeedTopic, IndirectAlertMeta, IntelligenceKind, IntelligenceItemRecord, RelationRecord,
   SignalLevel, SyncStatus,
 } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
@@ -55,6 +55,37 @@ export function reasonForUser(reason: string, canonicalName: string, shownName: 
   return shownName === canonicalName ? reason : reason.split(`「${canonicalName}」`).join(`「${shownName}」`);
 }
 
+/** 解析三段式间接预警元数据并按用户关注显示名替换目标公司名 */
+export function parseAlertMeta(
+  raw: string | null | undefined,
+  canonicalName: string,
+  shownName: string,
+): IndirectAlertMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<IndirectAlertMeta> | null;
+    if (!parsed || typeof parsed !== "object" || parsed.version !== 1) return null;
+    return {
+      version: 1,
+      actor_entity_id: String(parsed.actor_entity_id ?? ""),
+      actor_entity_name: String(parsed.actor_entity_name ?? ""),
+      relation_id: String(parsed.relation_id ?? ""),
+      relation_category: (parsed.relation_category ?? "LEGACY") as IndirectAlertMeta["relation_category"],
+      relation_subtype: String(parsed.relation_subtype ?? ""),
+      relation_direction: parsed.relation_direction === "outgoing" ? "outgoing" : "incoming",
+      evidence_ku_ids: Array.isArray(parsed.evidence_ku_ids)
+        ? parsed.evidence_ku_ids.filter((id): id is string => typeof id === "string")
+        : [],
+      evidence_count: typeof parsed.evidence_count === "number" ? parsed.evidence_count : 0,
+      who_happened: String(parsed.who_happened ?? ""),
+      relation_basis: reasonForUser(String(parsed.relation_basis ?? ""), canonicalName, shownName),
+      impact_limitation: reasonForUser(String(parsed.impact_limitation ?? ""), canonicalName, shownName),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** 优先使用完整事件记录（含原文证据句与时间精度）；缺失时回落到联表字段 */
 function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: EventRecord | null): FeedItem {
   const event: FeedItem["event"] = eventRecord ?? {
@@ -75,6 +106,9 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     confidence: null,
     participants: [],
   };
+  const alertMeta = row.kind === "indirect"
+    ? parseAlertMeta(row.alert_meta, row.target_canonical_name, row.target_entity_name)
+    : null;
   return {
     id: row.id,
     target_entity_id: row.target_entity_id,
@@ -92,6 +126,7 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     dismissed_at: row.dismissed_at ?? null,
     dismiss_reason: (row.dismiss_reason as DismissReason | null) ?? null,
     is_unwatched: row.is_unwatched === 1,
+    ...(alertMeta ? { alert_meta: alertMeta } : {}),
     paths,
     event,
   };
@@ -245,12 +280,17 @@ function attachRelated(item: FeedItem, rows: FeedItemRow[]): FeedItem {
  * 摘要等长时依次按事件时间最新、首次发现最新、KU ID 决胜：item ID 是随机 UUID，用它决胜会让同一事件每次加载显示不同标题
  */
 function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][]): FeedItem[] {
-  const representatives = groups.map((rows) => [...rows].sort(
-    (a, b) => b.summary.length - a.summary.length
-      || b.sort_at - a.sort_at
-      || b.first_seen_at - a.first_seen_at
-      || (a.ku_id < b.ku_id ? -1 : 1),
-  )[0]);
+  const representatives = groups.map((rows) => {
+    // 同一 cluster 同时存在 direct 与 indirect 时，由 direct 覆盖呈现，压制重复间接预警
+    const directRows = rows.filter((r) => r.kind === "direct");
+    const pool = directRows.length > 0 ? directRows : rows;
+    return [...pool].sort(
+      (a, b) => b.summary.length - a.summary.length
+        || b.sort_at - a.sort_at
+        || b.first_seen_at - a.first_seen_at
+        || (a.ku_id < b.ku_id ? -1 : 1),
+    )[0];
+  });
   return attachParticipants(db, representatives).map((item, index) => {
     const rows = groups[index];
     const readTimes = rows.flatMap((row) => (row.read_at === null ? [] : [row.read_at]));
@@ -545,6 +585,7 @@ export function itemRecordFromFeed(item: FeedItem): IntelligenceItemRecord {
     dismissed_at: item.dismissed_at,
     dismiss_reason: item.dismiss_reason,
     is_unwatched: item.is_unwatched,
+    ...(item.alert_meta ? { alert_meta: item.alert_meta } : {}),
     paths: item.paths,
   };
 }

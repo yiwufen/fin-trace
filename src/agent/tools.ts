@@ -7,6 +7,12 @@ import type { McpToolName } from "./state.js";
 
 export const MCP_TOOL_NAMES = ["lookup", "trace", "timeline", "expand", "scan"] as const;
 
+export const EDGE_ROLES = ["subject", "object"] as const;
+export type EdgeRole = (typeof EDGE_ROLES)[number];
+
+export const EDGE_SCOPES = ["corporate", "environment"] as const;
+export type EdgeScope = (typeof EDGE_SCOPES)[number];
+
 export function isMcpTool(name: string): name is McpToolName {
   return (MCP_TOOL_NAMES as readonly string[]).includes(name);
 }
@@ -19,6 +25,8 @@ export interface LookupInput {
   time_range?: string;
   top_k?: number;
   event_types?: string[];
+  edge_role?: EdgeRole[];
+  edge_scope?: EdgeScope[];
 }
 
 export interface TraceInput {
@@ -27,6 +35,8 @@ export interface TraceInput {
   hops?: number;
   time_range?: string;
   event_types?: string[];
+  edge_role?: EdgeRole[];
+  edge_scope?: EdgeScope[];
 }
 
 export interface TimelineInput {
@@ -34,6 +44,8 @@ export interface TimelineInput {
   time_range?: string;
   top_k?: number;
   event_types?: string[];
+  edge_role?: EdgeRole[];
+  edge_scope?: EdgeScope[];
 }
 
 export interface ExpandInput {
@@ -45,6 +57,8 @@ export interface ScanInput {
   intent?: "EVENT_ANALYSIS" | "TOPIC_RESEARCH";
   event_types?: string[];
   time_range?: string;
+  edge_role?: EdgeRole[];
+  edge_scope?: EdgeScope[];
 }
 
 export type ToolInput =
@@ -62,6 +76,8 @@ export interface McpSearchParams {
   hops?: number;
   target_entity?: string;
   event_types?: string[];
+  edge_role?: EdgeRole[];
+  edge_scope?: EdgeScope[];
   time_range?: string;
   top_k?: number;
 }
@@ -112,10 +128,45 @@ export function validateTimeRange(timeRange: string | undefined): string | null 
   return null;
 }
 
+const EDGE_ROLE_SET = new Set<string>(EDGE_ROLES);
+const EDGE_SCOPE_SET = new Set<string>(EDGE_SCOPES);
+
+function validateEnumArray(
+  fieldName: string,
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  allowedList: readonly string[],
+): string | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value)) {
+    return `${fieldName} 必须为数组，允许值: ${allowedList.join(", ")}`;
+  }
+  for (const item of value) {
+    if (typeof item !== "string" || !allowed.has(item)) {
+      return `${fieldName} 包含非法值 '${String(item)}'，允许值: ${allowedList.join(", ")}`;
+    }
+  }
+  return null;
+}
+
+function normalizeEdgeArray<T extends string>(value: readonly T[] | undefined): T[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  return [...new Set(value)];
+}
+
 // 工具级参数校验入口 —— 映射层收口，非法参数不发网络请求
 export function validateToolArgs(toolName: McpToolName, args: ToolInput): string | null {
   const timeRange = (args as { time_range?: string }).time_range;
-  return validateTimeRange(timeRange);
+  const timeErr = validateTimeRange(timeRange);
+  if (timeErr) return timeErr;
+  if (toolName !== "expand") {
+    const record = args as { edge_role?: unknown; edge_scope?: unknown };
+    const roleErr = validateEnumArray("edge_role", record.edge_role, EDGE_ROLE_SET, EDGE_ROLES);
+    if (roleErr) return roleErr;
+    const scopeErr = validateEnumArray("edge_scope", record.edge_scope, EDGE_SCOPE_SET, EDGE_SCOPES);
+    if (scopeErr) return scopeErr;
+  }
+  return null;
 }
 
 // ─── 工具定义（供 LLM 系统提示参考）───
@@ -167,6 +218,16 @@ event_types 过滤指引: 首轮摸底/陌生实体不要过滤（先看全貌�
           items: { type: "string" },
           description: "可选事件类型过滤（定向子目标用），取值同 scan 工具的 32 类闭集，也接受中文别名",
         },
+        edge_role: {
+          type: "array",
+          items: { type: "string", enum: ["subject", "object"] },
+          description: "可选边角色剪枝：subject=仅实体作为事件主体，object=仅被动涉及；热点实体降噪推荐 ['subject']",
+        },
+        edge_scope: {
+          type: "array",
+          items: { type: "string", enum: ["corporate", "environment"] },
+          description: "可选边范围剪枝：corporate=仅企业/人物直接关联边，environment=宏观环境/行业泛边；深挖推荐 ['corporate']",
+        },
         time_range: {
           type: "string",
           description: "可选，格式 '2024-01-01:2024-12-31'（双端必填，不支持开放区间）",
@@ -217,6 +278,16 @@ event_types 过滤指引: 首轮摸底/陌生实体不要过滤（先看全貌�
           items: { type: "string" },
           description: "可选事件类型过滤（只追某类事件关联时用），取值同 scan 工具的 32 类闭集",
         },
+        edge_role: {
+          type: "array",
+          items: { type: "string", enum: ["subject", "object"] },
+          description: "可选边角色剪枝（subject/object）",
+        },
+        edge_scope: {
+          type: "array",
+          items: { type: "string", enum: ["corporate", "environment"] },
+          description: "可选边范围剪枝（corporate/environment），路径噪音大时推荐 ['corporate']",
+        },
         time_range: {
           type: "string",
           description: "可选，格式 '2024-01-01:2024-12-31'（双端必填，不支持开放区间）",
@@ -254,6 +325,16 @@ event_types 过滤指引: 首轮摸底/陌生实体不要过滤（先看全貌�
           type: "array",
           items: { type: "string" },
           description: "可选事件类型过滤（只看某类事件脉络时用），取值同 scan 工具的 32 类闭集",
+        },
+        edge_role: {
+          type: "array",
+          items: { type: "string", enum: ["subject", "object"] },
+          description: "可选边角色剪枝（subject/object）",
+        },
+        edge_scope: {
+          type: "array",
+          items: { type: "string", enum: ["corporate", "environment"] },
+          description: "可选边范围剪枝（corporate/environment）",
         },
       },
       required: ["entity"],
@@ -331,6 +412,16 @@ event_types 过滤指引: 首轮摸底/陌生实体不要过滤（先看全貌�
           description:
             "事件类型过滤，canonical 值如 ['sanction', 'debt_default']，也接受中文别名（服务端归一化）",
         },
+        edge_role: {
+          type: "array",
+          items: { type: "string", enum: ["subject", "object"] },
+          description: "可选边角色剪枝（subject/object）",
+        },
+        edge_scope: {
+          type: "array",
+          items: { type: "string", enum: ["corporate", "environment"] },
+          description: "可选边范围剪枝（corporate/environment）",
+        },
         time_range: {
           type: "string",
           description: "可选，格式 '2024-01-01:2024-12-31'（双端必填，不支持开放区间）",
@@ -347,6 +438,8 @@ export function mapToMcpCall(toolName: McpToolName, args: ToolInput): McpCall {
   switch (toolName) {
     case "lookup": {
       const a = args as LookupInput;
+      const edgeRole = normalizeEdgeArray(a.edge_role);
+      const edgeScope = normalizeEdgeArray(a.edge_scope);
       return {
         method: "search_knowledge",
         params: {
@@ -356,11 +449,15 @@ export function mapToMcpCall(toolName: McpToolName, args: ToolInput): McpCall {
           time_range: a.time_range,
           top_k: a.top_k,
           event_types: a.event_types,
+          ...(edgeRole ? { edge_role: edgeRole } : {}),
+          ...(edgeScope ? { edge_scope: edgeScope } : {}),
         },
       };
     }
     case "trace": {
       const a = args as TraceInput;
+      const edgeRole = normalizeEdgeArray(a.edge_role);
+      const edgeScope = normalizeEdgeArray(a.edge_scope);
       return {
         method: "search_knowledge",
         params: {
@@ -370,11 +467,15 @@ export function mapToMcpCall(toolName: McpToolName, args: ToolInput): McpCall {
           hops: 2,
           time_range: a.time_range,
           event_types: a.event_types,
+          ...(edgeRole ? { edge_role: edgeRole } : {}),
+          ...(edgeScope ? { edge_scope: edgeScope } : {}),
         },
       };
     }
     case "timeline": {
       const a = args as TimelineInput;
+      const edgeRole = normalizeEdgeArray(a.edge_role);
+      const edgeScope = normalizeEdgeArray(a.edge_scope);
       return {
         method: "search_knowledge",
         params: {
@@ -383,6 +484,8 @@ export function mapToMcpCall(toolName: McpToolName, args: ToolInput): McpCall {
           time_range: a.time_range,
           top_k: a.top_k,
           event_types: a.event_types,
+          ...(edgeRole ? { edge_role: edgeRole } : {}),
+          ...(edgeScope ? { edge_scope: edgeScope } : {}),
         },
       };
     }
@@ -396,6 +499,8 @@ export function mapToMcpCall(toolName: McpToolName, args: ToolInput): McpCall {
     case "scan": {
       const a = args as ScanInput;
       const intent = a.intent ?? "EVENT_ANALYSIS";
+      const edgeRole = normalizeEdgeArray(a.edge_role);
+      const edgeScope = normalizeEdgeArray(a.edge_scope);
       return {
         method: "search_knowledge",
         params: {
@@ -404,6 +509,8 @@ export function mapToMcpCall(toolName: McpToolName, args: ToolInput): McpCall {
           // event_types 语义只属于 EVENT_ANALYSIS；TOPIC_RESEARCH 是主题召回，不叠加类型过滤
           event_types: intent === "EVENT_ANALYSIS" ? a.event_types : undefined,
           time_range: a.time_range,
+          ...(edgeRole ? { edge_role: edgeRole } : {}),
+          ...(edgeScope ? { edge_scope: edgeScope } : {}),
         },
       };
     }

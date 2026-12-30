@@ -131,6 +131,22 @@ export type ImpactStatus = "unknown" | "potential" | "confirmed";
 export type SignalLevel = "high" | "normal" | "low";
 export type FeedTopic = "risk" | "capital" | "earnings" | "business" | "personnel";
 export type DismissReason = "pan_mention" | "not_interested" | "wrong_entity";
+export type RelationCategory = "OWNERSHIP" | "GOVERNANCE" | "COMMERCIAL" | "RISK";
+
+export interface IndirectAlertMeta {
+  version: 1;
+  actor_entity_id: string;
+  actor_entity_name: string;
+  relation_id: string;
+  relation_category: RelationCategory | "LEGACY";
+  relation_subtype: string;
+  relation_direction: "outgoing" | "incoming";
+  evidence_ku_ids: string[];
+  evidence_count: number;
+  who_happened: string;
+  relation_basis: string;
+  impact_limitation: string;
+}
 
 export interface IntelligencePathRecord {
   relation_id: string | null;
@@ -161,6 +177,8 @@ export interface FeedItem {
   dismiss_reason?: DismissReason | null;
   /** 所属公司已被本人取消关注（仅可能出现在收藏与证据详情中） */
   is_unwatched: boolean;
+  /** 间接关联预警三段式结构化元数据 */
+  alert_meta?: IndirectAlertMeta | null;
   paths: IntelligencePathRecord[];
   event: EventRecord;
   /** 这张卡片涉及的全部关注公司（含代表条目的公司）；只有一家时省略 */
@@ -208,6 +226,14 @@ export interface RelationRecord {
   to_id: string;
   to_name: string;
   type: string;
+  relation_category?: RelationCategory | null;
+  subtype?: string;
+  source?: "neo4j_sync" | "inferred_local";
+  confidence?: number | null;
+  evidence_count?: number;
+  first_seen?: string | null;
+  last_seen?: string | null;
+  watch_enabled?: boolean;
   verification_status: RelationVerification;
   valid_from: string | null;
   valid_to: string | null;
@@ -320,6 +346,7 @@ export interface DigestEntry {
   read_at: number | null;
   related_count: number;
   quiet_deferred?: boolean;
+  alert_meta?: IndirectAlertMeta | null;
   quote: DigestQuoteSnapshot | null;
 }
 
@@ -423,4 +450,42 @@ export interface TestNotificationResponse {
   ok: boolean;
   error?: string;
   delivery: DeliveryLogItem;
+}
+
+// ─── #69 批量粘贴导入自选股 ───
+
+export type BatchResolveStatus = "matched" | "already_watched" | "ambiguous" | "not_found";
+
+export interface BatchResolveItem {
+  raw: string;
+  normalized_code?: string | null;
+  status: BatchResolveStatus;
+  matched_entity?: EntityCandidate | null;
+  candidates?: EntityCandidate[];
+  reason?: string;
+}
+
+export interface BatchResolveResponse {
+  total_parsed: number;
+  duplicate_count: number;
+  truncated_count: number;
+  invalid_inputs: string[];
+  remaining_quota: number;
+  items: BatchResolveItem[];
+}
+
+export interface BatchAddFailure {
+  entity_id: string;
+  code: string;
+  error: string;
+}
+
+export interface BatchAddResponse {
+  ok: true;
+  added: WatchlistEntry[];
+  already_watched: string[];
+  failed: BatchAddFailure[];
+  count: number;
+  limit: number;
+  remaining: number;
 }

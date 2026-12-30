@@ -4,12 +4,14 @@
 import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  cancelPendingJobs, cancelPendingJobsOfType, claimJob, completeJob, ensureJob, failJobWithBackoff, getSyncState,
-  listWatchPreferences, pullPendingJobForward, renewLease,
+  cancelPendingJobs, cancelPendingJobsOfType, claimJob, completeJob, ensureJob, failJobWithBackoff,
+  getEntity, getEntityByKgId, getSyncState, listWatchPreferences, pullPendingJobForward, renewLease,
 } from "../db/repositories.js";
-import type { WatchSettings } from "../types.js";
+import type { EntityRecord, WatchSettings } from "../types.js";
 import { needsDirectSync, needsRelationSync } from "../services/watchlist.js";
+import { syncWatchedBatchViaFeed } from "../services/event-sync.js";
 import { KgBudget } from "../kg/gateway.js";
+import { IntelligenceSyncClient, type SyncApiClientLike } from "../kg/sync-client.js";
 import type { IntelligenceConfig } from "../config.js";
 import { runSyncJob, type JobExecutionResult } from "./sync-job.js";
 import { listUsers } from "../../user-store.js";
@@ -19,6 +21,8 @@ const log = createLogger("intelligence-scheduler");
 
 /** 对账间隔：运行中禁用或启用账号后，最多这么久内停止或恢复为其调度 */
 const RECONCILE_INTERVAL_MS = 10 * 60_000;
+/** 批量增量 /events/feed 拉取间隔 */
+const BATCH_FEED_INTERVAL_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 6 * 3_600_000;
 
 /**
@@ -49,6 +53,8 @@ export interface SchedulerDeps {
   listActiveUserIds?: () => Set<string>;
   /** 同步产出新情报条目后的实时推送钩子 */
   onItemsCreated?: (itemIds: string[], meta: { isInitial: boolean }) => void;
+  /** 共享确定性同步客户端（复用熔断冷却状态） */
+  syncClient?: SyncApiClientLike | null;
 }
 
 export class IntelligenceScheduler {
@@ -59,7 +65,9 @@ export class IntelligenceScheduler {
   private budget: KgBudget;
   private listActiveUserIds: () => Set<string>;
   private onItemsCreated?: (itemIds: string[], meta: { isInitial: boolean }) => void;
+  private syncClient: SyncApiClientLike;
   private lastReconcileAt = 0;
+  private lastBatchFeedAt = 0;
   readonly workerId = `worker_${randomUUID()}`;
 
   constructor(
@@ -71,6 +79,7 @@ export class IntelligenceScheduler {
     this.listActiveUserIds = deps.listActiveUserIds
       ?? (() => new Set(listUsers().filter((u) => !u.disabled).map((u) => u.id)));
     this.onItemsCreated = deps.onItemsCreated;
+    this.syncClient = deps.syncClient ?? IntelligenceSyncClient.fromConfig(config);
   }
 
   start(): void {
@@ -159,6 +168,15 @@ export class IntelligenceScheduler {
           log.warn({ err: err instanceof Error ? err.message : String(err) }, "任务对账失败");
         }
       }
+      // 确定性批量增量通道：Sync API 可用时按周期一次性拉取已初始化关注公司的新增事件
+      if (this.syncClient.isAvailable(now) && now - this.lastBatchFeedAt >= BATCH_FEED_INTERVAL_MS) {
+        this.lastBatchFeedAt = now;
+        try {
+          await this.runBatchFeedSync(now);
+        } catch (err) {
+          log.warn({ err: err instanceof Error ? err.message : String(err) }, "批量增量同步异常");
+        }
+      }
       const slots = Math.max(1, this.config.scheduler.concurrency);
       const jobs = [];
       for (let i = 0; i < slots; i += 1) {
@@ -185,7 +203,10 @@ export class IntelligenceScheduler {
     renewal.unref();
     const task = (async () => {
       try {
-        const result = await runSyncJob(this.db, job, this.config, this.budget, startedAt);
+        const result = await runSyncJob(this.db, job, this.config, this.budget, startedAt, {
+          syncClient: this.syncClient,
+          activeUserIds: this.listActiveUserIds(),
+        });
         scheduleAfterSyncResult(this.db, job, result, this.config, Date.now());
         if (result.createdItemIds && result.createdItemIds.length > 0 && this.onItemsCreated) {
           try {
@@ -221,5 +242,43 @@ export class IntelligenceScheduler {
 
   renew(jobId: string): void {
     renewLease(this.db, jobId, Date.now() + this.config.scheduler.lease_ms);
+  }
+
+  private async runBatchFeedSync(now: number): Promise<void> {
+    const activeUsers = this.listActiveUserIds();
+    const activePrefs = new Map<string, WatchSettings[]>();
+    for (const row of listWatchPreferences(this.db)) {
+      if (!activeUsers.has(row.user_id)) continue;
+      const prefs = activePrefs.get(row.entity_id) ?? [];
+      prefs.push(row.settings);
+      activePrefs.set(row.entity_id, prefs);
+    }
+
+    const readyEntities: EntityRecord[] = [];
+    for (const [entityId, prefs] of activePrefs) {
+      if (!needsDirectSync(prefs, this.config)) continue;
+      const state = getSyncState(this.db, entityId);
+      if (!state?.last_success_at) continue;
+      const entity = getEntity(this.db, entityId);
+      if (entity?.kg_entity_id) readyEntities.push(entity);
+    }
+    if (readyEntities.length === 0) return;
+
+    const res = await syncWatchedBatchViaFeed(
+      { db: this.db, config: this.config, syncClient: this.syncClient, now: () => now },
+      readyEntities,
+      now,
+    );
+    if (res.createdItemIds.length > 0 && this.onItemsCreated) {
+      try {
+        this.onItemsCreated(res.createdItemIds, { isInitial: false });
+      } catch (notifyErr) {
+        log.warn({ err: notifyErr instanceof Error ? notifyErr.message : String(notifyErr) }, "批量同步实时推送入队异常");
+      }
+    }
+    for (const unknownKgId of res.unknownEntityIds) {
+      const ent = getEntityByKgId(this.db, unknownKgId);
+      if (ent) ensureJob(this.db, ent.id, "direct", now, now);
+    }
   }
 }

@@ -81,11 +81,15 @@ export function FeedCard({
   // 上游没有独立标题，长摘要的标题会被截断：此时直接显示完整摘要，不再重复一遍
   const headline = feedHeadline(item);
 
-  const cardSurface = signalLevel === "high"
-    ? "bg-gradient-to-r from-red-50/40 to-white border-gray-200 border-l-[3px] border-l-red-500"
-    : signalLevel === "low"
-      ? "bg-gray-50/70 border-gray-200/80"
-      : `bg-white border-gray-200 ${unread ? "border-l-2 border-l-blue-500" : ""}`;
+  const cardSurface = item.kind === "indirect"
+    ? signalLevel === "high"
+      ? "bg-gradient-to-r from-amber-50/50 to-white border-gray-200 border-l-[3px] border-l-amber-500"
+      : "bg-gradient-to-r from-violet-50/40 to-white border-gray-200 border-l-[3px] border-l-violet-500"
+    : signalLevel === "high"
+      ? "bg-gradient-to-r from-red-50/40 to-white border-gray-200 border-l-[3px] border-l-red-500"
+      : signalLevel === "low"
+        ? "bg-gray-50/70 border-gray-200/80"
+        : `bg-white border-gray-200 ${unread ? "border-l-2 border-l-blue-500" : ""}`;
 
   return (
     <article className={`border rounded-xl shadow-sm ${compact ? "p-3.5" : "p-4 sm:p-5"} ${cardSurface}`}>
@@ -115,11 +119,30 @@ export function FeedCard({
       <p className="text-xs text-gray-500 mt-1.5">
         关注公司 <button type="button" onClick={() => onOpen(item.id)} className="font-medium text-gray-700 hover:text-blue-700">{feedCompaniesLabel(item)}</button>
       </p>
-      {!compact && !sameText(item.summary, headline) && <p className="text-sm text-gray-700 mt-2 leading-relaxed">{item.summary}</p>}
-      <p className="text-xs text-gray-500 mt-2 leading-relaxed">
-        <span className="text-gray-400">关联依据：</span>
-        {item.relevance_reason}
-      </p>
+      {item.kind === "indirect" && item.alert_meta ? (
+        <div className="mt-2.5 rounded-lg bg-violet-50/60 border border-violet-100 px-3 py-2.5 space-y-1.5 text-xs leading-relaxed">
+          <p className="text-gray-800">
+            <span className="font-semibold text-violet-900">谁出事了：</span>
+            {item.alert_meta.who_happened}
+          </p>
+          <p className="text-gray-700">
+            <span className="font-semibold text-violet-900">关联依据：</span>
+            {item.alert_meta.relation_basis}
+          </p>
+          <p className="text-gray-500">
+            <span className="font-semibold text-gray-600">影响局限：</span>
+            {item.alert_meta.impact_limitation}
+          </p>
+        </div>
+      ) : (
+        <>
+          {!compact && !sameText(item.summary, headline) && <p className="text-sm text-gray-700 mt-2 leading-relaxed">{item.summary}</p>}
+          <p className="text-xs text-gray-500 mt-2 leading-relaxed">
+            <span className="text-gray-400">关联依据：</span>
+            {item.relevance_reason}
+          </p>
+        </>
+      )}
       {path && (
         <p className="text-xs text-gray-400 mt-1">
           路径 {path.from_entity_name} → [{relationTypeLabel(path.relation_type)} · {verificationPresentation(path.verification_status).label}] → {path.to_entity_name}

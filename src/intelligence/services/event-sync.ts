@@ -1,16 +1,17 @@
-// 事件同步 — 按公司复用查询、按 KU 幂等写入、重复窗口不重复提醒
+// 事件同步 — 优先走确定性 Sync API (/api/sync/v1/*) 页级游标断点续传，不可用时安全降级回旧 MCP 链路
 // 普通同步不调用 LLM 或完整 Agent；只有用户主动调查才进入原计次流程
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  getSyncState, listEventsForEntity, listNewEventIdsForEntity,
-  lowerWatchBaselinesToSyncStart, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncState,
-  listWatchPreferences, nowIso, type ItemUpsert,
+  countEventsForEntity, deleteSyncCursor, getSyncCursor, getSyncState, listEventsForEntity,
+  listNewEventIdsForEntity, lowerWatchBaselinesToSyncStart, upsertEvent, upsertEventParticipant,
+  upsertIntelligenceItem, upsertSyncCursor, upsertSyncState, listWatchPreferences, type ItemUpsert,
 } from "../db/repositories.js";
 import { recomputeSignalLevelsForEvent } from "./signal.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
-import { normalizeKgPayload, type NormalizedUnit } from "../kg/normalize.js";
+import { normalizeKgPayload, normalizeSyncEventItem, type NormalizedUnit } from "../kg/normalize.js";
 import { participantMatchesEntity, resolveParticipant } from "../kg/entity-resolver.js";
+import { SyncClientError, type SyncApiClientLike } from "../kg/sync-client.js";
 import type { EntityRecord, SyncStatusKind } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 import { needsDirectSync } from "./watchlist.js";
@@ -20,18 +21,15 @@ const WEEK_MS = 7 * DAY_MS;
 const MAX_SPLIT_DEPTH = 12;
 /** 首次同步按公司档案补齐情报时最多处理的事件数 */
 const BACKFILL_LIMIT = 1000;
-/**
- * 连续多少个窗口查询失败后停止本批。按天窗口后单次同步有 31 次调用，一天瞬时失败不该丢掉整个区间；
- * 连续失败视为 KG 不可用，停止以免每次失败都等满 request_timeout_ms
- */
 const MAX_CONSECUTIVE_WINDOW_FAILURES = 3;
-/** 本批次查询额度用完时的说明；会显示在情报流与关注页，不写内部术语 */
 const BUDGET_LIMITATION = "还有部分日期的事件没查完，稍后自动继续补查";
+const FEED_BATCH_LIMIT = 100;
 
 export interface SyncDeps {
   db: IntelligenceDatabase;
   gateway: KgGatewayLike;
   config: IntelligenceConfig;
+  syncClient?: SyncApiClientLike | null;
   now?: () => number;
 }
 
@@ -73,11 +71,6 @@ function detectTruncation(data: unknown, count: number): boolean {
   return false;
 }
 
-/**
- * 按日历日（UTC）对齐切窗，双端日期都包含，窗口之间连续且不重叠。
- * 线上实测 timeline 对多日区间的召回随区间变长明显下降（贵州茅台 30 天整段 3 条，按天合计 22 条），
- * 默认每天一个窗口；window_days 可配，仅用于 KG 行为变化时调整。
- */
 function buildWindows(startMs: number, endMs: number, windowDays: number): Window[] {
   const days = Math.max(1, Math.floor(windowDays));
   const windows: Window[] = [];
@@ -99,7 +92,6 @@ class SyncAbort extends Error {}
 interface FetchState {
   calls: number;
   truncated: boolean;
-  /** 本批次查询额度用完时，第一段没查到的区间的起始时间；覆盖边界停在它前一天，下一次同步从这里接着查 */
   pendingFromMs: number | null;
   limitations: Set<string>;
   gateway: KgGatewayLike;
@@ -163,7 +155,7 @@ async function fetchWindow(
   return units;
 }
 
-function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], now: number): number {
+export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], now: number): number {
   let newEvents = 0;
   const resolveCache = new Map<string, EntityRecord | null>();
   for (const unit of units) {
@@ -223,11 +215,6 @@ function directItem(
   };
 }
 
-/**
- * 按配置的事件类型允许列表过滤情报流；null 表示不过滤。事件本身仍已写入公司档案。
- * backfill 为 true 时再按公司档案里已归属的事件补齐情报：实体可能晚于事件入库
- * （别的公司同步先带来了提到本公司的事件），这些已缓存事件不一定出现在本次查询结果里。
- */
 function createDirectItems(
   db: IntelligenceDatabase, entity: EntityRecord, units: NormalizedUnit[], now: number,
   feedEventTypes: string[] | null, options: { backfill?: boolean } = {},
@@ -236,7 +223,8 @@ function createDirectItems(
   const createdIds: string[] = [];
   for (const unit of units) {
     if (allowed && !allowed.has(unit.event_type)) continue;
-    const matched = unit.participants.some((p) => participantMatchesEntity(db, p, entity));
+    const matched = unit.participants.some((p) => participantMatchesEntity(db, p, entity))
+      || (!!entity.kg_entity_id && Array.isArray(unit.entity_ids) && unit.entity_ids.includes(entity.kg_entity_id));
     if (!matched) continue;
     const res = upsertIntelligenceItem(db, directItem(entity, unit.ku_id, unit.summary, unit.description), now);
     if (res.created) createdIds.push(res.id);
@@ -255,7 +243,188 @@ function previousCoverageFrom(state: { coverage_from: string | null } | null, st
   return state.coverage_from < start ? state.coverage_from : start;
 }
 
-/** 直接事件同步。返回结果不抛异常；失败时保留旧数据并记录限制 */
+/**
+ * 确定性 Sync API 单实体同步（页级事务 + 游标断点续传）。
+ * 返回 null 表示应安全降级回旧 MCP timeline 链路（路由缺失 404/405/501 或单实体 ENTITY_NOT_FOUND）。
+ */
+async function syncDirectViaSyncApi(
+  deps: SyncDeps,
+  entity: EntityRecord,
+  options: {
+    now: number;
+    isInitial: boolean;
+    createDirectItems: boolean;
+    previous: ReturnType<typeof getSyncState>;
+  },
+): Promise<SyncOutcome | null> {
+  const syncClient = deps.syncClient;
+  if (!syncClient || !entity.kg_entity_id || !syncClient.isAvailable(options.now)) return null;
+
+  const { now, isInitial, previous } = options;
+  const config = deps.config;
+  const scopeKey = `entity:${entity.id}`;
+  const endpoint = `/entities/${entity.kg_entity_id}/events`;
+  const lookbackDays = isInitial ? config.sync.initial_lookback_days : config.sync.lookback_days;
+  const sinceIso = new Date(now - lookbackDays * DAY_MS).toISOString();
+  const pageLimit = config.sync.sync_api_page_limit;
+  const maxPages = config.sync.sync_api_max_pages;
+
+  let cursor = getSyncCursor(deps.db, scopeKey)?.cursor ?? null;
+  let cursorResetRetried = false;
+  let calls = 0;
+  let totalNewEvents = 0;
+  let totalUnits = 0;
+  const createdItemIds: string[] = [];
+  const limitations = new Set<string>();
+  let hasMoreRemaining = false;
+  let failed = false;
+  let errorMessage: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    try {
+      calls += 1;
+      const page = await syncClient.getEntityEvents(entity.kg_entity_id, {
+        ...(cursor ? { cursor } : { since: sinceIso }),
+        limit: pageLimit,
+        include_superseded: false,
+      });
+
+      const units: NormalizedUnit[] = [];
+      for (const rawItem of page.items) {
+        const unit = normalizeSyncEventItem(rawItem);
+        if (!unit) continue;
+        if (unit.status === "superseded") continue;
+        units.push(unit);
+      }
+
+      const lastIngestedAt = units.length > 0 ? units[units.length - 1].ingested_at ?? null : null;
+      const nextSyncCursor = page.sync_cursor ?? page.next_cursor ?? cursor;
+
+      // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传
+      deps.db.transaction(() => {
+        totalNewEvents += persistUnits(deps.db, units, now);
+        if (options.createDirectItems) {
+          const ids = createDirectItems(
+            deps.db,
+            entity,
+            units,
+            now,
+            config.sync.feed_event_types,
+            { backfill: isInitial && pageIndex === 0 },
+          );
+          createdItemIds.push(...ids);
+        }
+        upsertSyncCursor(deps.db, {
+          scope_key: scopeKey,
+          endpoint,
+          cursor: nextSyncCursor,
+          corpus_version: page.corpus_version ?? null,
+          last_ingested_at: lastIngestedAt,
+        }, now);
+      });
+
+      totalUnits += units.length;
+
+      if (page.has_more && page.next_cursor) {
+        cursor = page.next_cursor;
+        if (pageIndex === maxPages - 1) {
+          hasMoreRemaining = true;
+          limitations.add(BUDGET_LIMITATION);
+        }
+      } else {
+        hasMoreRemaining = false;
+        break;
+      }
+    } catch (err) {
+      if (err instanceof SyncClientError) {
+        // 游标过期/损坏：清除游标并以 since 无游标重试 1 次自愈
+        if (err.code === "INVALID_CURSOR" && !cursorResetRetried) {
+          cursorResetRetried = true;
+          deleteSyncCursor(deps.db, scopeKey);
+          cursor = null;
+          pageIndex -= 1;
+          continue;
+        }
+        // 路由缺失（全局冷却）或单实体上游不存在 → 仅当尚未落库任何页时降级回旧 MCP 链路
+        if ((err.isRouteMissing || err.code === "ENTITY_NOT_FOUND") && totalUnits === 0 && pageIndex === 0) {
+          return null;
+        }
+        // 鉴权错误或瞬态过载（429/503/超时）：绝不切 31 次旧 MCP 压垮上游，保留已落库页游标走任务退避
+        failed = true;
+        errorMessage = err.message;
+        if (err.code === "UNAUTHORIZED" || err.code === "FORBIDDEN") {
+          limitations.add("同步鉴权失败，请检查知识图谱密钥配置");
+        } else {
+          limitations.add("同步服务暂时繁忙，已完成页已保存，稍后自动断点续传");
+        }
+        break;
+      }
+      failed = true;
+      errorMessage = err instanceof Error ? err.message : String(err);
+      limitations.add("同步服务暂时异常，稍后自动重试");
+      break;
+    }
+  }
+
+  // 首次同步且本轮没有返回事件时，仍按公司档案中已有缓存事件补齐情报
+  if (options.createDirectItems && isInitial && totalUnits === 0 && !failed) {
+    const ids = createDirectItems(deps.db, entity, [], now, config.sync.feed_event_types, { backfill: true });
+    createdItemIds.push(...ids);
+  }
+
+  const existingEventCount = countEventsForEntity(deps.db, entity.id);
+  const status: SyncStatusKind = failed
+    ? totalUnits > 0 ? "partial" : "failed"
+    : hasMoreRemaining
+      ? "partial"
+      : (totalUnits === 0 && existingEventCount === 0) ? "empty" : "ready";
+
+  const coverageTo = failed
+    ? previous?.coverage_to ?? null
+    : dateStr(now);
+  const coverageFrom = failed
+    ? previous?.coverage_from ?? null
+    : previousCoverageFrom(previous, dateStr(now - lookbackDays * DAY_MS));
+
+  const nextRunAt = failed || hasMoreRemaining
+    ? now + config.scheduler.backoff_base_ms
+    : now + config.sync.direct_interval_hours * 3_600_000;
+
+  upsertSyncState(deps.db, {
+    entity_id: entity.id,
+    status,
+    last_attempt_at: now,
+    last_success_at: failed ? previous?.last_success_at ?? null : now,
+    coverage_from: coverageFrom,
+    coverage_to: coverageTo,
+    limits: [...limitations],
+    next_run_at: nextRunAt,
+    message: failed
+      ? totalUnits > 0 ? "同步中断，已保存部分进展，稍后自动续传" : "更新失败，保留上次数据"
+      : hasMoreRemaining
+        ? "还有部分事件待拉取，稍后自动断点续传"
+        : status === "empty"
+          ? "当前查询范围暂无新增记录"
+          : "已更新到最新覆盖区间",
+  }, now);
+
+  lowerWatchBaselinesToSyncStart(deps.db, entity.id, now);
+
+  return {
+    status,
+    newEvents: totalNewEvents,
+    newItems: createdItemIds.length,
+    createdItemIds,
+    isInitial,
+    calls,
+    truncated: hasMoreRemaining,
+    limitations: [...limitations],
+    error: errorMessage,
+    nextRunAt,
+  };
+}
+
+/** 直接事件同步。优先使用 Sync API，不可用时安全降级回旧 MCP 链路；不抛异常 */
 export async function syncDirectEntity(
   deps: SyncDeps,
   entity: EntityRecord,
@@ -263,7 +432,6 @@ export async function syncDirectEntity(
 ): Promise<SyncOutcome> {
   const now = deps.now?.() ?? Date.now();
   const config = deps.config;
-  // 内部同步关联公司事件（createDirectItems=false）不是投递给关注者，必须绕过个人提醒偏好。
   if (options.respectWatchPreferences !== false) {
     const preferences = listWatchPreferences(deps.db, entity.id).map((pref) => pref.settings);
     if (preferences.length > 0 && !needsDirectSync(preferences, config)) {
@@ -283,7 +451,19 @@ export async function syncDirectEntity(
   }
   const previous = getSyncState(deps.db, entity.id);
   const isInitial = options.initial ?? (!previous || !previous.last_success_at);
-  // 跨过自然周后的第一次例行同步扩大回查范围，补上迟到的旧事件（上游常在事件发生数日后才收录）
+
+  // 优先走确定性 Sync API 通道
+  const syncApiOutcome = await syncDirectViaSyncApi(deps, entity, {
+    now,
+    isInitial,
+    createDirectItems: options.createDirectItems !== false,
+    previous,
+  });
+  if (syncApiOutcome !== null) {
+    return syncApiOutcome;
+  }
+
+  // ─── 降级路径：旧 MCP timeline 按日切窗同步 ───
   const weeklyDue = !isInitial && !!previous?.last_success_at
     && Math.floor(now / WEEK_MS) > Math.floor(previous.last_success_at / WEEK_MS);
   const lookbackDays = isInitial
@@ -293,7 +473,6 @@ export async function syncDirectEntity(
   let startMs = endMs - lookbackDays * DAY_MS;
 
   const limitations = new Set<string>();
-  // 上次覆盖到的日期早于常规回看范围（停机、额度用完留下缺口）时从那里接着查；补查是正常过程，不作为限制提示
   if (!isInitial && previous?.coverage_to) {
     const coverageMs = Date.parse(previous.coverage_to);
     if (!Number.isNaN(coverageMs) && coverageMs < startMs) startMs = coverageMs;
@@ -325,16 +504,13 @@ export async function syncDirectEntity(
       const units = await fetchWindow(entity, win, state);
       collected.push(...units);
       consecutiveFailures = 0;
-      // 本批次额度已用完：后面的窗口都不会再发请求，提前结束
       if (state.pendingFromMs !== null) break;
     } catch (err) {
       failed = true;
       errorMessage = err instanceof Error ? err.message : String(err);
-      // 限制原因会直接显示给用户，只写日期与处理方式；原始错误放在结果的 error 里，由调度写入任务记录
       const dayLabel = win.start === win.end ? win.start : `${win.start} 至 ${win.end}`;
       limitations.add(`${dayLabel} 的事件查询失败，稍后补查`);
       consecutiveFailures += 1;
-      // 继续查其余日期；连续失败则视为 KG 不可用，停止本批
       if (consecutiveFailures >= MAX_CONSECUTIVE_WINDOW_FAILURES) {
         limitations.add(`图谱连续 ${consecutiveFailures} 次查询失败，本批已暂停，${windows.length - index - 1} 段日期稍后补查`);
         break;
@@ -342,7 +518,6 @@ export async function syncDirectEntity(
     }
   }
 
-  // 同一 KU 可能在重叠窗口重复出现；按 ID 去重
   const unique = new Map<string, NormalizedUnit>();
   for (const unit of collected) unique.set(unit.ku_id, unit);
   const units = [...unique.values()];
@@ -359,7 +534,6 @@ export async function syncDirectEntity(
       ? "partial"
       : units.length === 0 ? "empty" : "ready";
 
-  // 有未查完的区间时覆盖边界停在它前一天：下一次例行同步发现边界早于回查起点，会从边界接着查，缺口不会被跳过
   const coverageTo = failed
     ? previous?.coverage_to ?? null
     : state.pendingFromMs !== null ? dateStr(state.pendingFromMs - DAY_MS) : dateStr(endMs);
@@ -367,7 +541,6 @@ export async function syncDirectEntity(
     ? previous?.coverage_from ?? null
     : previousCoverageFrom(previous, dateStr(startMs));
 
-  // 有未查完的区间时按退避重试（默认 5 分钟），不等下一个常规周期
   const nextRunAt = failed || state.pendingFromMs !== null
     ? now + config.scheduler.backoff_base_ms
     : now + config.sync.direct_interval_hours * 3_600_000;
@@ -392,8 +565,6 @@ export async function syncDirectEntity(
           : "已更新到最新覆盖区间",
   }, now);
 
-  // 本次同步已入库的情报对等待结果的人是新情报：个人基线不晚于本次同步的开始时间。
-  // 失败的尝试也执行：它已写入的部分在下一次重试成功后不应变成"已读"
   lowerWatchBaselinesToSyncStart(deps.db, entity.id, now);
 
   return {
@@ -407,6 +578,141 @@ export async function syncDirectEntity(
     limitations: [...limitations],
     error: errorMessage,
     nextRunAt,
+  };
+}
+
+export interface BatchFeedSyncResult {
+  calls: number;
+  newEvents: number;
+  createdItemIds: string[];
+  unknownEntityIds: string[];
+}
+
+/**
+ * 批量增量通道（/api/sync/v1/events/feed）：
+ * 针对已完成初始化且有 kg_entity_id 的关注公司集合，每批最多 100 家一次拉取增量事件并精确分发。
+ */
+export async function syncWatchedBatchViaFeed(
+  deps: Pick<SyncDeps, "db" | "config" | "syncClient" | "now">,
+  entities: EntityRecord[],
+  now = deps.now?.() ?? Date.now(),
+): Promise<BatchFeedSyncResult> {
+  const syncClient = deps.syncClient;
+  if (!syncClient || !syncClient.isAvailable(now)) {
+    return { calls: 0, newEvents: 0, createdItemIds: [], unknownEntityIds: [] };
+  }
+  const eligible = entities.filter((e): e is EntityRecord & { kg_entity_id: string } => !!e.kg_entity_id);
+  if (eligible.length === 0) {
+    return { calls: 0, newEvents: 0, createdItemIds: [], unknownEntityIds: [] };
+  }
+
+  const byKgId = new Map(eligible.map((e) => [e.kg_entity_id, e] as const));
+  const createdItemIds: string[] = [];
+  const unknownSet = new Set<string>();
+  let totalCalls = 0;
+  let totalNewEvents = 0;
+  const sinceIso = new Date(now - deps.config.sync.lookback_days * DAY_MS).toISOString();
+
+  for (let offset = 0; offset < eligible.length; offset += FEED_BATCH_LIMIT) {
+    const chunk = eligible.slice(offset, offset + FEED_BATCH_LIMIT);
+    const scopeKey = offset === 0 ? "feed:watched" : `feed:watched:${Math.floor(offset / FEED_BATCH_LIMIT)}`;
+    let cursor = getSyncCursor(deps.db, scopeKey)?.cursor ?? null;
+    let cursorResetRetried = false;
+
+    for (let pageIndex = 0; pageIndex < deps.config.sync.sync_api_max_pages; pageIndex += 1) {
+      try {
+        totalCalls += 1;
+        const page = await syncClient.getEventsFeed({
+          entity_ids: chunk.map((e) => e.kg_entity_id),
+          ...(cursor ? { cursor } : { since: sinceIso }),
+          limit: Math.min(200, Math.max(deps.config.sync.sync_api_page_limit, 100)),
+          include_superseded: false,
+        });
+
+        for (const uid of page.unknown_entity_ids ?? []) {
+          unknownSet.add(uid);
+        }
+
+        const units: NormalizedUnit[] = [];
+        for (const rawItem of page.items) {
+          const unit = normalizeSyncEventItem(rawItem);
+          if (!unit || unit.status === "superseded") continue;
+          units.push(unit);
+        }
+
+        const lastIngestedAt = units.length > 0 ? units[units.length - 1].ingested_at ?? null : null;
+        const nextSyncCursor = page.sync_cursor ?? page.next_cursor ?? cursor;
+
+        deps.db.transaction(() => {
+          totalNewEvents += persistUnits(deps.db, units, now);
+
+          const hitEntities = new Set<EntityRecord>();
+          for (const unit of units) {
+            const matchedTargets = new Set<EntityRecord>();
+            for (const kgId of unit.entity_ids ?? []) {
+              const target = byKgId.get(kgId);
+              if (target) matchedTargets.add(target);
+            }
+            for (const p of unit.participants) {
+              if (p.entity_id) {
+                const target = byKgId.get(p.entity_id);
+                if (target) matchedTargets.add(target);
+              }
+            }
+            for (const target of matchedTargets) {
+              hitEntities.add(target);
+              const ids = createDirectItems(deps.db, target, [unit], now, deps.config.sync.feed_event_types);
+              createdItemIds.push(...ids);
+            }
+          }
+
+          for (const target of hitEntities) {
+            const prev = getSyncState(deps.db, target.id);
+            upsertSyncState(deps.db, {
+              entity_id: target.id,
+              status: "ready",
+              last_attempt_at: now,
+              last_success_at: now,
+              coverage_from: prev?.coverage_from ?? dateStr(now - deps.config.sync.lookback_days * DAY_MS),
+              coverage_to: dateStr(now),
+              limits: [],
+              next_run_at: now + deps.config.sync.direct_interval_hours * 3_600_000,
+              message: "已更新到最新覆盖区间",
+            }, now);
+          }
+
+          upsertSyncCursor(deps.db, {
+            scope_key: scopeKey,
+            endpoint: "/events/feed",
+            cursor: nextSyncCursor,
+            corpus_version: page.corpus_version ?? null,
+            last_ingested_at: lastIngestedAt,
+          }, now);
+        });
+
+        if (page.has_more && page.next_cursor) {
+          cursor = page.next_cursor;
+        } else {
+          break;
+        }
+      } catch (err) {
+        if (err instanceof SyncClientError && err.code === "INVALID_CURSOR" && !cursorResetRetried) {
+          cursorResetRetried = true;
+          deleteSyncCursor(deps.db, scopeKey);
+          cursor = null;
+          pageIndex -= 1;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  return {
+    calls: totalCalls,
+    newEvents: totalNewEvents,
+    createdItemIds,
+    unknownEntityIds: [...unknownSet],
   };
 }
 

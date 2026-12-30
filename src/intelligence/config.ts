@@ -26,6 +26,15 @@ export interface IntelligenceConfig {
     top_k: number;
     request_timeout_ms: number;
     max_calls_per_job: number;
+    /** 确定性 Sync API (/api/sync/v1/*) 配置 */
+    sync_api_enabled: boolean;
+    sync_api_base_url: string;
+    sync_api_timeout_ms: number;
+    sync_api_page_limit: number;
+    sync_api_max_pages: number;
+    sync_api_relations_limit: number;
+    sync_api_min_relation_confidence: number;
+    sync_api_fallback_cooldown_ms: number;
     /** 进入情报流的事件类型允许列表；null 表示不过滤。不影响公司档案的事件缓存 */
     feed_event_types: string[] | null;
   };
@@ -88,6 +97,14 @@ export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
     request_timeout_ms: 25_000,
     // 首次同步 31 次 + 触顶拆窗余量
     max_calls_per_job: 40,
+    sync_api_enabled: true,
+    sync_api_base_url: "",
+    sync_api_timeout_ms: 15_000,
+    sync_api_page_limit: 100,
+    sync_api_max_pages: 10,
+    sync_api_relations_limit: 100,
+    sync_api_min_relation_confidence: 0.5,
+    sync_api_fallback_cooldown_ms: 600_000,
     // 依据线上实测的事件类型分布：行情、板块、宏观、同场参会类不进入情报流
     feed_event_types: [
       "restructuring", "ipo", "shareholding_change", "equity_pledge", "dividend", "company_establishment",
@@ -97,8 +114,8 @@ export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
     ],
   },
   limits: {
-    watchlist_per_user: 10,
-    relations_per_entity: 5,
+    watchlist_per_user: 50,
+    relations_per_entity: 15,
   },
   search: {
     min_query_length: 2,
@@ -140,6 +157,10 @@ type RawConfig = Record<string, unknown> | undefined;
 
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function unitIntervalOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
 }
 
 function boolOr(value: unknown, fallback: boolean): boolean {
@@ -217,6 +238,14 @@ export function resolveIntelligenceConfig(raw: RawConfig): IntelligenceConfig {
       top_k: numberOr(sync.top_k, d.sync.top_k),
       request_timeout_ms: numberOr(sync.request_timeout_ms, d.sync.request_timeout_ms),
       max_calls_per_job: numberOr(sync.max_calls_per_job, d.sync.max_calls_per_job),
+      sync_api_enabled: boolOr(sync.sync_api_enabled, d.sync.sync_api_enabled),
+      sync_api_base_url: stringOr(sync.sync_api_base_url, d.sync.sync_api_base_url).replace(/\/+$/, ""),
+      sync_api_timeout_ms: numberOr(sync.sync_api_timeout_ms, d.sync.sync_api_timeout_ms),
+      sync_api_page_limit: Math.min(200, Math.max(1, Math.floor(numberOr(sync.sync_api_page_limit, d.sync.sync_api_page_limit)))),
+      sync_api_max_pages: Math.min(50, Math.max(1, Math.floor(numberOr(sync.sync_api_max_pages, d.sync.sync_api_max_pages)))),
+      sync_api_relations_limit: Math.min(500, Math.max(1, Math.floor(numberOr(sync.sync_api_relations_limit, d.sync.sync_api_relations_limit)))),
+      sync_api_min_relation_confidence: unitIntervalOr(sync.sync_api_min_relation_confidence, d.sync.sync_api_min_relation_confidence),
+      sync_api_fallback_cooldown_ms: numberOr(sync.sync_api_fallback_cooldown_ms, d.sync.sync_api_fallback_cooldown_ms),
       feed_event_types: stringListOr(sync.feed_event_types, d.sync.feed_event_types),
     },
     limits: {
@@ -263,4 +292,60 @@ export function getIntelligenceConfig(): IntelligenceConfig {
   } catch {
     return resolveIntelligenceConfig(undefined);
   }
+}
+
+/**
+ * 解析 Sync API Base URL：
+ * 1. 环境变量 FIN_TRACE_SYNC_API_BASE_URL
+ * 2. 配置项 intelligence.sync.sync_api_base_url
+ * 3. 由 mcp.servers.knowledge_graph.url 自动推导：末尾 /mcp 或 /mcp/ 替换为 /api/sync/v1，否则在 origin 后拼接 /api/sync/v1
+ */
+export function deriveSyncApiBaseUrl(
+  configuredBaseUrl: string | null | undefined,
+  kgMcpUrl?: string | null,
+  envBaseUrl = process.env.FIN_TRACE_SYNC_API_BASE_URL,
+): string | null {
+  const fromEnv = typeof envBaseUrl === "string" ? envBaseUrl.trim().replace(/\/+$/, "") : "";
+  if (fromEnv) return fromEnv;
+
+  const fromCfg = typeof configuredBaseUrl === "string" ? configuredBaseUrl.trim().replace(/\/+$/, "") : "";
+  if (fromCfg) return fromCfg;
+
+  const rawKgUrl = typeof kgMcpUrl === "string" ? kgMcpUrl.trim() : "";
+  if (!rawKgUrl) return null;
+  try {
+    const parsed = new URL(rawKgUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const pathNoTrail = parsed.pathname.replace(/\/+$/, "");
+    if (pathNoTrail.endsWith("/mcp")) {
+      const prefix = pathNoTrail.slice(0, -"/mcp".length);
+      return `${parsed.origin}${prefix}/api/sync/v1`;
+    }
+    return `${parsed.origin}/api/sync/v1`;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取 Sync API 连接信息（自动复用 knowledge_graph MCP 的 url 与 api_key） */
+export function resolveSyncApiConnection(config: IntelligenceConfig): {
+  enabled: boolean;
+  baseUrl: string | null;
+  apiKey?: string;
+} {
+  let kgUrl: string | null = null;
+  let apiKey: string | undefined;
+  try {
+    const kg = readConfig().mcp.servers.knowledge_graph;
+    kgUrl = kg?.url ?? null;
+    apiKey = kg?.api_key || undefined;
+  } catch {
+    // 忽略配置读取错误
+  }
+  const baseUrl = deriveSyncApiBaseUrl(config.sync.sync_api_base_url, kgUrl);
+  return {
+    enabled: config.sync.sync_api_enabled,
+    baseUrl,
+    apiKey,
+  };
 }

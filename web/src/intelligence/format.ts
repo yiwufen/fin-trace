@@ -1,7 +1,7 @@
 // 展示用格式化与标签 — 不生成任何后端未提供的事实
 import type {
   DismissReason, EntityCandidate, EvidenceResponse, EventRecord, FeedCoverage, FeedItem, FeedTopic,
-  ImpactStatus, IntelligenceKind, RelationRecord, RelationVerification, SignalLevel, SyncStatus, SyncStatusKind,
+  ImpactStatus, IntelligenceKind, RelationCategory, RelationRecord, RelationVerification, SignalLevel, SyncStatus, SyncStatusKind,
 } from "./types";
 
 export type Tone = "green" | "blue" | "gray" | "amber" | "red" | "violet";
@@ -61,7 +61,7 @@ export interface StatusPresentation {
 export function syncStatusPresentation(status: SyncStatusKind | null | undefined): StatusPresentation {
   switch (status) {
     case "initializing":
-      return { label: "建立档案中", tone: "blue", hint: "首次同步会回查近期事件，通常需要几分钟" };
+      return { label: "建立档案中", tone: "blue", hint: "首次同步会回查近 30 天事件，通常几秒内完成" };
     case "ready":
       return { label: "已更新", tone: "green", hint: "" };
     case "empty":
@@ -375,9 +375,44 @@ const RELATION_LABELS: Record<string, string> = {
   acquisition: "收购", acquires: "收购", acquired_by: "被收购",
 };
 
+const RELATION_CATEGORY_LABELS: Record<RelationCategory, string> = {
+  OWNERSHIP: "股权",
+  GOVERNANCE: "治理",
+  COMMERCIAL: "商业",
+  RISK: "风险",
+};
+
+const RELATION_CATEGORY_TONES: Record<RelationCategory, Tone> = {
+  OWNERSHIP: "violet",
+  GOVERNANCE: "amber",
+  COMMERCIAL: "blue",
+  RISK: "red",
+};
+
+export function relationCategoryLabel(category: RelationCategory | "LEGACY" | null | undefined): string {
+  if (!category || category === "LEGACY") return "关联";
+  return RELATION_CATEGORY_LABELS[category] ?? category;
+}
+
+export function relationCategoryTone(category: RelationCategory | "LEGACY" | null | undefined): Tone {
+  if (!category || category === "LEGACY") return "blue";
+  return RELATION_CATEGORY_TONES[category] ?? "blue";
+}
+
 export function relationTypeLabel(type: string): string {
-  const key = type.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  return RELATION_LABELS[key] ?? RELATION_LABELS[type.trim().toLowerCase()] ?? type;
+  const trimmed = type.trim();
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    const cat = trimmed.slice(0, colonIdx).toUpperCase() as RelationCategory;
+    const sub = trimmed.slice(colonIdx + 1).trim();
+    const catLabel = RELATION_CATEGORY_LABELS[cat];
+    if (catLabel) {
+      if (!sub || sub === "general") return catLabel;
+      return `${catLabel}·${sub}`;
+    }
+  }
+  const key = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+  return RELATION_LABELS[key] ?? RELATION_LABELS[trimmed.toLowerCase()] ?? type;
 }
 
 export function relationDirectionLabel(relation: RelationRecord, entityId: string): string {

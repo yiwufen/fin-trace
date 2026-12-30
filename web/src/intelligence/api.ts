@@ -1,5 +1,6 @@
 // 情报模块 API — 同源携带 fin-trace-user cookie；错误带 HTTP 状态码供页面区分 404/409/503
 import type {
+  BatchAddResponse, BatchResolveResponse,
   DeliveryLogItem, DigestResult, DismissReason, EntityDetail, EntityEventsQuery, EntityEventsResponse,
   EntitySearchResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse, IntelligenceStatus,
   NotificationChannel, NotificationSettingsPatch, NotificationSettingsResponse, NotificationSettingsView,
@@ -75,10 +76,28 @@ export const intelligenceApi = {
   entityRelations: (entityId: string) =>
     request<RelationsResponse>(`/entities/${encode(entityId)}/relations`),
 
+  toggleEntityRelationWatch: (entityId: string, relationId: string, enabled: boolean) =>
+    request<{ ok: boolean; relation_id: string; enabled: boolean }>(
+      `/entities/${encode(entityId)}/relations/${encode(relationId)}`,
+      { method: "PATCH", body: JSON.stringify({ enabled }) },
+    ),
+
   requestSync: (entityId: string) =>
     request<{ ok: boolean }>(`/entities/${encode(entityId)}/sync`, { method: "POST" }),
 
   watchlist: () => request<WatchlistResponse>("/watchlist"),
+
+  batchResolveWatchlist: (text: string) =>
+    request<BatchResolveResponse>("/watchlist/batch-resolve", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+
+  batchAddWatchlist: (items: Array<{ entity_id: string; query?: string }>) =>
+    request<BatchAddResponse>("/watchlist/batch", {
+      method: "POST",
+      body: JSON.stringify({ items }),
+    }),
 
   /** query：产生这个候选的搜索词，服务端据此记下用户熟悉的公司叫法；从档案页关注时可不传 */
   watch: (entityId: string, query?: string) =>

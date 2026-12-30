@@ -93,6 +93,11 @@ function companyUrl(baseUrl: string, entityId: string): string {
 
 export function payloadTitle(payload: DeliveryPayload): string {
   if (payload.kind === "realtime") {
+    if (payload.entry.kind === "indirect") {
+      const actor = payload.entry.alert_meta?.actor_entity_name;
+      const actorPart = actor ? ` ← ${actor}` : "";
+      return `[间接关联预警] ${companyDisplay(payload.entry)}${actorPart} · ${eventTypeLabel(payload.entry.event_type)}`;
+    }
     return `[重点异动] ${companyDisplay(payload.entry)} · ${eventTypeLabel(payload.entry.event_type)}`;
   }
   if (payload.kind === "test") {
@@ -124,6 +129,16 @@ function feishuEntryLine(entry: DigestEntry, baseUrl: string): string {
   const meta = formatEventTimeMeta(entry);
   const summary = entry.summary.length > 140 ? `${entry.summary.slice(0, 139)}…` : entry.summary;
   const link = evidenceUrl(baseUrl, entry.item_id);
+  if (entry.kind === "indirect" && entry.alert_meta) {
+    const m = entry.alert_meta;
+    return [
+      `• **${company}**${quotePart} · **${eventTypeLabel(entry.event_type)}**${deferredTag}`,
+      `  **谁出事了**：${m.who_happened}`,
+      `  **关联依据**：${m.relation_basis}`,
+      `  **影响局限**：${m.impact_limitation}`,
+      `  ${meta ? `${meta} · ` : ""}[查看证据](${link})`,
+    ].join("\n");
+  }
   const extra = entry.kind === "indirect" ? `\n> ${entry.relevance_reason}` : "";
   return `• **${company}**${quotePart} · **${eventTypeLabel(entry.event_type)}**${deferredTag}\n  ${summary}${extra}\n  ${meta ? `${meta} · ` : ""}[查看证据](${link})`;
 }
@@ -131,7 +146,10 @@ function feishuEntryLine(entry: DigestEntry, baseUrl: string): string {
 function feishuHeaderTemplate(payload: DeliveryPayload): string {
   if (payload.kind === "test") return "turquoise";
   if (payload.kind === "realtime") {
-    return payload.entry.kind === "indirect" && !RISK_EVENT_TYPES.has(payload.entry.event_type) ? "purple" : "red";
+    if (payload.entry.kind === "indirect") {
+      return RISK_EVENT_TYPES.has(payload.entry.event_type) ? "orange" : "purple";
+    }
+    return "red";
   }
   const d = payload.digest;
   if (d.highlights.some((e) => RISK_EVENT_TYPES.has(e.event_type))) return "red";
@@ -275,10 +293,17 @@ function wecomEntryBlock(entry: DigestEntry, baseUrl: string, color: "warning" |
   const link = evidenceUrl(baseUrl, entry.item_id);
   const lines = [
     `> **${company}**${quotePart} · <font color="${color}">${eventTypeLabel(entry.event_type)}</font>${deferredTag}`,
-    `> ${summary}`,
   ];
-  if (entry.kind === "indirect") {
-    lines.push(`> <font color="comment">${entry.relevance_reason}</font>`);
+  if (entry.kind === "indirect" && entry.alert_meta) {
+    const m = entry.alert_meta;
+    lines.push(`> **谁出事了**：${m.who_happened}`);
+    lines.push(`> **关联依据**：${m.relation_basis}`);
+    lines.push(`> <font color="comment">**影响局限**：${m.impact_limitation}</font>`);
+  } else {
+    lines.push(`> ${summary}`);
+    if (entry.kind === "indirect") {
+      lines.push(`> <font color="comment">${entry.relevance_reason}</font>`);
+    }
   }
   lines.push(`> <font color="comment">${meta ? `${meta} · ` : ""}</font>[查看证据](${link})`);
   return lines.join("\n");
@@ -394,8 +419,18 @@ function htmlEntryCard(entry: DigestEntry, baseUrl: string, borderColor: string)
     ? `<span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;font-size:11px;color:#92400e;background:#fef3c7;">夜间静默并入</span>`
     : "";
   const indirectNote = entry.kind === "indirect"
-    ? `<div style="margin-top:6px;font-size:12px;color:#6d28d9;background:#f5f3ff;padding:6px 8px;border-radius:4px;">${escapeHtml(entry.relevance_reason)}</div>`
+    ? entry.alert_meta
+      ? `<div style="margin-top:8px;font-size:12px;color:#4c1d95;background:#f5f3ff;padding:8px 10px;border-radius:4px;line-height:1.6;">
+          <div><strong>谁出事了：</strong>${escapeHtml(entry.alert_meta.who_happened)}</div>
+          <div style="margin-top:4px;"><strong>关联依据：</strong>${escapeHtml(entry.alert_meta.relation_basis)}</div>
+          <div style="margin-top:4px;color:#6b7280;"><strong>影响局限：</strong>${escapeHtml(entry.alert_meta.impact_limitation)}</div>
+        </div>`
+      : `<div style="margin-top:6px;font-size:12px;color:#6d28d9;background:#f5f3ff;padding:6px 8px;border-radius:4px;">${escapeHtml(entry.relevance_reason)}</div>`
     : "";
+
+  const summaryBlock = entry.kind === "indirect" && entry.alert_meta
+    ? ""
+    : `<div style="margin-top:6px;font-size:13px;color:#374151;line-height:1.6;">${summary}</div>`;
 
   return `
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;border:1px solid #e5e7eb;border-left:4px solid ${borderColor};border-radius:6px;background:#ffffff;">
@@ -405,7 +440,7 @@ function htmlEntryCard(entry: DigestEntry, baseUrl: string, borderColor: string)
             ${company}${htmlQuoteBadge(entry.quote)}
             <span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;font-size:11px;color:#374151;background:#f3f4f6;">${typeLabel}</span>${deferredBadge}
           </div>
-          <div style="margin-top:6px;font-size:13px;color:#374151;line-height:1.6;">${summary}</div>
+          ${summaryBlock}
           ${indirectNote}
           <div style="margin-top:8px;font-size:12px;color:#6b7280;">
             ${meta ? `${meta} &nbsp;·&nbsp; ` : ""}<a href="${link}" style="color:#2563eb;text-decoration:none;font-weight:500;">查看证据 →</a>
@@ -419,6 +454,16 @@ function plainEntry(entry: DigestEntry, baseUrl: string): string {
   const company = companyDisplay(entry);
   const quoteText = formatQuoteInline(entry.quote);
   const meta = formatEventTimeMeta(entry);
+  if (entry.kind === "indirect" && entry.alert_meta) {
+    const m = entry.alert_meta;
+    return [
+      `- ${company}${quoteText ? ` (${quoteText})` : ""} | ${eventTypeLabel(entry.event_type)}${entry.quiet_deferred ? " [夜间静默并入]" : ""}`,
+      `  谁出事了：${m.who_happened}`,
+      `  关联依据：${m.relation_basis}`,
+      `  影响局限：${m.impact_limitation}`,
+      `  ${meta ? `${meta} | ` : ""}查看证据：${evidenceUrl(baseUrl, entry.item_id)}`,
+    ].join("\n");
+  }
   return [
     `- ${company}${quoteText ? ` (${quoteText})` : ""} | ${eventTypeLabel(entry.event_type)}${entry.quiet_deferred ? " [夜间静默并入]" : ""}`,
     `  ${entry.summary}`,
@@ -447,7 +492,10 @@ export function buildEmailContent(
       <a href="${settingsUrl}" style="display:inline-block;padding:8px 16px;border-radius:6px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:13px;font-weight:500;">管理推送与日报设置</a>`;
     bodyText = `${subject}\n\n您的 ${payload.channelLabel} 推送通道已连通。\n管理设置：${base}/app/settings`;
   } else if (payload.kind === "realtime") {
-    bodyHtml = htmlEntryCard(payload.entry, base, "#dc2626");
+    const borderColor = payload.entry.kind === "indirect"
+      ? (RISK_EVENT_TYPES.has(payload.entry.event_type) ? "#d97706" : "#7c3aed")
+      : "#dc2626";
+    bodyHtml = htmlEntryCard(payload.entry, base, borderColor);
     bodyText = `${subject}\n\n${plainEntry(payload.entry, base)}\n\n公司档案：${companyUrl(base, payload.entry.target_entity_id)}`;
   } else {
     const d = payload.digest;

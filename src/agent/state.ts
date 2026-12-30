@@ -94,6 +94,8 @@ export interface ExplorationState {
   final_findings?: Finding[];
   event_threads?: EventThread[];
   reliability_note?: string;
+  /** 上游 KG 返回的结构化降级/异常告警（跨轮去重累积） */
+  upstream_warnings?: UpstreamWarning[];
   /** 用户取消探索：completion_reason 必须落到 cancelled，不能被后续判定覆盖 */
   cancelled?: boolean;
 
@@ -164,6 +166,13 @@ export interface ExplorationBudget {
   used_tokens: number;
 }
 
+// ─── UpstreamWarning — 上游 KG 返回的降级/异常告警 ───
+
+export interface UpstreamWarning {
+  code: string;
+  message: string;
+}
+
 // ─── ToolResult — 单次工具调用结果 ───
 
 export interface ToolResult {
@@ -171,6 +180,7 @@ export interface ToolResult {
   args: Record<string, unknown>;
   success: boolean;
   error?: string;
+  warnings?: UpstreamWarning[];
   data: unknown;
   knowledge_units?: KU[];
   clusters?: Cluster[];
@@ -358,6 +368,7 @@ export interface SerializedState {
   final_findings?: Finding[];
   event_threads?: EventThread[];
   reliability_note?: string;
+  upstream_warnings?: UpstreamWarning[];
   temporal_context?: TemporalContext;
 }
 
@@ -389,6 +400,7 @@ export function serializeState(state: ExplorationState): SerializedState {
     final_findings: state.final_findings,
     event_threads: state.event_threads,
     reliability_note: state.reliability_note,
+    upstream_warnings: state.upstream_warnings,
     temporal_context: state.temporal_context,
   };
 }
@@ -421,6 +433,7 @@ export function deserializeState(s: SerializedState): ExplorationState {
     final_findings: s.final_findings,
     event_threads: s.event_threads,
     reliability_note: s.reliability_note,
+    upstream_warnings: Array.isArray(s.upstream_warnings) ? s.upstream_warnings : [],
     temporal_context: s.temporal_context,
   };
 }

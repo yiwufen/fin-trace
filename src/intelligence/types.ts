@@ -98,6 +98,26 @@ export type ImpactStatus = "unknown" | "potential" | "confirmed";
 export type SignalLevel = "high" | "normal" | "low";
 export type FeedTopic = "risk" | "capital" | "earnings" | "business" | "personnel";
 export type DismissReason = "pan_mention" | "not_interested" | "wrong_entity";
+export type RelationCategory = "OWNERSHIP" | "GOVERNANCE" | "COMMERCIAL" | "RISK";
+
+/** 间接关联预警三段式结构化元数据（持久化在 intelligence_items.alert_meta） */
+export interface IndirectAlertMeta {
+  version: 1;
+  actor_entity_id: string;
+  actor_entity_name: string;
+  relation_id: string;
+  relation_category: RelationCategory | "LEGACY";
+  relation_subtype: string;
+  relation_direction: "outgoing" | "incoming";
+  evidence_ku_ids: string[];
+  evidence_count: number;
+  /** 段 1：谁出事了 */
+  who_happened: string;
+  /** 段 2：与自选股的关系与 KU 依据 */
+  relation_basis: string;
+  /** 段 3：影响局限 */
+  impact_limitation: string;
+}
 
 export interface IntelligenceItemRecord {
   id: string;
@@ -117,6 +137,8 @@ export interface IntelligenceItemRecord {
   dismiss_reason: DismissReason | null;
   /** 这条情报所属公司已被本人取消关注（仅可能出现在收藏与证据中） */
   is_unwatched: boolean;
+  /** 间接关联预警三段式结构化元数据（直接情报或存量旧记录为 null/undefined） */
+  alert_meta?: IndirectAlertMeta | null;
   paths: IntelligencePathRecord[];
 }
 
@@ -138,6 +160,15 @@ export interface RelationRecord {
   to_id: string;
   to_name: string;
   type: string;
+  relation_category?: RelationCategory | null;
+  subtype?: string;
+  source?: "neo4j_sync" | "inferred_local";
+  confidence?: number | null;
+  evidence_count?: number;
+  first_seen?: string | null;
+  last_seen?: string | null;
+  /** 当前登录用户对该条关系的监控开关状态（列表 API 附带） */
+  watch_enabled?: boolean;
   verification_status: "explicit" | "inferred" | "unverified" | "expired";
   valid_from: string | null;
   valid_to: string | null;
@@ -243,6 +274,7 @@ export interface DigestEntry {
   read_at: number | null;
   related_count: number;
   quiet_deferred?: boolean;
+  alert_meta?: IndirectAlertMeta | null;
   quote: DigestQuoteSnapshot | null;
 }
 
@@ -341,4 +373,42 @@ export interface DeliveryLogItem {
   last_error: string | null;
   created_at: number;
   sent_at: number | null;
+}
+
+// ─── #69 批量粘贴导入自选股 ───
+
+export type BatchResolveStatus = "matched" | "already_watched" | "ambiguous" | "not_found";
+
+export interface BatchResolveItem {
+  raw: string;
+  normalized_code?: string | null;
+  status: BatchResolveStatus;
+  matched_entity?: EntityCandidate | null;
+  candidates?: EntityCandidate[];
+  reason?: string;
+}
+
+export interface BatchResolveResponse {
+  total_parsed: number;
+  duplicate_count: number;
+  truncated_count: number;
+  invalid_inputs: string[];
+  remaining_quota: number;
+  items: BatchResolveItem[];
+}
+
+export interface BatchAddFailure {
+  entity_id: string;
+  code: string;
+  error: string;
+}
+
+export interface BatchAddResponse {
+  ok: true;
+  added: WatchlistEntry[];
+  already_watched: string[];
+  failed: BatchAddFailure[];
+  count: number;
+  limit: number;
+  remaining: number;
 }

@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { readConfig, type McpServerConfig } from "./config.js";
 import { type ToolInput, mapToMcpCall, validateToolArgs } from "./tools.js";
-import type { ToolResult, McpToolName } from "./state.js";
+import type { ToolResult, McpToolName, UpstreamWarning } from "./state.js";
 
 // ─── 常量 ───
 
@@ -26,6 +26,56 @@ export function extractErrorPayload(data: unknown): string | null {
   if (typeof data !== "object" || data === null) return null;
   const error = (data as { error?: unknown }).error;
   return typeof error === "string" ? error : null;
+}
+
+/** 提取上游返回的 warnings（{code, message} 或字符串）与 errors（字符串数组） */
+export function extractWarningsPayload(data: unknown): UpstreamWarning[] {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return [];
+  const record = data as Record<string, unknown>;
+  const warnings: UpstreamWarning[] = [];
+  const seen = new Set<string>();
+
+  const push = (code: string, message: string) => {
+    const c = code.trim() || "UPSTREAM_WARNING";
+    const m = message.trim();
+    if (!m) return;
+    const key = `${c}\0${m}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    warnings.push({ code: c, message: m });
+  };
+
+  if (Array.isArray(record.warnings)) {
+    for (const item of record.warnings) {
+      if (typeof item === "string") {
+        push("UPSTREAM_WARNING", item);
+      } else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        const code = typeof obj.code === "string" ? obj.code : "UPSTREAM_WARNING";
+        const message = typeof obj.message === "string"
+          ? obj.message
+          : typeof obj.detail === "string"
+            ? obj.detail
+            : "";
+        push(code, message);
+      }
+    }
+  }
+
+  if (Array.isArray(record.errors)) {
+    for (const err of record.errors) {
+      if (typeof err === "string") {
+        push("UPSTREAM_ERROR", err);
+      } else if (err && typeof err === "object") {
+        const obj = err as Record<string, unknown>;
+        const code = typeof obj.code === "string" ? obj.code : "UPSTREAM_ERROR";
+        const message = typeof obj.message === "string" ? obj.message : "";
+        push(code, message);
+      }
+    }
+  }
+
+  return warnings;
 }
 
 // 确定性错误（参数被服务端拒绝等）：重试必然同样失败，
@@ -150,9 +200,11 @@ export class KgMcpClient {
     try {
       const data = await this.executeWithRetry(mcpCall);
       this._state.consecutiveErrors = 0;
+      const warnings = extractWarningsPayload(data);
       return {
         ...baseResult,
         success: true,
+        ...(warnings.length > 0 ? { warnings } : {}),
         data,
         total_count: 1,
       };

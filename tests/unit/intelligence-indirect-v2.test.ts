@@ -1,0 +1,379 @@
+// fin-trace#69 V13 迁移、Neo4j 四大直连边、5 道防噪音门禁、三段式预警、单关系开关与多通道推送单测
+// 运行: npx tsx tests/unit/intelligence-indirect-v2.test.ts
+
+import { strict as assert } from "node:assert";
+import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
+import { runMigrations } from "../../src/intelligence/db/migrations.js";
+import {
+  countUnread, ensureEntity, insertWatch, listRelationsForEntity, queryFeed, setUserRelationWatch,
+} from "../../src/intelligence/db/repositories.js";
+import { resolveIntelligenceConfig } from "../../src/intelligence/config.js";
+import type { SyncApiClientLike } from "../../src/intelligence/kg/sync-client.js";
+import type { KgGatewayLike } from "../../src/intelligence/kg/gateway.js";
+import { buildIndirectAlertMeta, passesRelationGate, syncRelations } from "../../src/intelligence/services/relation.js";
+import { buildUserDigest } from "../../src/intelligence/services/digest.js";
+import { NotificationWorker } from "../../src/intelligence/services/notifier.js";
+import { buildEmailContent, buildFeishuPayload, buildWecomPayload, payloadTitle } from "../../src/intelligence/services/adapters.js";
+import type { DigestEntry, IndirectAlertMeta } from "../../src/intelligence/types.js";
+
+const failures: string[] = [];
+let passed = 0;
+
+async function test(name: string, fn: () => void | Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed += 1;
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+const noopGateway: KgGatewayLike = {
+  async call() {
+    return { result: { tool_name: "timeline", args: {}, success: true, data: { knowledge_units: [] }, total_count: 0 }, durationMs: 1 };
+  },
+  async close() {},
+};
+
+// 1. V13 迁移幂等性
+await test("V13 迁移幂等执行且表结构完整", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  // 重复执行 runMigrations 应完全幂等
+  runMigrations(db);
+  const ver = db.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
+  assert.equal(ver, 13);
+  const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
+  assert.ok(tables.includes("sync_cursors"));
+  assert.ok(tables.includes("user_relation_watches"));
+  const relCols = db.all<{ name: string }>("PRAGMA table_info(relations)").map((c) => c.name);
+  for (const col of ["relation_category", "subtype", "source", "confidence", "evidence_count", "first_seen", "last_seen"]) {
+    assert.ok(relCols.includes(col), `relations 缺少列 ${col}`);
+  }
+  const itemCols = db.all<{ name: string }>("PRAGMA table_info(intelligence_items)").map((c) => c.name);
+  assert.ok(itemCols.includes("alert_meta"), "intelligence_items 缺少 alert_meta");
+  db.close();
+});
+
+// 2. 消费 Neo4j 4 大边类、无 source_ku_ids 降为 unverified、5 道门禁与多边去重
+await test("消费 Neo4j 四大边类、5 道防噪音门禁、多边命中去重选最高优先级边与三段式模板", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const now = Date.parse("2026-12-30T10:00:00Z");
+
+  const target = ensureEntity(db, { kg_entity_id: "kg_catl", canonical_name: "宁德时代新能源科技股份有限公司", entity_type: "Company", aliases: ["宁德时代"] });
+  insertWatch(db, "user_a", target.id, { notify_direct: true, notify_indirect: true }, now - 3_600_000, null, "宁德时代");
+  insertWatch(db, "user_b", target.id, { notify_direct: true, notify_indirect: true }, now - 3_600_000, null, null);
+
+  const syncClient: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents() { throw new Error("unused"); },
+    async getEntityRelations() {
+      return {
+        relations: [
+          // 同一关联方有两条直连边：COMMERCIAL:供应 与 RISK:诉讼 → 命中同一事件应选 RISK 边为主边且不重复生成两张卡片
+          {
+            relation_type: "COMMERCIAL",
+            subtype: "供应",
+            direction: "incoming",
+            counterpart: { entity_id: "kg_sup", canonical_name: "上游锂矿科技", entity_type: "Company" },
+            confidence: 0.9,
+            evidence_count: 2,
+            source_ku_ids: ["ku_rel_1", "ku_rel_2"],
+            first_seen: "2026-01-01",
+            last_seen: "2026-12-20",
+          },
+          {
+            relation_type: "RISK",
+            subtype: "诉讼",
+            direction: "incoming",
+            counterpart: { entity_id: "kg_sup", canonical_name: "上游锂矿科技", entity_type: "Company" },
+            confidence: 0.85,
+            evidence_count: 1,
+            source_ku_ids: ["ku_rel_risk_1"],
+            first_seen: "2026-05-01",
+            last_seen: "2026-12-25",
+          },
+          // 无 KU 依据 → 必须降为 unverified，不触发预警
+          {
+            relation_type: "OWNERSHIP",
+            subtype: "股权控制",
+            direction: "outgoing",
+            counterpart: { entity_id: "kg_noev", canonical_name: "无证据子公司", entity_type: "Company" },
+            confidence: 0.95,
+            evidence_count: 0,
+            source_ku_ids: [],
+          },
+        ],
+        count: 3,
+        has_more: false,
+        corpus_version: 12,
+      };
+    },
+    async getEventsFeed() {
+      return {
+        items: [
+          // 通过全部 5 道门禁：关联方债务违约（high）
+          {
+            ku_id: "ku_sup_default",
+            unit_type: "debt_default",
+            summary: "上游锂矿科技宣布 5 亿元公司债违约",
+            time: { event_time: "2026-12-29T12:00:00Z" },
+            entities: [{ mention: "上游锂矿科技", entity_id: "kg_sup", entity_type: "Company", role: "subject" }],
+          },
+          // 门禁 1 拦截：直接提及目标公司 → 跳过
+          {
+            ku_id: "ku_direct_mention",
+            unit_type: "debt_default",
+            summary: "上游锂矿科技与宁德时代发生纠纷",
+            time: { event_time: "2026-12-29T13:00:00Z" },
+            entities: [
+              { mention: "上游锂矿科技", entity_id: "kg_sup", entity_type: "Company", role: "subject" },
+              { mention: "宁德时代", entity_id: "kg_catl", entity_type: "Company", role: "object" },
+            ],
+          },
+          // 门禁 3 拦截：低信号 meeting → 跳过
+          {
+            ku_id: "ku_low_meeting",
+            unit_type: "meeting",
+            summary: "上游锂矿科技参加行业峰会",
+            time: { event_time: "2026-12-29T14:00:00Z" },
+            entities: [{ mention: "上游锂矿科技", entity_id: "kg_sup", entity_type: "Company", role: "unknown" }],
+          },
+          // 门禁 4 拦截：白名单外的 dividend → 跳过
+          {
+            ku_id: "ku_non_whitelist",
+            unit_type: "dividend",
+            summary: "上游锂矿科技派发现金红利",
+            time: { event_time: "2026-12-29T15:00:00Z" },
+            entities: [{ mention: "上游锂矿科技", entity_id: "kg_sup", entity_type: "Company", role: "subject" }],
+          },
+        ],
+        count: 4,
+        has_more: false,
+        next_cursor: null,
+        sync_cursor: "rel_cur_1",
+      };
+    },
+  };
+
+  const result = await syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => now }, target, now);
+  assert.equal(result.newItems, 1, "多边命中同一事件只能生成 1 张间接预警卡片，其余噪音全部拦截");
+
+  // 检查无 KU 依据关系为 unverified
+  const allRels = listRelationsForEntity(db, target.id);
+  const noEvRel = allRels.find((r) => r.to_name === "无证据子公司" || r.from_name === "无证据子公司");
+  assert.equal(noEvRel?.verification_status, "unverified");
+
+  // 验证 user_a 看到 display_name 替换后的三段式元数据，且主边为 RISK
+  const feedA = queryFeed(db, { userId: "user_a", kind: "indirect", unreadOnly: false, limit: 10, cursor: null });
+  assert.equal(feedA.length, 1);
+  assert.ok(feedA[0].alert_meta);
+  const meta = JSON.parse(feedA[0].alert_meta!) as IndirectAlertMeta;
+  assert.equal(meta.relation_category, "RISK");
+  assert.ok(meta.who_happened.includes("上游锂矿科技"));
+  assert.ok(meta.relation_basis.includes("ku_rel_risk_1"));
+  assert.ok(meta.impact_limitation.includes("尚未证实"));
+
+  // 3. 单条关系监控开关多用户隔离
+  const primaryRelId = meta.relation_id;
+  assert.equal(countUnread(db, "user_a"), 1);
+  assert.equal(countUnread(db, "user_b"), 1);
+
+  setUserRelationWatch(db, "user_a", target.id, primaryRelId, false, now);
+  assert.equal(countUnread(db, "user_a"), 0, "user_a 关闭关系开关后未读数立即清零");
+  assert.equal(countUnread(db, "user_b"), 1, "user_b 不受 user_a 开关影响");
+
+  const digestAOff = await buildUserDigest(db, "user_a", config, { now, includeQuotes: false });
+  assert.equal(digestAOff.indirect_clues.length, 0);
+  const digestB = await buildUserDigest(db, "user_b", config, { now, includeQuotes: false });
+  assert.equal(digestB.indirect_clues.length, 1);
+  assert.equal(digestB.indirect_clues[0].alert_meta?.relation_category, "RISK");
+
+  // 重新开启后立即恢复
+  setUserRelationWatch(db, "user_a", target.id, primaryRelId, true, now + 1000);
+  assert.equal(countUnread(db, "user_a"), 1);
+  const digestAOn = await buildUserDigest(db, "user_a", config, { now, includeQuotes: false });
+  assert.equal(digestAOn.indirect_clues.length, 1);
+  assert.ok(digestAOn.indirect_clues[0].alert_meta?.impact_limitation.includes("「宁德时代」"));
+  db.close();
+});
+
+// 4. 24h 同目标×同关联方实时推送频控（最多 2 条）
+await test("24h 同目标×同关联方实时间接预警最多触发 2 条，第 3 条不入实时队列但进日报", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const now = Date.parse("2026-12-30T10:00:00Z");
+
+  const target = ensureEntity(db, { kg_entity_id: "kg_t", canonical_name: "目标公司", entity_type: "Company" });
+  const actor = ensureEntity(db, { kg_entity_id: "kg_a", canonical_name: "关联公司", entity_type: "Company" });
+  insertWatch(db, "u1", target.id, { notify_direct: true, notify_indirect: true }, now - 3_600_000, null, null);
+
+  // 配置飞书通道且关闭勿扰
+  const notifier = new NotificationWorker(db, config, {
+    listActiveUserIds: () => new Set(["u1"]),
+    now: () => now,
+    lookup: async () => [{ address: "1.2.3.4", family: 4 }],
+    webhookPoster: async () => ({ statusCode: 200, bodyText: '{"code":0}' }),
+  });
+  const saved = await notifier.saveSettings("u1", {
+    feishu_enabled: true,
+    feishu_webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook-123",
+    realtime_enabled: true,
+    quiet_hours_enabled: false,
+  });
+  assert.equal(saved.ok, true);
+
+  const syncClient: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents() { throw new Error("unused"); },
+    async getEntityRelations() {
+      return {
+        relations: [{
+          relation_type: "COMMERCIAL",
+          subtype: "供应",
+          direction: "incoming",
+          counterpart: { entity_id: "kg_a", canonical_name: "关联公司", entity_type: "Company" },
+          confidence: 0.9,
+          evidence_count: 1,
+          source_ku_ids: ["ku_rel_sup"],
+        }],
+        count: 1,
+        has_more: false,
+      };
+    },
+    async getEventsFeed() {
+      return {
+        items: [1, 2, 3].map((idx) => ({
+          ku_id: `ku_risk_${idx}`,
+          unit_type: "debt_default",
+          summary: `关联公司第 ${idx} 笔债券违约`,
+          time: { event_time: `2026-12-30T0${idx}:00:00Z` },
+          entities: [{ mention: "关联公司", entity_id: "kg_a", entity_type: "Company", role: "subject" }],
+        })),
+        count: 3,
+        has_more: false,
+        next_cursor: null,
+        sync_cursor: "c1",
+      };
+    },
+  };
+
+  const relRes = await syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => now }, target, now);
+  assert.equal(relRes.createdItemIds.length, 3);
+
+  const enqueued = notifier.enqueueRealtimeForItems(relRes.createdItemIds, { isInitial: false });
+  assert.equal(enqueued, 2, "同目标×同关联方 24h 内只应入队 2 条实时推送");
+
+  const digest = await buildUserDigest(db, "u1", config, { now, includeQuotes: false });
+  assert.equal(digest.indirect_clues.length, 3, "第 3 条仍应保留在日报与站内速览中");
+  db.close();
+});
+
+// 5. adapters.ts 飞书分色条（red/orange/purple/blue）、企微 <= 4096B、邮件 HTML 转义与三段式渲染
+await test("adapters.ts 飞书分色条、企微 4096B 截断与邮件三段式 HTML 转义", () => {
+  const alertMeta: IndirectAlertMeta = {
+    version: 1,
+    actor_entity_id: "ent_actor",
+    actor_entity_name: "供应方<script>",
+    relation_id: "rel_1",
+    relation_category: "COMMERCIAL",
+    relation_subtype: "供应",
+    relation_direction: "incoming",
+    evidence_ku_ids: ["ku_1"],
+    evidence_count: 1,
+    who_happened: "关联方「供应方<script>」出现「债务违约」动态",
+    relation_basis: "「供应方<script>」是「宁德时代」的供应方（商业往来·供应）",
+    impact_limitation: "尚未证实对「宁德时代」构成实际影响",
+  };
+  const indirectRiskEntry: DigestEntry = {
+    group_key: "ku:k1",
+    item_id: "item_1",
+    ku_id: "k1",
+    target_entity_id: "ent_1",
+    target_entity_name: "宁德时代",
+    target_entity_names: ["宁德时代"],
+    kind: "indirect",
+    signal_level: "high",
+    event_type: "debt_default",
+    title: "违约",
+    summary: "债务违约",
+    relevance_reason: "legacy",
+    impact_status: "potential",
+    event_time: "2026-12-30T08:00:00Z",
+    time_resolution: "exact",
+    time_grain: "day",
+    source_name: "财联社",
+    source_url: null,
+    sort_at: Date.parse("2026-12-30T08:00:00Z"),
+    read_at: null,
+    related_count: 0,
+    alert_meta: alertMeta,
+    quote: null,
+  };
+
+  // 实时标题与飞书警示橙色条
+  const title = payloadTitle({ kind: "realtime", entry: indirectRiskEntry });
+  assert.ok(title.startsWith("[间接关联预警] 宁德时代 ← 供应方<script>"));
+  const feishuRisk = buildFeishuPayload({ kind: "realtime", entry: indirectRiskEntry }, { baseUrl: "https://ft.test" }) as {
+    card: { header: { template: string }; elements: Array<{ content?: string }> };
+  };
+  assert.equal(feishuRisk.card.header.template, "orange");
+  assert.ok(feishuRisk.card.elements[0].content?.includes("谁出事了"));
+  assert.ok(feishuRisk.card.elements[0].content?.includes("关联依据"));
+  assert.ok(feishuRisk.card.elements[0].content?.includes("影响局限"));
+
+  // 非风险间接预警 -> purple
+  const feishuNonRisk = buildFeishuPayload(
+    { kind: "realtime", entry: { ...indirectRiskEntry, event_type: "restructuring" } },
+    { baseUrl: "https://ft.test" },
+  ) as { card: { header: { template: string } } };
+  assert.equal(feishuNonRisk.card.header.template, "purple");
+
+  // 企微 <= 4096 字节
+  const wecom = buildWecomPayload({ kind: "realtime", entry: indirectRiskEntry }, { baseUrl: "https://ft.test" });
+  assert.ok(Buffer.byteLength(wecom.markdown.content, "utf-8") <= 4096);
+  assert.ok(wecom.markdown.content.includes("谁出事了"));
+
+  // 邮件 HTML 转义 + 三段式
+  const email = buildEmailContent({ kind: "realtime", entry: indirectRiskEntry }, { baseUrl: "https://ft.test" });
+  assert.ok(!email.html.includes("<script>"), "HTML 必须转义 script 标签");
+  assert.ok(email.html.includes("&lt;script&gt;"));
+  assert.ok(email.html.includes("谁出事了"));
+  assert.ok(email.text.includes("影响局限"));
+});
+
+// 6. passesRelationGate 白名单正反例 & buildIndirectAlertMeta 辅助检查
+await test("passesRelationGate 精准白名单正反例验证", () => {
+  const baseRel = {
+    id: "r1", from_id: "e1", from_name: "A", to_id: "e2", to_name: "B",
+    type: "GOVERNANCE:任职", relation_category: "GOVERNANCE" as const, subtype: "任职",
+    verification_status: "explicit" as const, valid_from: null, valid_to: null,
+    reviewed_at: null, evidence_ku_ids: ["k1"], updated_at: 0, last_sync_at: null,
+  };
+  const baseEvent = {
+    ku_id: "k1", event_type: "executive_change", summary: "高管辞职", description: "",
+    event_time: null, published_at: null, first_seen_at: 0, cluster_id: null,
+    source_name: null, source_url: null, source_doc_id: null, evidence_texts: [],
+    time_resolution: null, time_grain: null, confidence: null, participants: [],
+  };
+  assert.equal(passesRelationGate(baseRel, baseEvent), true);
+  assert.equal(passesRelationGate(baseRel, { ...baseEvent, event_type: "product_launch" }), false);
+
+  const meta = buildIndirectAlertMeta({
+    target: { id: "e1", kg_entity_id: "kge1", canonical_name: "目标", entity_type: "Company", resolution_status: "verified", created_at: "", updated_at: "" },
+    actor: { id: "e2", kg_entity_id: "kge2", canonical_name: "高管甲", entity_type: "Person", resolution_status: "verified", created_at: "", updated_at: "" },
+    relation: baseRel,
+    event: baseEvent,
+  });
+  assert.equal(meta.relation_direction, "outgoing");
+  assert.ok(meta.relation_basis.includes("高管任职关联"));
+});
+
+if (failures.length > 0) {
+  console.error(`\n✗ ${failures.length} 个测试失败:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`✓ 全部 ${passed} 个测试通过`);

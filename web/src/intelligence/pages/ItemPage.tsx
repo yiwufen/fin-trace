@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 import { IntelligenceApiError, intelligenceApi, errorMessage } from "../api";
 import type { EvidenceResponse, FeedItem } from "../types";
 import {
-  buildResearchDraft, feedCompaniesLabel, feedHeadline, formatDateTime, impactPresentation, kindPresentation, relationTypeLabel,
+  buildResearchDraft, feedCompaniesLabel, feedHeadline, formatDateTime, impactPresentation, kindPresentation,
+  relationCategoryLabel, relationCategoryTone, relationTypeLabel,
   eventTimeLabel, eventTypeLabel, participantRoleLabel, sameText, signalLevelPresentation, verificationPresentation,
 } from "../format";
 import { currentPath, notifyUnreadChanged } from "../hooks";
@@ -232,24 +233,50 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
 
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
         <SectionTitle>为什么与你有关</SectionTitle>
-        <p className="text-sm text-gray-700 leading-relaxed">{item.relevance_reason}</p>
+        {item.kind === "indirect" && item.alert_meta ? (
+          <div className="rounded-lg bg-violet-50/70 border border-violet-100 p-3.5 space-y-2 text-sm leading-relaxed">
+            <p className="text-gray-900">
+              <span className="font-semibold text-violet-900">1. 谁出事了：</span>
+              {item.alert_meta.who_happened}
+            </p>
+            <p className="text-gray-800">
+              <span className="font-semibold text-violet-900">2. 关系与 KU 依据：</span>
+              {item.alert_meta.relation_basis}
+            </p>
+            <p className="text-xs text-gray-600">
+              <span className="font-semibold text-gray-700">3. 影响局限：</span>
+              {item.alert_meta.impact_limitation}
+            </p>
+          </div>
+        ) : (
+          <p className="text-sm text-gray-700 leading-relaxed">{item.relevance_reason}</p>
+        )}
         {displayRelation && (
           <div className="mt-3 rounded-lg bg-gray-50 border border-gray-100 p-3">
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <span className="font-medium text-gray-800">{displayRelation.from_name}</span>
               <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" /></svg>
               <span className="font-medium text-gray-800">{displayRelation.to_name}</span>
-              <Badge tone="blue">{relationTypeLabel(displayRelation.type)}</Badge>
+              {displayRelation.relation_category ? (
+                <Badge tone={relationCategoryTone(displayRelation.relation_category)}>
+                  {relationCategoryLabel(displayRelation.relation_category)}
+                  {displayRelation.subtype ? `·${displayRelation.subtype}` : ""}
+                </Badge>
+              ) : (
+                <Badge tone="blue">{relationTypeLabel(displayRelation.type)}</Badge>
+              )}
               <Badge tone={verificationPresentation(displayRelation.verification_status).tone}>{verificationPresentation(displayRelation.verification_status).label}</Badge>
+              {displayRelation.source === "neo4j_sync" && <Badge tone="gray">Neo4j 直连边</Badge>}
             </div>
             <p className="text-[11px] text-gray-400 mt-1.5">
-              {displayRelation.valid_from ? `自 ${displayRelation.valid_from.slice(0, 10)}` : ""}
-              {displayRelation.valid_to ? ` 至 ${displayRelation.valid_to.slice(0, 10)}` : ""}
+              {typeof displayRelation.confidence === "number" ? `置信度 ${Math.round(displayRelation.confidence * 100)}%` : ""}
+              {displayRelation.first_seen ? ` · 首次发现 ${displayRelation.first_seen.slice(0, 10)}` : (displayRelation.valid_from ? ` · 自 ${displayRelation.valid_from.slice(0, 10)}` : "")}
+              {displayRelation.last_seen ? ` · 最近发现 ${displayRelation.last_seen.slice(0, 10)}` : (displayRelation.valid_to ? ` 至 ${displayRelation.valid_to.slice(0, 10)}` : "")}
               {displayRelation.evidence_ku_ids.length ? ` · 关系依据 ${displayRelation.evidence_ku_ids.join("、")}` : " · 关系缺少 KU 依据"}
             </p>
           </div>
         )}
-        {item.kind === "indirect" && (
+        {item.kind === "indirect" && !item.alert_meta && (
           <p className="mt-3 text-xs text-violet-700 bg-violet-50 rounded-lg px-3 py-2">
             事件本身未提及「{evidence.target_name}」。这是沿已核验关系得到的线索，值得核查，但尚未证实实际影响。
           </p>

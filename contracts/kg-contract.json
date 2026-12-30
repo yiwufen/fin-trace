@@ -78,6 +78,18 @@
     "quotes_max_symbols": 50,
     "history_max_limit": 500
   },
+  "sync_api": {
+    "base_path": "/api/sync/v1",
+    "cursor_format": "base64url_json_v1",
+    "endpoints": [
+      "/entities/{entity_id}/events",
+      "/events/feed",
+      "/entities/{entity_id}/relations"
+    ],
+    "page_limit_max": 200,
+    "feed_entity_ids_max": 100,
+    "relations_limit_max": 500
+  },
   "error_payload": {
     "transport_is_error": false,
     "field": "error"

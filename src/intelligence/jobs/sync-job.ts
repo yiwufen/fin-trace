@@ -3,6 +3,7 @@
 import type { IntelligenceDatabase } from "../db/database.js";
 import { getEntity, getSyncState, listWatchPreferences } from "../db/repositories.js";
 import { IntelligenceKgGateway, type KgBudget } from "../kg/gateway.js";
+import type { SyncApiClientLike } from "../kg/sync-client.js";
 import type { IntelligenceConfig } from "../config.js";
 import { syncDirectEntity } from "../services/event-sync.js";
 import { syncRelations } from "../services/relation.js";
@@ -27,6 +28,7 @@ export async function runSyncJob(
   config: IntelligenceConfig,
   budget: KgBudget,
   now: number,
+  options: { syncClient?: SyncApiClientLike | null; activeUserIds?: Set<string> } = {},
 ): Promise<JobExecutionResult> {
   const entity = getEntity(db, job.entity_id);
   if (!entity) return { status: "failed", error: "实体不存在，任务终止" };
@@ -43,9 +45,9 @@ export async function runSyncJob(
 
   const gateway = new IntelligenceKgGateway(config.scheduler.budget_per_hour, budget);
   try {
-    const deps = { db, gateway, config, now: () => now };
+    const deps = { db, gateway, config, syncClient: options.syncClient ?? null, now: () => now };
     if (job.type === "relation") {
-      const relOutcome = await syncRelations(deps, entity, now);
+      const relOutcome = await syncRelations(deps, entity, now, { activeUserIds: options.activeUserIds });
       return { status: "done", createdItemIds: relOutcome.createdItemIds, isInitial: false };
     }
     const state = getSyncState(db, entity.id);

@@ -194,6 +194,24 @@ export function generateReliabilityNote(state: ExplorationState): string | null 
   if (state.tool_call_failures > 0)
     notes.push(`${state.tool_call_failures} 次工具调用失败后跳过`);
 
+  if (state.upstream_warnings && state.upstream_warnings.length > 0) {
+    const actionable = state.upstream_warnings.filter((w) => w.code !== "NO_RESULTS");
+    if (actionable.length > 0) {
+      const seen = new Set<string>();
+      const summary: string[] = [];
+      for (const w of actionable) {
+        const item = `[${w.code}] ${w.message}`;
+        if (seen.has(item)) continue;
+        seen.add(item);
+        summary.push(item);
+        if (summary.length >= 3) break;
+      }
+      if (summary.length > 0) {
+        notes.push(`上游图谱降级告警：${summary.join("、")}`);
+      }
+    }
+  }
+
   return notes.length > 0 ? notes.join("；") : null;
 }
 

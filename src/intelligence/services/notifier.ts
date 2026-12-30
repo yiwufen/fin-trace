@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase } from "../db/database.js";
 import type { IntelligenceConfig } from "../config.js";
 import {
-  claimNotificationDelivery, getDigestCursor, getLastEnqueuedDigestCursor,
+  claimNotificationDelivery, countRecentIndirectRealtimePushes, getDigestCursor, getLastEnqueuedDigestCursor,
   getNotificationDeliveryById, getNotificationSettingsRow, insertNotificationDelivery,
   listDigestCandidateUsers, listRealtimeCandidatesForItemIds, listRecentDeliveries,
   markDeliveryFailed, markDeliverySent, markDeliverySkipped, parseWatchSettingsSafe,
@@ -33,6 +33,7 @@ const log = createLogger("intelligence-notifier");
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+const INDIRECT_REALTIME_MAX_PER_24H = 2;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const PRUNE_INTERVAL_MS = 24 * HOUR_MS;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -428,6 +429,7 @@ export class NotificationWorker {
 
     let enqueuedPending = 0;
     const settingsCache = new Map<string, NotificationSettingsRow | null>();
+    const indirectBatchCounts = new Map<string, number>();
 
     for (const rows of byUserGroup.values()) {
       const userId = rows[0].user_id;
@@ -441,6 +443,26 @@ export class NotificationWorker {
       if (channels.length === 0) continue;
 
       const entry = rowToDigestEntry(rows);
+
+      // 门禁 5：同一用户 × 同一目标公司 × 同一关联方 24h 内最多触发 2 条实时间接预警（超额仍留站内流与日报）
+      if (entry.kind === "indirect" && entry.alert_meta?.actor_entity_id) {
+        const pairKey = `${userId}\0${entry.target_entity_id}\0${entry.alert_meta.actor_entity_id}`;
+        let usedCount = indirectBatchCounts.get(pairKey);
+        if (usedCount === undefined) {
+          usedCount = countRecentIndirectRealtimePushes(
+            this.db,
+            userId,
+            entry.target_entity_id,
+            entry.alert_meta.actor_entity_id,
+            now - DAY_MS,
+          );
+        }
+        if (usedCount >= INDIRECT_REALTIME_MAX_PER_24H) {
+          continue;
+        }
+        indirectBatchCounts.set(pairKey, usedCount + 1);
+      }
+
       const payload: DeliveryPayload = { kind: "realtime", entry };
       const title = payloadTitle(payload);
       const clock = getLocalClock(now, settings.timezone);

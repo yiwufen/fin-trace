@@ -6,12 +6,13 @@ import { intelligenceApi, errorMessage } from "../api";
 import type { Anchor, EntityDetail, EntityEventItem, FeedTopic, RelationRecord } from "../types";
 import {
   buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, FEED_TOPICS, formatDate,
-  formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation,
+  formatRelative, limitsWithoutStatusLine, relationCategoryLabel, relationCategoryTone,
+  relationDirectionLabel, relationTypeLabel, resolutionPresentation,
   signalLevelPresentation, syncStatusLine, companyEventTime, eventTypeLabel, participantLabel, syncBadgePresentation,
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
-import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle } from "../components/ui";
+import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle, Toggle } from "../components/ui";
 
 const SYNC_NOTICE = "正在同步，完成后自动更新状态";
 const WATCH_NOTICE = "已关注，正在建立档案";
@@ -181,6 +182,17 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
     }
   }, [entityId, load]);
 
+  const toggleRelationWatch = useCallback(async (relation: RelationRecord, enabled: boolean) => {
+    const previous = relation.watch_enabled ?? true;
+    setRelations((prev) => prev.map((r) => (r.id === relation.id ? { ...r, watch_enabled: enabled } : r)));
+    try {
+      await intelligenceApi.toggleEntityRelationWatch(entityId, relation.id, enabled);
+    } catch (err) {
+      setRelations((prev) => prev.map((r) => (r.id === relation.id ? { ...r, watch_enabled: previous } : r)));
+      setNotice(errorMessage(err, "关系监控开关更新失败"));
+    }
+  }, [entityId]);
+
   if (loading && !detail) return <Loading label="正在加载公司档案…" />;
   if (error && !detail) {
     return (
@@ -275,21 +287,44 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
           <div className="space-y-2">
             {verifiedRelations.map((relation) => {
               const expired = relation.valid_to !== null && relation.valid_to < new Date().toISOString().slice(0, 10);
+              const watchEnabled = relation.watch_enabled ?? true;
+              const evidenceCount = Math.max(relation.evidence_count ?? 0, relation.evidence_ku_ids.length);
               return (
                 <Card key={relation.id} className="p-3.5">
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="text-gray-800 font-medium">{relationName(relation, "from")}</span>
-                    <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" /></svg>
-                    <span className="text-gray-800 font-medium">{relationName(relation, "to")}</span>
-                    <Badge tone="blue">{relationTypeLabel(relation.type)}</Badge>
-                    <Badge tone="green">已核验</Badge>
-                    {expired && <Badge tone="gray">已于 {formatDate(relation.valid_to)} 到期</Badge>}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-sm">
+                        <span className="text-gray-800 font-medium">{relationName(relation, "from")}</span>
+                        <svg className="w-4 h-4 text-gray-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" /></svg>
+                        <span className="text-gray-800 font-medium">{relationName(relation, "to")}</span>
+                        {relation.relation_category && (
+                          <Badge tone={relationCategoryTone(relation.relation_category)}>
+                            {relationCategoryLabel(relation.relation_category)}
+                            {relation.subtype ? `·${relation.subtype}` : ""}
+                          </Badge>
+                        )}
+                        {!relation.relation_category && <Badge tone="blue">{relationTypeLabel(relation.type)}</Badge>}
+                        <Badge tone="green">已核验</Badge>
+                        {expired && <Badge tone="gray">已于 {formatDate(relation.valid_to)} 到期</Badge>}
+                      </div>
+                      <p className="text-[11px] text-gray-400 mt-1.5">
+                        {relationDirectionLabel(relation, entity.id)}
+                        {typeof relation.confidence === "number" ? ` · 置信度 ${Math.round(relation.confidence * 100)}%` : ""}
+                        {relation.valid_from ? ` · 自 ${formatDate(relation.valid_from)}` : ""}
+                        {evidenceCount > 0 ? ` · 依据 ${evidenceCount} 条 KU` : " · 缺少 KU 依据"}
+                      </p>
+                    </div>
+                    {detail.watching && (
+                      <label className="shrink-0 flex items-center gap-2 min-h-[44px] pl-1 text-xs text-gray-600 cursor-pointer">
+                        <span className="hidden sm:inline text-[11px] text-gray-400">{watchEnabled ? "监控中" : "已暂停"}</span>
+                        <Toggle
+                          checked={watchEnabled}
+                          onChange={(v) => void toggleRelationWatch(relation, v)}
+                          label={`监控与 ${relationName(relation, relation.from_id === entity.id ? "to" : "from")} 的关联预警`}
+                        />
+                      </label>
+                    )}
                   </div>
-                  <p className="text-[11px] text-gray-400 mt-1.5">
-                    {relationDirectionLabel(relation, entity.id)}
-                    {relation.valid_from ? ` · 自 ${formatDate(relation.valid_from)}` : ""}
-                    {relation.evidence_ku_ids.length ? ` · 依据 ${relation.evidence_ku_ids.length} 条 KU` : " · 缺少 KU 依据"}
-                  </p>
                 </Card>
               );
             })}
