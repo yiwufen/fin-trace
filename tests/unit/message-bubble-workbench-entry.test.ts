@@ -39,6 +39,20 @@ type MessageBubbleModule = {
   MessageBubble: (props: { message: ChatMessage; onOpenResearch?: (summary: ExplorationSummary) => void }) => unknown;
 };
 let loader: Promise<MessageBubbleModule> | null = null;
+
+test("行情消息回放保留快照、涨跌与歧义候选，不显示图谱工作台", async () => {
+  const html = await renderHtml(userToolResultMessage(JSON.stringify({
+    kind: "market", degraded: true,
+    quotes: [{ name: "腾讯控股", secid: "116.00700", price: 310, change: -2, change_pct: -0.64,
+      market_time: "15:55", source: "mock", stale: true, as_of: "15:56" }],
+    unresolved: [{ symbol: "000001", reason: "ambiguous", candidates: [
+      { name: "平安银行", secid: "0.000001" }, { name: "上证指数", secid: "1.000001" },
+    ] }],
+  })), true);
+  for (const value of ["行情已降级", "旧快照", "15:55", "15:56", "mock", "310.00", "-0.64%", "text-green-700",
+    "平安银行", "上证指数", "1.000001", "0.000001", "请确认"]) assert.ok(html.includes(value), value);
+  assert.doesNotMatch(html, /调查工作台|未发现相关线索/);
+});
 function loadMessageBubble(): Promise<MessageBubbleModule> {
   loader ??= (async () => {
     const outDir = resolve("node_modules/.cache/fin-trace-tests");

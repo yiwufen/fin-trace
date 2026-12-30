@@ -24,6 +24,8 @@ import { readConfig } from "../agent/config.js";
 import { runExploration } from "../agent/loop.js";
 import type { StepEvent, ExplorationInput } from "../agent/state.js";
 import { categorize } from "../tool-categories.js";
+import { directMarketQuery, isMarketTool, MARKET_TOOLS, queryMarket } from "./market.js";
+import type { MarketCall } from "../intelligence/kg/market.js";
 
 const log = createLogger("chat");
 import type {
@@ -91,7 +93,26 @@ export async function handleUserMessage(
   broadcast: BroadcastFn,
   mode: ChatMode = "human",
   signal?: AbortSignal,
+  marketCall?: MarketCall,
 ): Promise<ChatMessage[]> {
+  const direct = directMarketQuery(userMessage);
+  if (direct) {
+    const id = randomUUID();
+    const event = { tool_name: direct.name, tool_use_id: id };
+    signal?.throwIfAborted();
+    broadcast("tool_start", { ...event, args: direct.input });
+    const result = await queryMarket(direct.name, direct.input, signal, marketCall);
+    broadcast("tool_result", { ...event, result });
+    const messages: ChatMessage[] = [{
+      role: "assistant", created_at: new Date().toISOString(),
+      content: [
+        { type: "tool_use", id, ...direct },
+        { type: "tool_result", tool_use_id: id, content: JSON.stringify(result) },
+      ],
+    }];
+    broadcast("message_complete", { messages });
+    return messages;
+  }
   const apiMessages: MessageParam[] = historyToApiMessages(history);
 
   // 追加当前用户消息
@@ -100,7 +121,7 @@ export async function handleUserMessage(
     content: userMessage,
   });
 
-  return runOuterTurn(apiMessages, broadcast, mode, signal);
+  return runOuterTurn(apiMessages, broadcast, mode, signal, marketCall);
 }
 
 // ─── ChatMessage[] → MessageParam[] ───
@@ -180,6 +201,7 @@ async function runOuterTurn(
   broadcast: BroadcastFn,
   mode: ChatMode,
   signal?: AbortSignal,
+  marketCall?: MarketCall,
 ): Promise<ChatMessage[]> {
   const newMessages: ChatMessage[] = [];
   const config = readConfig();
@@ -203,7 +225,7 @@ async function runOuterTurn(
       max_tokens: config.llm.max_tokens,
       system: systemPrompt,
       messages: apiMessages,
-      tools: [GRAPH_EXPLORE_TOOL],
+      tools: [GRAPH_EXPLORE_TOOL, ...MARKET_TOOLS],
       signal,
     });
 
@@ -317,6 +339,10 @@ async function runOuterTurn(
     const serialCalls: LlmToolUseBlock[] = [];
 
     for (const tb of toolUseBlocks) {
+      if (isMarketTool(tb.name)) {
+        parallelCalls.push(tb);
+        continue;
+      }
       if (tb.name !== "graph_explore") continue;
       (categorize(tb.name) === "parallel" ? parallelCalls : serialCalls).push(tb);
     }
@@ -333,6 +359,12 @@ async function runOuterTurn(
     async function executeOneToolCall(tb: LlmToolUseBlock): Promise<void> {
       const args = (tb.input as Record<string, unknown>) ?? {};
       try {
+        if (isMarketTool(tb.name)) {
+          const result = await queryMarket(tb.name, args, signal, marketCall);
+          broadcast("tool_result", { tool_name: tb.name, tool_use_id: tb.id, result });
+          resultByToolUseId.set(tb.id, { summaryJson: JSON.stringify(result) });
+          return;
+        }
         const explorationInput: ExplorationInput = {
           goal: typeof args.goal === "string" ? args.goal : "",
           seed_entities: Array.isArray(args.seed_entities)

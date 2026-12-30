@@ -2,6 +2,7 @@ import type { SendFailure } from "../chat-send";
 import { useCallback, useMemo, useRef, useEffect, useState } from "react";
 import type { ChatMessage, TurnSegment, ToolSegment } from "../types";
 import { MessageBubble, ExplorationResultInline } from "./MessageBubble";
+import { MarketCard } from "./MarketCard";
 import { ChatInput } from "./ChatInput";
 import { StreamingText } from "./StreamingText";
 import { StepProgress } from "./StepProgress";
@@ -185,6 +186,10 @@ function EmptyState({ suggestions, personalized, onPick }: {
 
 function ExplorationBlock({ segment, onOpenResearch }: { segment: ToolSegment; onOpenResearch: (summary: import("../types").ExplorationSummary) => void }) {
   const isRunning = segment.status === "running";
+  if (segment.result && "kind" in segment.result) return <MarketCard result={segment.result} />;
+  if (segment.tool_name !== "graph_explore") {
+    return <p className="text-sm text-gray-500">{isRunning ? "正在查询行情…" : segment.error}</p>;
+  }
   const hasAnalysisSteps = segment.steps.some(
     (s) => s.type === "analyzing_events" || s.type === "extracting_findings" || s.type === "building_threads" || s.type === "validating"
   );

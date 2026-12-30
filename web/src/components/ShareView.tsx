@@ -2,7 +2,7 @@ import { recoverTurn, watchHandshake, sendTurn, stopTurn, releaseDelivery, type 
 import { useState, useCallback, useRef, useEffect } from "react";
 import type {
   ChatMessage, ChatContentBlock, TurnSegment,
-  StepEvent, ToolStartEvent, ExplorationSummary,
+  StepEvent, ToolStartEvent, ToolResultEvent,
 } from "../types";
 import {
   getPublicTokenInfo, sendPublicChat, cancelPublicChat, createPublicSSEConnection,
@@ -195,7 +195,7 @@ export function ShareView({ token }: Props) {
       onToolResult: (e) => {
         const d = sessionsRef.current.get(sessionId);
         if (!d) return;
-        const ev = e as { tool_use_id?: string; result?: ExplorationSummary; is_error?: boolean; error?: string };
+        const ev = e as ToolResultEvent;
         const tid = ev.tool_use_id;
         if (!tid) return;
         d.segments = d.segments.map((s) => {

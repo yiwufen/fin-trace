@@ -153,13 +153,19 @@ export interface TextSegment {
   streaming: boolean;
 }
 
+export interface MarketResult extends Record<string, unknown> {
+  kind: "market";
+  query?: Record<string, unknown>;
+  range?: Record<string, unknown>;
+}
+
 export interface ToolSegment {
   type: "tool";
   tool_use_id: string;
   tool_name: string;
   args: Record<string, unknown>;
   steps: StepEvent[];
-  result: ExplorationSummary | null;
+  result: ExplorationSummary | MarketResult | null;
   status: "running" | "completed" | "error";
   error?: string;
 }
@@ -235,7 +241,7 @@ export interface ToolStartEvent {
 export interface ToolResultEvent {
   tool_name: string;
   tool_use_id: string;
-  result?: ExplorationSummary;
+  result?: ExplorationSummary | MarketResult;
   is_error?: boolean;
   error?: string;
 }
