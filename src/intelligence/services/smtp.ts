@@ -256,11 +256,38 @@ class SmtpClientSession {
 
   destroy(): void {
     this.unbindSocket(this.socket);
-    this.socket.destroy();
+    // 销毁前保留空 error 监听，避免底层关闭瞬间异步触发 ECONNRESET/EPIPE 导致 Unhandled 'error' event
+    this.socket.on("error", () => {});
+    this.failPending(new SmtpError("SMTP 会话已关闭", { retryable: true }));
+    if (!this.socket.destroyed) {
+      this.socket.destroy();
+    }
   }
 }
 
-export async function sendSmtpMail(config: SmtpConfig, message: SmtpMessage): Promise<SmtpSendResult> {
+function isLoopbackHost(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return clean === "localhost" || clean === "::1" || /^127(?:\.\d{1,3}){3}$/.test(clean);
+}
+
+function destroySocketSafely(socket: net.Socket | tls.TLSSocket | null): void {
+  if (!socket) return;
+  socket.removeAllListeners();
+  socket.on("error", () => {});
+  if (!socket.destroyed) {
+    socket.destroy();
+  }
+}
+
+export interface SmtpTransportDeps {
+  netConnect?: (options: { host: string; port: number }, listener: () => void) => net.Socket;
+}
+
+export async function sendSmtpMail(
+  config: SmtpConfig,
+  message: SmtpMessage,
+  deps: SmtpTransportDeps = {},
+): Promise<SmtpSendResult> {
   if (!isSmtpConfigured(config)) {
     throw new SmtpError("服务端尚未配置 SMTP 邮件服务", { retryable: false });
   }
@@ -269,21 +296,45 @@ export async function sendSmtpMail(config: SmtpConfig, message: SmtpMessage): Pr
   assertSafeSmtpValue(message.subject, "邮件主题");
 
   const { messageId, raw } = buildMimeMessage(safeFrom, config.from_name, message);
-  const timeoutMs = Math.max(2_000, config.timeout_ms || 15_000);
+  const timeoutMs = Math.max(100, config.timeout_ms || 15_000);
 
+  let rawSocket: net.Socket | tls.TLSSocket | null = null;
   let session: SmtpClientSession | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let aborted = false;
+
+  const abortAndCleanup = (): void => {
+    aborted = true;
+    session?.destroy();
+    destroySocketSafely(rawSocket);
+  };
 
   const run = async (): Promise<SmtpSendResult> => {
     const socket = await new Promise<net.Socket | tls.TLSSocket>((resolve, reject) => {
+      const onConnect = (s: net.Socket | tls.TLSSocket) => {
+        if (aborted) {
+          destroySocketSafely(s);
+          reject(new SmtpError("SMTP 发送超时", { retryable: true }));
+          return;
+        }
+        resolve(s);
+      };
       if (config.secure) {
-        const s = tls.connect({ host: config.host, port: config.port, servername: config.host }, () => resolve(s));
+        const s = tls.connect({ host: config.host, port: config.port, servername: config.host }, () => onConnect(s));
+        rawSocket = s;
         s.once("error", (err) => reject(new SmtpError(`SMTPS 连接失败：${err.message}`, { retryable: true })));
       } else {
-        const s = net.connect({ host: config.host, port: config.port }, () => resolve(s));
+        const connectFn = deps.netConnect ?? ((opts, cb) => net.connect(opts, cb));
+        const s = connectFn({ host: config.host, port: config.port }, () => onConnect(s));
+        rawSocket = s;
         s.once("error", (err) => reject(new SmtpError(`SMTP 连接失败：${err.message}`, { retryable: true })));
       }
     });
+
+    if (aborted) {
+      destroySocketSafely(socket);
+      throw new SmtpError("SMTP 发送超时", { retryable: true });
+    }
 
     session = new SmtpClientSession(socket);
     const greeting = await session.readResponse();
@@ -297,12 +348,20 @@ export async function sendSmtpMail(config: SmtpConfig, message: SmtpMessage): Pr
     const ehloHost = safeFrom.split("@")[1] || "fin-trace.local";
     let ehlo = await session.command(`EHLO ${ehloHost}`, [250]);
     let capabilities = ehlo.lines.join("\n").toUpperCase();
+    let tlsActive = config.secure;
 
-    if (!config.secure && capabilities.includes("STARTTLS")) {
+    if (!tlsActive && capabilities.includes("STARTTLS")) {
       await session.command("STARTTLS", [220]);
       await session.upgradeStartTls(config.host);
+      tlsActive = true;
       ehlo = await session.command(`EHLO ${ehloHost}`, [250]);
       capabilities = ehlo.lines.join("\n").toUpperCase();
+    }
+
+    if (config.user || config.pass) {
+      if (!tlsActive && !isLoopbackHost(config.host)) {
+        throw new SmtpError("非本地 SMTP 认证要求加密传输，服务端未支持 STARTTLS，已拒绝明文发送凭据", { retryable: false });
+      }
     }
 
     if (config.user) {
@@ -316,6 +375,10 @@ export async function sendSmtpMail(config: SmtpConfig, message: SmtpMessage): Pr
         await session.command(Buffer.from(config.user, "utf-8").toString("base64"), [334]);
         await session.command(Buffer.from(config.pass, "utf-8").toString("base64"), [235]);
       }
+    }
+
+    if (aborted) {
+      throw new SmtpError("SMTP 发送超时", { retryable: true });
     }
 
     await session.command(`MAIL FROM:<${safeFrom}>`, [250]);
@@ -335,7 +398,7 @@ export async function sendSmtpMail(config: SmtpConfig, message: SmtpMessage): Pr
       run(),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          session?.destroy();
+          abortAndCleanup();
           reject(new SmtpError("SMTP 发送超时", { retryable: true }));
         }, timeoutMs);
         timer.unref();
@@ -343,6 +406,6 @@ export async function sendSmtpMail(config: SmtpConfig, message: SmtpMessage): Pr
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    (session as SmtpClientSession | null)?.destroy();
+    abortAndCleanup();
   }
 }

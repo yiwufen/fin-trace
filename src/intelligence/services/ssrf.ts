@@ -122,10 +122,9 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   if (version !== 6) return true;
   const groups = expandIpv6(ip);
   if (!groups) return true;
-  // ::/128 (unspecified) or ::1/128 (loopback)
-  const first7Zero = groups.slice(0, 7).every((g) => g === 0);
-  if (first7Zero && (groups[7] === 0 || groups[7] === 1)) return true;
-  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> unpack and check IPv4
+  // ::/96（涵盖 ::/128、::1/128 及已弃用 IPv4-compatible ::0.0.0.0/96 如 ::127.0.0.1）
+  if (groups.slice(0, 6).every((g) => g === 0)) return true;
+  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> 解包检查 IPv4
   if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
     const a = (groups[6] >> 8) & 0xff;
     const b = groups[6] & 0xff;
@@ -133,10 +132,22 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     const d = groups[7] & 0xff;
     return isPrivateIpv4(`${a}.${b}.${c}.${d}`);
   }
+  // 64:ff9b::/96 与 64:ff9b:1::/48 (NAT64 过渡前缀)
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && (groups[2] === 0x0001 || groups.slice(2, 6).every((g) => g === 0))) {
+    return true;
+  }
+  // 100::/64 (RFC 6666 Discard-Only)
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
+  // 2001::/32 (Teredo 隧道过渡前缀)
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) return true;
+  // 2002::/16 (6to4 过渡前缀)
+  if (groups[0] === 0x2002) return true;
   // fc00::/7 (unique local)
   if ((groups[0] & 0xfe00) === 0xfc00) return true;
   // fe80::/10 (link-local)
   if ((groups[0] & 0xffc0) === 0xfe80) return true;
+  // fec0::/10 (已弃用 site-local)
+  if ((groups[0] & 0xffc0) === 0xfec0) return true;
   // ff00::/8 (multicast)
   if ((groups[0] & 0xff00) === 0xff00) return true;
   // 2001:db8::/32 (documentation)

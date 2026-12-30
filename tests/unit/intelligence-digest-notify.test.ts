@@ -9,8 +9,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { openIntelligenceDatabase, type IntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import { MIGRATIONS, runMigrations } from "../../src/intelligence/db/migrations.js";
 import {
-  attachPath, dismissItem, ensureEntity, getDigestCursor, getNotificationSettingsRow, insertWatch,
-  listRecentDeliveries, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertRelation,
+  attachPath, dismissItem, ensureEntity, getDigestCursor, getNotificationSettingsRow, insertNotificationDelivery,
+  insertWatch, listQuietDeferredItemIds, listRecentDeliveries, upsertEvent, upsertEventParticipant,
+  upsertIntelligenceItem, upsertRelation,
 } from "../../src/intelligence/db/repositories.js";
 import { DEFAULT_INTELLIGENCE_CONFIG, resolveIntelligenceConfig, type IntelligenceConfig } from "../../src/intelligence/config.js";
 import { isHighPriorityRealtimeSignal, isRealtimePushAllowed } from "../../src/intelligence/services/signal.js";
@@ -27,6 +28,7 @@ import { getLocalClock, isInQuietHours, NotificationWorker } from "../../src/int
 import { handleIntelligenceRequest } from "../../src/intelligence/handler.js";
 import type { IntelligenceModule } from "../../src/intelligence/index.js";
 import type { DigestEntry } from "../../src/intelligence/types.js";
+import { resolveFeishuSecretPatch } from "../../web/src/intelligence/components/NotificationSettingsSection.js";
 
 const failures: string[] = [];
 let passed = 0;
@@ -815,6 +817,153 @@ await test("handler: /digest, /notifications/settings 脱敏与三态更新、SS
   } finally {
     db.close();
   }
+});
+
+// ─── 7. 阶段 2 盲审修复回归测试（P1 + P2-1..P2-4） ───
+
+await test("P1 smtp: 超时立即销毁 socket 防泄漏与后台发信，且销毁阶段不触发未捕获 error", async () => {
+  let serverSocketClosed = false;
+  const hungServer = net.createServer((socket) => {
+    socket.on("close", () => { serverSocketClosed = true; });
+    // 故意不返回 220 greeting，模拟连接卡死超时
+  });
+  await new Promise<void>((resolve) => hungServer.listen(0, "127.0.0.1", resolve));
+  const addr = hungServer.address() as net.AddressInfo;
+  try {
+    await assert.rejects(
+      () => sendSmtpMail(
+        {
+          host: "127.0.0.1",
+          port: addr.port,
+          secure: false,
+          user: "",
+          pass: "",
+          from: "sender@fin.local",
+          from_name: "fin-trace",
+          timeout_ms: 150,
+        },
+        { to: "bob@example.com", subject: "timeout", text: "t", html: "<p>h</p>" },
+      ),
+      (err: unknown) => err instanceof SmtpError && err.retryable === true && err.message.includes("超时"),
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(serverSocketClosed, true, "超时后底层 socket 应已被销毁关闭");
+  } finally {
+    await new Promise<void>((resolve) => hungServer.close(() => resolve()));
+  }
+});
+
+await test("P2-1 ssrf: 拦截 IPv6 保留与过渡地址段（IPv4-compatible / NAT64 / 6to4 / Teredo / discard / site-local）", () => {
+  const blockedIpv6 = [
+    "::127.0.0.1",             // IPv4-compatible ::0.0.0.0/96
+    "::0.0.0.1",               // ::/96
+    "64:ff9b::127.0.0.1",      // NAT64 64:ff9b::/96
+    "64:ff9b:1::1",            // NAT64 64:ff9b:1::/48
+    "2002:7f00:0001::1",       // 6to4 2002::/16
+    "2001:0000:4136:e378::1",  // Teredo 2001::/32
+    "100::1",                  // Discard 100::/64
+    "fec0::1",                 // Deprecated site-local fec0::/10
+  ];
+  for (const ip of blockedIpv6) {
+    assert.equal(isPrivateOrReservedIp(ip), true, `应拦截 IPv6 过渡/保留地址: ${ip}`);
+  }
+  assert.equal(isPrivateOrReservedIp("2606:4700:4700::1111"), false, "公网 IPv6 不应误杀");
+});
+
+await test("P2-2 smtp: 非本地主机明文无 STARTTLS 时拒绝发送 AUTH 凭据（防降级窃取）", async () => {
+  const commands: string[] = [];
+  const plainServer = net.createServer((socket) => {
+    let buf = "";
+    socket.write("220 plain.smtp.example ESMTP ready\r\n");
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf-8");
+      while (true) {
+        const idx = buf.indexOf("\r\n");
+        if (idx === -1) break;
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        commands.push(line);
+        if (line.toUpperCase().startsWith("EHLO ")) {
+          // 刻意不声明 STARTTLS（模拟中间人剥离）
+          socket.write("250-plain.smtp.example\r\n250 AUTH PLAIN LOGIN\r\n");
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => plainServer.listen(0, "127.0.0.1", resolve));
+  const addr = plainServer.address() as net.AddressInfo;
+  try {
+    await assert.rejects(
+      () => sendSmtpMail(
+        {
+          host: "smtp.remote-provider.example",
+          port: addr.port,
+          secure: false,
+          user: "alice@remote.example",
+          pass: "secret-password",
+          from: "alice@remote.example",
+          from_name: "fin-trace",
+          timeout_ms: 2000,
+        },
+        { to: "bob@example.com", subject: "test", text: "t", html: "<p>h</p>" },
+        { netConnect: (_opts, cb) => net.connect({ host: "127.0.0.1", port: addr.port }, cb) },
+      ),
+      (err: unknown) => err instanceof SmtpError && err.retryable === false && err.message.includes("STARTTLS"),
+    );
+    assert.equal(commands.some((c) => c.toUpperCase().startsWith("AUTH ")), false, "绝不能在未加密连接上发送 AUTH 指令");
+  } finally {
+    await new Promise<void>((resolve) => plainServer.close(() => resolve()));
+  }
+});
+
+await test("P2-3 repositories: 仅勿扰时段静默条目计入 quiet_deferred，通道关闭跳过不误标", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  try {
+    const now = Date.UTC(2026, 11, 30, 0, 30, 0);
+    const userId = "u_skip_sep";
+    insertNotificationDelivery(db, {
+      user_id: userId,
+      channel: "feishu",
+      kind: "realtime",
+      idempotency_key: "rt:u_skip_sep:feishu:ku:quiet1",
+      item_id: "item_quiet",
+      status: "skipped",
+      max_attempts: 4,
+      next_attempt_at: now,
+      payload_json: "{}",
+      title: "夜间静默",
+      last_error: "勿扰时段（22:30–07:30）已静默，已并入次日晨报",
+      now: now - 3_600_000,
+    });
+    insertNotificationDelivery(db, {
+      user_id: userId,
+      channel: "feishu",
+      kind: "realtime",
+      idempotency_key: "rt:u_skip_sep:feishu:ku:closed1",
+      item_id: "item_channel_closed",
+      status: "skipped",
+      max_attempts: 4,
+      next_attempt_at: now,
+      payload_json: "{}",
+      title: "通道已关闭",
+      last_error: "飞书通道已关闭或地址已清空",
+      now: now - 3_600_000,
+    });
+
+    const deferred = listQuietDeferredItemIds(db, userId, now - 24 * 3_600_000);
+    assert.deepEqual(deferred, ["item_quiet"]);
+  } finally {
+    db.close();
+  }
+});
+
+await test("P2-4 ui: 飞书 Secret 更换留空保留原值、输入新值覆盖、清除显式传 null", () => {
+  assert.equal(resolveFeishuSecretPatch("keep", ""), undefined);
+  assert.equal(resolveFeishuSecretPatch("keep", "ignored"), undefined);
+  assert.equal(resolveFeishuSecretPatch("replace", ""), undefined);
+  assert.equal(resolveFeishuSecretPatch("replace", "   "), undefined);
+  assert.equal(resolveFeishuSecretPatch("replace", " new-secret "), "new-secret");
+  assert.equal(resolveFeishuSecretPatch("clear", ""), null);
 });
 
 // ─── 汇总 ───

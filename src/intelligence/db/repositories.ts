@@ -1868,6 +1868,7 @@ export function listQuietDeferredItemIds(
   return db.all<{ item_id: string }>(
     `SELECT DISTINCT item_id FROM notification_deliveries
      WHERE user_id = ? AND kind = 'realtime' AND status = 'skipped'
+       AND last_error LIKE '勿扰时段（%'
        AND item_id IS NOT NULL AND created_at >= ?`,
     userId, sinceMs,
   ).map((r) => r.item_id);

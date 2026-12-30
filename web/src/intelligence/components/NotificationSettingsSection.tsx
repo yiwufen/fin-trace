@@ -46,12 +46,27 @@ function statusBadge(status: DeliveryStatus): { label: string; tone: Tone } {
   }
 }
 
+export type FeishuSecretEditMode = "keep" | "replace" | "clear";
+
+/** 飞书 Secret 三态提交映射：keep 保持不变；replace 仅在输入非空时覆盖；clear 显式清空 */
+export function resolveFeishuSecretPatch(
+  mode: FeishuSecretEditMode,
+  input: string,
+): string | null | undefined {
+  if (mode === "clear") return null;
+  if (mode === "replace") {
+    const trimmed = input.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return undefined;
+}
+
 interface FormState {
   feishu_enabled: boolean;
   feishu_webhook_input: string;
   feishu_webhook_dirty: boolean;
   feishu_secret_input: string;
-  feishu_secret_dirty: boolean;
+  feishu_secret_mode: FeishuSecretEditMode;
   wecom_enabled: boolean;
   wecom_webhook_input: string;
   wecom_webhook_dirty: boolean;
@@ -75,7 +90,7 @@ function formFromView(v: NotificationSettingsView): FormState {
     feishu_webhook_input: "",
     feishu_webhook_dirty: false,
     feishu_secret_input: "",
-    feishu_secret_dirty: false,
+    feishu_secret_mode: v.feishu_secret_configured ? "keep" : "replace",
     wecom_enabled: v.wecom_enabled,
     wecom_webhook_input: "",
     wecom_webhook_dirty: false,
@@ -141,9 +156,11 @@ export function NotificationSettingsSection(): ReactNode {
   useEffect(() => { void loadAll(); }, [loadAll]);
 
   const isDirty = useCallback((f: FormState, v: NotificationSettingsView): boolean => {
+    const secretChanged = f.feishu_secret_mode === "clear"
+      || (f.feishu_secret_mode === "replace" && f.feishu_secret_input.trim().length > 0);
     return f.feishu_enabled !== v.feishu_enabled
       || f.feishu_webhook_dirty
-      || f.feishu_secret_dirty
+      || secretChanged
       || f.wecom_enabled !== v.wecom_enabled
       || f.wecom_webhook_dirty
       || f.email_enabled !== v.email_enabled
@@ -180,8 +197,9 @@ export function NotificationSettingsSection(): ReactNode {
     if (f.feishu_webhook_dirty) {
       patch.feishu_webhook_url = f.feishu_webhook_input.trim() || null;
     }
-    if (f.feishu_secret_dirty) {
-      patch.feishu_secret = f.feishu_secret_input.trim() || null;
+    const secretPatch = resolveFeishuSecretPatch(f.feishu_secret_mode, f.feishu_secret_input);
+    if (secretPatch !== undefined) {
+      patch.feishu_secret = secretPatch;
     }
     if (f.wecom_webhook_dirty) {
       patch.wecom_webhook_url = f.wecom_webhook_input.trim() || null;
@@ -321,37 +339,64 @@ export function NotificationSettingsSection(): ReactNode {
             </Field>
           )}
 
-          {view.feishu_secret_configured && !form.feishu_secret_dirty ? (
+          {view.feishu_secret_configured && form.feishu_secret_mode === "keep" ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 text-xs">
               <span className="text-gray-600">已配置签名密钥（Secret 已脱敏保护）</span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => updateForm({ feishu_secret_dirty: true, feishu_secret_input: "" })}
+                  onClick={() => updateForm({ feishu_secret_mode: "replace", feishu_secret_input: "" })}
                   className="text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
                 >
                   更换
                 </button>
                 <button
                   type="button"
-                  onClick={() => updateForm({ feishu_secret_dirty: true, feishu_secret_input: "" })}
+                  onClick={() => updateForm({ feishu_secret_mode: "clear", feishu_secret_input: "" })}
                   className="text-red-600 hover:text-red-800 font-medium cursor-pointer"
                 >
                   清除
                 </button>
               </div>
             </div>
+          ) : form.feishu_secret_mode === "clear" ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs">
+              <span className="text-amber-800">点击「保存设置」后将清除已配置的签名密钥</span>
+              <button
+                type="button"
+                onClick={() => updateForm({ feishu_secret_mode: "keep", feishu_secret_input: "" })}
+                className="text-blue-600 hover:text-blue-800 font-medium cursor-pointer shrink-0"
+              >
+                撤销
+              </button>
+            </div>
           ) : (
-            <Field label="签名密钥 Secret（可选）" hint="若飞书机器人启用了「签名校验」，请填写对应密钥">
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={form.feishu_secret_input}
-                onChange={(e) => updateForm({ feishu_secret_dirty: true, feishu_secret_input: e.target.value })}
-                placeholder="可选，留空表示不启用签名校验"
-                className={inputClass}
-              />
-            </Field>
+            <div className="space-y-1.5">
+              <Field
+                label="签名密钥 Secret（可选）"
+                hint={view.feishu_secret_configured ? "输入新密钥以替换原密钥；留空直接保存将保留原密钥" : "若飞书机器人启用了「签名校验」，请填写对应密钥"}
+              >
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={form.feishu_secret_input}
+                  onChange={(e) => updateForm({ feishu_secret_mode: "replace", feishu_secret_input: e.target.value })}
+                  placeholder={view.feishu_secret_configured ? "输入新的签名密钥（留空保留原值）" : "可选，留空表示不启用签名校验"}
+                  className={inputClass}
+                />
+              </Field>
+              {view.feishu_secret_configured && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => updateForm({ feishu_secret_mode: "keep", feishu_secret_input: "" })}
+                    className="text-xs text-gray-500 hover:text-gray-800 cursor-pointer"
+                  >
+                    取消更换
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {testFeedback.feishu && (
