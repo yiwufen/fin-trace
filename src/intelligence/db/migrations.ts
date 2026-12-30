@@ -202,6 +202,56 @@ ALTER TABLE watchlists ADD COLUMN baseline_ms INTEGER;
 ALTER TABLE watchlists ADD COLUMN display_name TEXT;
 `,
   },
+  {
+    version: 7,
+    name: "market-bindings",
+    // 公司共享自动匹配。个人校准跟随关注记录，空串表示主动解绑，NULL 表示沿用公司匹配。
+    sql: `
+ALTER TABLE entities ADD COLUMN market_secid TEXT;
+ALTER TABLE entities ADD COLUMN market_symbol TEXT;
+ALTER TABLE entities ADD COLUMN market_name TEXT;
+ALTER TABLE entities ADD COLUMN market_bound_at INTEGER;
+ALTER TABLE watchlists ADD COLUMN market_override TEXT;
+ALTER TABLE watchlists ADD COLUMN market_override_name TEXT;
+`,
+  },
+  {
+    version: 8,
+    name: "market-authority-and-watch-generation",
+    sql: `
+ALTER TABLE entities ADD COLUMN market_authoritative INTEGER NOT NULL DEFAULT 0;
+-- V7 权威画像总是写入主体全称。丢弃来自前缀别名的旧推断，保留个人选择。
+UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL
+ WHERE market_secid IS NOT NULL AND market_name <> canonical_name;
+ALTER TABLE watchlists ADD COLUMN watch_generation TEXT;
+UPDATE watchlists SET watch_generation=lower(hex(randomblob(16)));
+CREATE TRIGGER watch_generation_after_insert AFTER INSERT ON watchlists
+BEGIN
+  UPDATE watchlists SET watch_generation=lower(hex(randomblob(16)))
+    WHERE user_id=NEW.user_id AND entity_id=NEW.entity_id;
+END;
+`,
+  },
+  {
+    version: 9,
+    name: "market-profile-order-and-match-state",
+    sql: `
+ALTER TABLE entities ADD COLUMN market_profile_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE entities ADD COLUMN market_match_state TEXT;
+-- 旧版空结果未区分无候选和待确认，下次补齐时重新判断。
+UPDATE entities SET market_bound_at=NULL WHERE market_secid IS NULL;
+INSERT INTO schema_meta(key,value) VALUES ('market_profile_order','0');
+`,
+  },
+  {
+    version: 10,
+    name: "invalidate-inferred-market-coverage",
+    sql: `
+-- V9 依据名称后缀推断的状态无法区分无候选和范围外股票。保留绑定和同名多股。
+UPDATE entities SET market_bound_at=NULL, market_match_state=NULL
+WHERE market_secid IS NULL AND market_match_state IN ('unsupported','unmatched');
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

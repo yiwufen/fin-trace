@@ -66,6 +66,7 @@ export interface SyncStatus {
 }
 
 export interface WatchlistEntry {
+  unread_count?: number;
   entity_id: string;
   canonical_name: string;
   /** 用户关注时搜索命中的名称；为空时显示档案名 */
@@ -234,4 +235,17 @@ export interface FeedQuery {
   unread?: boolean;
   cursor?: string | null;
   limit?: number;
+}
+
+export interface Stock { secid: string; symbol: string; name: string }
+export interface Quote {
+  secid: string; price: number | null; change: number | null; change_pct: number | null;
+  open: number | null; high: number | null; low: number | null;
+  source: string | null; market_time: string | null; stale: boolean; as_of: string | null;
+}
+export interface WatchQuote { entity_id: string; secid: string | null; quote: Quote | null; pending: boolean; degraded: boolean }
+export interface Bar { date: string; open: number; close: number; high: number; low: number }
+export interface Anchor { date: string; risk: boolean; event: EventRecord }
+export type Market = { status: "unsupported" | "no_results" | "ambiguous" | "unmatched" | "unbound" | "unavailable" } | {
+  status: "bound"; stock: Stock; quote: Quote | null; bars: Bar[]; history_stale: boolean; anchors: Anchor[];
 }

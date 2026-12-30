@@ -1,4 +1,6 @@
 // 关注页 — 搜索候选、确认身份、连续关注/取消、提醒偏好与同步进度
+import { QuoteLabel } from "../components/MarketPanel";
+import type { WatchQuote } from "../types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
@@ -32,6 +34,27 @@ export function WatchlistPage(): ReactNode {
   const indirectOn = me.intelligence_indirect !== false;
 
   const [watchlist, setWatchlist] = useState<WatchlistResponse | null>(null);
+  const [quotes, setQuotes] = useState(new Map<string, WatchQuote>());
+  const ids = watchlist?.items.map(w => w.entity_id).join(",");
+  useEffect(() => {
+    if (!ids) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      let delay = 60_000;
+      try {
+        const { items } = await intelligenceApi.quotes(signal);
+        if (!signal.aborted) setQuotes(new Map(items.map(item => [item.entity_id, item])));
+        if (items.some(item => item.pending)) delay = 3_000;
+      } catch {
+        if (!signal.aborted) setQuotes(new Map());
+      }
+      if (!signal.aborted) timer = setTimeout(load, delay);
+    }
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [ids]);
   const [listError, setListError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -213,7 +236,7 @@ export function WatchlistPage(): ReactNode {
             type="search"
             value={query}
             onChange={(e) => { setQuery(e.target.value); setCandidateFilter("all"); }}
-            placeholder="输入公司全称或简称，例如：宁德时代"
+            placeholder="输入公司全称或简称"
             className={`${inputClass} pl-9 pr-24 [&::-webkit-search-cancel-button]:appearance-none`}
             autoComplete="off"
           />
@@ -351,12 +374,18 @@ export function WatchlistPage(): ReactNode {
                 <article key={entry.entity_id} className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <button type="button" onClick={() => openProfile(entry.entity_id)} className="text-left">
+                      <button type="button" onClick={() => openProfile(entry.entity_id)} className="text-left max-w-full">
                         <p className="text-sm font-semibold text-gray-900 hover:text-blue-700 truncate">{watchLabel(entry)}</p>
                       </button>
                       <p className="text-xs text-gray-400 mt-0.5">{entityTypeLabel(entry.entity_type)} · 关注于 {formatRelative(entry.created_at)}</p>
                     </div>
-                    <Badge tone={presentation.tone}>{presentation.label}</Badge>
+                    <div className="shrink-0 text-right space-y-1">
+                      <QuoteLabel item={quotes.get(entry.entity_id)} />
+                      <div className="flex flex-wrap justify-end items-center gap-2">
+                        <span className={entry.unread_count ? "text-xs text-blue-700" : "text-xs text-gray-500"}>{entry.unread_count ?? 0} 未读</span>
+                        <Badge tone={presentation.tone}>{presentation.label}</Badge>
+                      </div>
+                    </div>
                   </div>
                   {showLine && (
                   <p className="text-xs text-gray-500 mt-2 leading-relaxed">

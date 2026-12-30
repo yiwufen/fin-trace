@@ -3,7 +3,7 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  ensureEntity, findEntityForParticipant, getEntityAliases, searchEntitiesLocal,
+  ensureEntity, findEntityForParticipant, getEntityAliases, nextProfileOrder, searchEntitiesLocal,
 } from "../db/repositories.js";
 import type { EntityCandidate, EntityRecord } from "../types.js";
 import type { KgGatewayLike } from "./gateway.js";
@@ -132,6 +132,7 @@ export async function searchEntities(
     };
   }
 
+  const profileOrder = nextProfileOrder(ctx.db);
   const outcome = await ctx.gateway.call(
     "lookup",
     { entities: [query], intent: "ENTITY_OVERVIEW", top_k: ctx.maxCandidates },
@@ -167,6 +168,8 @@ export async function searchEntities(
       canonical_name: profile.name,
       entity_type: profile.entity_type,
       aliases: profile.aliases,
+      secid: profile.secid,
+      profileOrder,
       resolution_status: profile.kg_entity_id ? "verified" : "unresolved",
     }, now);
     candidates.push(toCandidate(entity, getEntityAliases(ctx.db, entity.id)));

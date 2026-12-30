@@ -457,15 +457,32 @@ export function limitationsOf(evidence: EvidenceResponse): string[] {
   return evidence.limitations ?? [];
 }
 
+export function marketTime(value: string | null) {
+  if (!value) return "时间未知";
+  const date = new Date(/(Z|[+-]\d\d:?\d\d)$/i.test(value) ? value : value + "+08:00");
+  return Number.isFinite(+date)
+    ? new Date(+date + 28800000).toISOString().slice(0, 16).replace("T", " ")
+    : "时间未知";
+}
+
+/** 锚点按交易所日期展示，卡片和草稿共用同一时间口径。 */
+export function companyEventTime(event: EventRecord, tradingDay?: string): string {
+  if (!event.event_time || event.event_time.length <= 10 || ["day", "month", "year"].includes(event.time_grain ?? "")) {
+    return tradingDay ?? eventTimeLabel(event);
+  }
+  return marketTime(event.event_time) + " 北京时间";
+}
+
 /** 公司档案页：针对单条事件生成调查草稿（线索，不是结论） */
-export function buildEventDraft(entityName: string, event: EventRecord): string {
+export function buildEventDraft(entityName: string, event: EventRecord, tradingDay?: string): string {
   const lines: string[] = [];
   lines.push(`请基于以下线索，调查该事件对「${entityName}」的实际影响，并给出反向证据与信息缺口。`);
   lines.push("");
   lines.push(`【事件】${event.summary || "（缺少摘要）"}`);
   if (event.description && !sameText(event.description, event.summary)) lines.push(event.description);
   const meta: string[] = [`事件类型：${eventTypeLabel(event.event_type)}`];
-  meta.push(`事件时间：${eventTimeLabel(event)}${event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
+  if (tradingDay) meta.push("交易日：" + tradingDay);
+  meta.push(`事件时间：${companyEventTime(event, tradingDay)}${event.time_resolution === "contextual" ? "（上游按上下文推断）" : ""}`);
   meta.push(`KU：${event.ku_id}`);
   meta.push(`来源：${event.source_name ?? "上游未提供"}`);
   if (event.source_url) meta.push(`原文：${event.source_url}`);

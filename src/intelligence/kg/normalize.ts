@@ -50,6 +50,7 @@ export interface NormalizeResult {
 }
 
 export interface NormalizedEntityProfile {
+  secid?: string;
   kg_entity_id: string | null;
   name: string;
   entity_type: string | null;
@@ -286,6 +287,7 @@ export function extractEntityProfiles(data: unknown): NormalizedEntityProfile[] 
       ? entry.aliases.filter((a): a is string => typeof a === "string" && !!a.trim()).map((a) => a.trim())
       : [];
     profiles.push({
+      ...(typeof entry.secid === "string" ? { secid: entry.secid } : {}),
       kg_entity_id: kgId,
       name,
       entity_type: asString(entry.entity_type) ?? asString(entry.type),

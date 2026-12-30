@@ -1,12 +1,13 @@
 // 公司档案 — 身份、同步范围、近期事件、已核验关联；事件可直接生成调查草稿
-import { useCallback, useEffect, useState } from "react";
+import { MarketPanel } from "../components/MarketPanel";
+import { useCallback, useEffect, useState, useRef } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
-import type { EntityDetail, EventRecord, RelationRecord } from "../types";
+import type { Anchor, EntityDetail, EventRecord, RelationRecord } from "../types";
 import {
   buildCompanyDraft, buildEventDraft, coverageRange, entityTypeLabel, formatDate,
   formatRelative, limitsWithoutStatusLine, relationDirectionLabel, relationTypeLabel, resolutionPresentation, syncStatusLine,
-      eventTimeLabel, eventTypeLabel, participantLabel, syncBadgePresentation,
+      companyEventTime, eventTypeLabel, participantLabel, syncBadgePresentation,
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
@@ -15,7 +16,14 @@ import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle } fr
 const SYNC_NOTICE = "正在同步，完成后自动更新状态";
 const WATCH_NOTICE = "已关注，正在建立档案";
 
-export function CompanyPage({ entityId, back }: { entityId: string; back?: { label: string; path: string } }): ReactNode {
+type CompanyProps = { entityId: string; back?: { label: string; path: string } };
+
+export function CompanyPage(props: CompanyProps): ReactNode {
+  // 路由在两家公司间切换时隔离旧请求、行情校准和已选 KU。
+  return <CompanyProfile key={props.entityId} {...props} />;
+}
+
+function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
   const { navigate, startResearch, researchBusy } = useWorkspace();
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
@@ -24,9 +32,18 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<"watch" | "sync" | null>(null);
+  const [anchors, setAnchors] = useState<Anchor[]>([]);
+  const [day, setDay] = useState<string | null>(null);
+  const selected = anchors.filter(a => a.date === day);
+  const [revision, setRevision] = useState(0);
+  const sequence = useRef(0);
   const [expanded, setExpanded] = useState<string | null>(null);
 
+  const activeKu = expanded && selected.length && !selected.some(a => a.event.ku_id === expanded)
+    ? selected[0].event.ku_id : expanded;
+
   const load = useCallback(async () => {
+    const request = ++sequence.current;
     setError(null);
     try {
       const [d, ev, rel] = await Promise.all([
@@ -34,13 +51,15 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
         intelligenceApi.entityEvents(entityId, 30),
         intelligenceApi.entityRelations(entityId),
       ]);
+      if (request !== sequence.current) return;
+      setRevision(v => v + 1);
       setDetail(d);
       setEvents(ev.items);
       setRelations(rel.items);
     } catch (err) {
-      setError(errorMessage(err, "公司档案加载失败"));
+      if (request === sequence.current) setError(errorMessage(err, "公司档案加载失败"));
     } finally {
-      setLoading(false);
+      if (request === sequence.current) setLoading(false);
     }
   }, [entityId]);
 
@@ -59,7 +78,9 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
   useInterval(async () => {
     if (!initializing && !syncing) return;
     try {
+      const request = sequence.current;
       const status = await intelligenceApi.entityStatus(entityId);
+      if (request !== sequence.current) return;
       setDetail((prev) => prev ? { ...prev, sync_status: status.status } : prev);
       const settled = !!status.status && status.status.status !== "initializing" && !status.status.syncing;
       if (settled) {
@@ -137,7 +158,7 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-semibold text-gray-900">{companyLabel}</h2>
+              <h2 className="break-all text-lg font-semibold text-gray-900">{companyLabel}</h2>
               <Badge tone={resolution.tone}>{resolution.label}</Badge>
               <span className="text-xs text-gray-400">{entityTypeLabel(entity.entity_type)}</span>
             </div>
@@ -163,12 +184,19 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
         {notice && <p className="text-xs text-gray-500 mt-3">{notice}</p>}
       </section>
 
+      <MarketPanel id={entityId} watching={detail.watching} revision={revision} coverage={coverageRange(status)} onAnchors={setAnchors} onPick={(date) => {
+        setDay(date);
+        setExpanded(anchors.find(a => a.date === date)?.event.ku_id ?? null);
+        if (!date) return;
+        requestAnimationFrame(() => document.getElementById("company-events")?.scrollIntoView({ block: "start" }));
+      }} />
+
       {/* 数据范围 */}
       <section className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
         <SectionTitle extra={<Badge tone={presentation.tone}>{presentation.label}</Badge>}>数据范围</SectionTitle>
         <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3 text-sm">
           <div><dt className="text-xs text-gray-400">最近成功</dt><dd className="text-gray-800">{status?.last_success_at ? formatRelative(status.last_success_at) : "尚未完成首次同步"}</dd></div>
-          <div><dt className="text-xs text-gray-400">覆盖区间</dt><dd className="text-gray-800">{coverageRange(status) || "—"}</dd></div>
+          <div><dt className="text-xs text-gray-400">覆盖区间</dt><dd className="text-gray-800 text-balance">{coverageRange(status) || "—"}</dd></div>
           <div><dt className="text-xs text-gray-400">已缓存事件</dt><dd className="text-gray-800">{detail.event_count} 条</dd></div>
         </dl>
         {statusLine && <p className="text-xs text-gray-500 mt-3 leading-relaxed">{statusLine}</p>}
@@ -237,30 +265,39 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
       </section>
 
       {/* 事件 */}
-      <section>
-        <SectionTitle extra={<span className="text-xs text-gray-400">按事件时间排序</span>}>近期事件 <span className="text-gray-400 font-normal">({events.length})</span></SectionTitle>
-        {events.length === 0 ? (
+      <section id="company-events" className="scroll-mt-20 [overflow-wrap:anywhere]">
+        {selected.length > 0 ? (
+          <SectionTitle extra={<Button size="sm" onClick={() => { setDay(null); setExpanded(null); }}>返回近期事件</Button>}>
+            当日事件 ({selected.length})
+          </SectionTitle>
+        ) : <SectionTitle extra={<span className="text-xs text-gray-400">按事件时间排序</span>}>近期事件 <span className="text-gray-400 font-normal">({events.length})</span></SectionTitle>}
+        {!selected.length && events.length === 0 ? (
           <EmptyState title={initializing ? "正在建立事件档案" : "暂无缓存事件"} description={initializing ? "首次同步会回查近 30 天，通常需要几分钟。" : "当前成功查询的范围内没有匹配事件，不代表没有风险。"} />
         ) : (
           <div className="space-y-2">
-            {events.map((event) => {
-              const isOpen = expanded === event.ku_id;
+            {(selected.length ? selected.map(a => a.event) : events).map((event, index) => {
+              const anchor = selected[index];
+              const isOpen = activeKu === event.ku_id;
               return (
                 <Card key={event.ku_id} className="p-3.5">
                   {/* 只有标题区是按钮：展开内容放在按钮外，避免 <button> 内嵌 <button> 与 <a> */}
                   <button type="button" className="w-full text-left" onClick={() => setExpanded(isOpen ? null : event.ku_id)}>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
-                      <span>{event.event_time ? eventTimeLabel(event) : "时间缺失"}</span>
+                      {anchor && <Badge tone={anchor.risk ? "amber" : "blue"}>{anchor.risk ? "风险" : "常规"}</Badge>}
+                      <span>{event.event_time ? companyEventTime(event, anchor?.date) : "时间缺失"}</span>
                       <span className="rounded bg-gray-100 px-1.5 py-0.5 text-gray-500">{eventTypeLabel(event.event_type)}</span>
                       <span className="font-mono">KU {event.ku_id}</span>
                     </div>
-                    <p className="text-sm text-gray-800 mt-1.5 leading-snug">{event.summary || "（缺少摘要）"}</p>
+                    <p className="text-sm text-gray-800 mt-1.5 leading-6">{event.summary || "（缺少摘要）"}</p>
                   </button>
                   {isOpen && (
                     <div className="mt-3 space-y-2">
                       {event.description && event.description !== event.summary && (
                         <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-wrap">{event.description}</p>
                       )}
+                      {event.evidence_texts?.map((text, i) => (
+                        <blockquote key={i} className="border-l-2 border-blue-200 pl-3 text-sm text-gray-700">{text}</blockquote>
+                      ))}
                       {event.participants.length > 0 && (
 <p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
                       )}
@@ -270,7 +307,7 @@ export function CompanyPage({ entityId, back }: { entityId: string; back?: { lab
                         {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
                       </p>
                       <div className="pt-1">
-                        <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event), `调查：${companyLabel}`)}>
+                        <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event, anchor?.date), `调查：${companyLabel}`)}>
                           就此事件生成调查草稿
                         </Button>
                       </div>
