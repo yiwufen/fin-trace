@@ -268,6 +268,74 @@ CREATE INDEX idx_user_states_dismissed ON user_item_states(user_id, dismissed_at
 `,
     backfill: backfillSignalLevels,
   },
+  {
+    version: 12,
+    name: "digest-and-notifications",
+    sql: `
+CREATE TABLE IF NOT EXISTS user_notification_settings (
+  user_id TEXT PRIMARY KEY,
+  feishu_enabled INTEGER NOT NULL DEFAULT 0,
+  feishu_webhook_url TEXT,
+  feishu_secret TEXT,
+  wecom_enabled INTEGER NOT NULL DEFAULT 0,
+  wecom_webhook_url TEXT,
+  email_enabled INTEGER NOT NULL DEFAULT 0,
+  email_address TEXT,
+  realtime_enabled INTEGER NOT NULL DEFAULT 1,
+  quiet_hours_enabled INTEGER NOT NULL DEFAULT 1,
+  quiet_start TEXT NOT NULL DEFAULT '22:30',
+  quiet_end TEXT NOT NULL DEFAULT '07:30',
+  morning_digest_enabled INTEGER NOT NULL DEFAULT 1,
+  morning_digest_time TEXT NOT NULL DEFAULT '08:30',
+  evening_digest_enabled INTEGER NOT NULL DEFAULT 0,
+  evening_digest_time TEXT NOT NULL DEFAULT '18:00',
+  weekend_mute INTEGER NOT NULL DEFAULT 0,
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  event_group_key TEXT,
+  item_id TEXT,
+  window_key TEXT,
+  status TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 4,
+  next_attempt_at INTEGER NOT NULL,
+  lease_until INTEGER,
+  leased_by TEXT,
+  payload_json TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  http_status INTEGER,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_nd_due
+  ON notification_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_nd_user_recent
+  ON notification_deliveries(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_nd_user_deferred
+  ON notification_deliveries(user_id, kind, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS digest_cursors (
+  user_id TEXT NOT NULL,
+  slot TEXT NOT NULL,
+  local_date TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  window_end_ms INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, slot, local_date)
+);
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

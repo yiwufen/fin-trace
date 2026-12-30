@@ -9,9 +9,10 @@ import {
 } from "../format";
 import { useMe, useWorkspace } from "../../workspace/context";
 import { currentPath, notifyUnreadChanged, useBrowserPath, useDebouncedValue, useInterval } from "../hooks";
-import { itemPath, withFrom } from "../../workspace/back";
+import { companyPath, itemPath, withFrom } from "../../workspace/back";
 import { FeedCard } from "../components/FeedCard";
 import { FeedFilterBar } from "../components/FeedFilterBar";
+import { TodayDigestCard } from "../components/TodayDigestCard";
 import { Button, EmptyState, ErrorState, Loading, Badge } from "../components/ui";
 
 interface DismissToastState {
@@ -60,6 +61,7 @@ export function FeedPage(): ReactNode {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [digestVersion, setDigestVersion] = useState(0);
   const [researchId, setResearchId] = useState<string | null>(null);
   const [saveBusyId, setSaveBusyId] = useState<string | null>(null);
   const [readBusyId, setReadBusyId] = useState<string | null>(null);
@@ -160,6 +162,7 @@ export function FeedPage(): ReactNode {
     setRefreshing(true);
     void loadWatchlist();
     notifyUnreadChanged();
+    setDigestVersion((v) => v + 1);
     void load({ silent: data !== null });
   }, [load, loadWatchlist, data]);
 
@@ -253,6 +256,7 @@ export function FeedPage(): ReactNode {
       }
       notifyUnreadChanged();
       void loadWatchlist();
+      setDigestVersion((v) => v + 1);
     } catch (err) {
       // 按 item.id 精准回滚，不覆盖同期其他卡片的乐观更新
       if (seq === requestSeq.current) {
@@ -295,6 +299,7 @@ export function FeedPage(): ReactNode {
       await reqPromise;
       notifyUnreadChanged();
       void loadWatchlist();
+      setDigestVersion((v) => v + 1);
     } catch (err) {
       if (seq === requestSeq.current) {
         setData((prev) => prev ? { ...prev, items: reinsertItem(prev.items, item, index) } : prev);
@@ -367,6 +372,7 @@ export function FeedPage(): ReactNode {
       setDismissToast(null);
       notifyUnreadChanged();
       void loadWatchlist();
+      setDigestVersion((v) => v + 1);
     } catch (err) {
       setDismissToast((prev) => prev ? { ...prev, undoing: false } : prev);
       scheduleToastDismiss(6_000);
@@ -390,6 +396,7 @@ export function FeedPage(): ReactNode {
       }
       notifyUnreadChanged();
       void loadWatchlist();
+      setDigestVersion((v) => v + 1);
     } catch (err) {
       setError(errorMessage(err, "标记已读失败"));
     } finally {
@@ -420,6 +427,17 @@ export function FeedPage(): ReactNode {
             </p>
           )}
         </section>
+      )}
+
+      {/* 今日重点速览（仅在已有关注公司时渲染） */}
+      {hasWatchlist && (
+        <TodayDigestCard
+          syncVersion={digestVersion}
+          onOpenItem={openItem}
+          onOpenCompany={(entityId) => navigate(withFrom(companyPath(entityId), currentPath()))}
+          onOpenSettings={() => navigate("/app/settings")}
+          onFilterHighOnly={() => setFilters((prev) => ({ ...prev, highOnly: true, hideLow: true }))}
+        />
       )}
 
       {/* 多维分诊筛选栏 */}

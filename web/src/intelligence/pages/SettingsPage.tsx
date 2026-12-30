@@ -5,6 +5,7 @@ import { intelligenceApi, errorMessage } from "../api";
 import { accountLogout } from "../../api";
 import type { IntelligenceStatus } from "../types";
 import { Badge, Button, ErrorState, Loading, SectionTitle } from "../components/ui";
+import { NotificationSettingsSection } from "../components/NotificationSettingsSection";
 import { useMe, useWorkspace } from "../../workspace/context";
 
 export function SettingsPage(): ReactNode {
@@ -51,6 +52,8 @@ export function SettingsPage(): ReactNode {
           <Button variant="danger" loading={loggingOut} onClick={() => void logout()}>登出</Button>
         </div>
       </section>
+
+      <NotificationSettingsSection />
 
       <section className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
         <SectionTitle extra={status ? <Badge tone={status.available ? "green" : "gray"}>{status.available ? "运行中" : "不可用"}</Badge> : undefined}>情报模块</SectionTitle>

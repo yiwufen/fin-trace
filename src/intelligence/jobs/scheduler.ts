@@ -47,6 +47,8 @@ export function scheduleAfterSyncResult(
 export interface SchedulerDeps {
   /** 当前未禁用的账号 ID 集合；默认读取 users.json，测试可注入 */
   listActiveUserIds?: () => Set<string>;
+  /** 同步产出新情报条目后的实时推送钩子 */
+  onItemsCreated?: (itemIds: string[], meta: { isInitial: boolean }) => void;
 }
 
 export class IntelligenceScheduler {
@@ -56,6 +58,7 @@ export class IntelligenceScheduler {
   private inFlight = new Set<Promise<void>>();
   private budget: KgBudget;
   private listActiveUserIds: () => Set<string>;
+  private onItemsCreated?: (itemIds: string[], meta: { isInitial: boolean }) => void;
   private lastReconcileAt = 0;
   readonly workerId = `worker_${randomUUID()}`;
 
@@ -67,6 +70,7 @@ export class IntelligenceScheduler {
     this.budget = new KgBudget(config.scheduler.budget_per_hour);
     this.listActiveUserIds = deps.listActiveUserIds
       ?? (() => new Set(listUsers().filter((u) => !u.disabled).map((u) => u.id)));
+    this.onItemsCreated = deps.onItemsCreated;
   }
 
   start(): void {
@@ -183,6 +187,13 @@ export class IntelligenceScheduler {
       try {
         const result = await runSyncJob(this.db, job, this.config, this.budget, startedAt);
         scheduleAfterSyncResult(this.db, job, result, this.config, Date.now());
+        if (result.createdItemIds && result.createdItemIds.length > 0 && this.onItemsCreated) {
+          try {
+            this.onItemsCreated(result.createdItemIds, { isInitial: !!result.isInitial });
+          } catch (notifyErr) {
+            log.warn({ jobId: job.id, err: notifyErr instanceof Error ? notifyErr.message : String(notifyErr) }, "实时推送入队异常");
+          }
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const backoff = Math.min(this.config.scheduler.backoff_base_ms * 2 ** job.attempts, MAX_BACKOFF_MS);

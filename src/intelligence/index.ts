@@ -6,6 +6,7 @@ import { openIntelligenceDatabase, type IntelligenceDatabase } from "./db/databa
 import { IntelligenceKgGateway, type KgGatewayLike } from "./kg/gateway.js";
 import { IntelligenceScheduler } from "./jobs/scheduler.js";
 import { MarketService } from "./services/market.js";
+import { NotificationWorker } from "./services/notifier.js";
 
 const log = createLogger("intelligence");
 
@@ -17,6 +18,7 @@ export interface IntelligenceModule {
   gateway: KgGatewayLike | null;
   market?: MarketService;
   scheduler: IntelligenceScheduler | null;
+  notifier?: NotificationWorker | null;
   message: string;
 }
 
@@ -40,17 +42,25 @@ export async function startIntelligence(): Promise<IntelligenceModule> {
 
     try {
       const db = await openIntelligenceDatabase(config.database_path);
-      const scheduler = new IntelligenceScheduler(db, config);
-      scheduler.start();
       const market = new MarketService(db, undefined, config.sync.feed_event_types);
       market.start(() => log.warn("行情匹配暂不可用"));
+      const notifier = new NotificationWorker(db, config, { market });
+      notifier.start();
+      const scheduler = new IntelligenceScheduler(db, config, {
+        onItemsCreated: (itemIds, meta) => {
+          notifier.enqueueRealtimeForItems(itemIds, meta);
+        },
+      });
+      scheduler.start();
       current = {
         enabled: true,
         available: true,
         config,
         db,
         gateway: new IntelligenceKgGateway(config.scheduler.budget_per_hour),
-        market, scheduler,
+        market,
+        scheduler,
+        notifier,
         message: "",
       };
       log.info({ database: config.database_path }, "情报模块已启动");
@@ -89,6 +99,11 @@ export async function stopIntelligence(): Promise<void> {
   current = null;
   if (!module) return;
   module.market?.stop();
+  try {
+    await module.notifier?.stop();
+  } catch {
+    // 退出路径忽略
+  }
   try {
     await module.scheduler?.stop();
   } catch {

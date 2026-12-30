@@ -164,9 +164,10 @@ await test("V10 升级至 V11 自动回填 signal_level 且幂等", async () => 
   shim.run("INSERT INTO intelligence_items (id, target_entity_id, event_id, kind, title, summary, relevance_reason, impact_status, created_at, updated_at) VALUES ('item_ind','e1','ku_ind','indirect','ind','ind','r','potential',?,?)", now, now);
   shim.run("INSERT INTO intelligence_paths (item_id, relation_id, position) VALUES ('item_ind','rel_1',0)");
 
-  // 执行 V11 迁移
+  // 执行迁移至最新版本（含 V11 signal_level 回填）
+  const latestVersion = MIGRATIONS[MIGRATIONS.length - 1].version;
   runMigrations(shim);
-  assert.equal(shim.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 11);
+  assert.equal(shim.get<{ user_version: number }>("PRAGMA user_version")?.user_version, latestVersion);
   assert.equal(shim.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id='item_h'")?.signal_level, "high");
   assert.equal(shim.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id='item_n'")?.signal_level, "normal");
   assert.equal(shim.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id='item_l'")?.signal_level, "low");
@@ -174,7 +175,7 @@ await test("V10 升级至 V11 自动回填 signal_level 且幂等", async () => 
 
   // 重复执行幂等
   runMigrations(shim);
-  assert.equal(shim.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 11);
+  assert.equal(shim.get<{ user_version: number }>("PRAGMA user_version")?.user_version, latestVersion);
   shim.close();
 });
 

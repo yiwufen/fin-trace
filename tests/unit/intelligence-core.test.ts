@@ -54,13 +54,13 @@ const iso = new Date(now).toISOString();
 
 await test("迁移版本与表结构", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 11);
+  assert.equal(row?.user_version, 12);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
   for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
   }
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
-  for (const table of ["entities", "entity_aliases", "watchlists", "sync_jobs", "sync_states", "events", "event_entities", "intelligence_items", "relations", "relation_evidence", "intelligence_paths", "user_item_states"]) {
+  for (const table of ["entities", "entity_aliases", "watchlists", "sync_jobs", "sync_states", "events", "event_entities", "intelligence_items", "relations", "relation_evidence", "intelligence_paths", "user_item_states", "user_notification_settings", "notification_deliveries", "digest_cursors"]) {
     assert.ok(tables.includes(table), `缺少表 ${table}`);
   }
   const cols = db.all<{ name: string }>("PRAGMA table_info(relations)").map((c) => c.name);

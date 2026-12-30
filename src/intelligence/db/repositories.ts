@@ -1545,3 +1545,377 @@ export function listEventsForEntitySince(
 export function touchRelationSync(db: IntelligenceDatabase, relationId: string, now: number): void {
   db.run("UPDATE relations SET last_sync_at = ?, updated_at = ? WHERE id = ?", now, now, relationId);
 }
+
+// ─── #55 统一聚合、推送偏好、投递队列与日报游标 ───
+
+export interface DigestItemRow extends FeedItemRow {
+  time_resolution: string | null;
+  time_grain: string | null;
+}
+
+export interface DigestRowsQuery {
+  userId: string;
+  windowStartMs: number;
+  dayBoundaryStartMs: number;
+  indirectEnabled: boolean;
+  extraItemIds?: string[];
+}
+
+export function queryDigestRows(db: IntelligenceDatabase, q: DigestRowsQuery): DigestItemRow[] {
+  const params: SqlParam[] = [q.userId, q.userId];
+  const visibility = listKindVisibility(db, q.userId);
+  const where: string[] = [
+    kindVisibilitySql("i", visibility, params),
+    FEED_NOT_DISMISSED,
+  ];
+  if (!q.indirectEnabled) {
+    where.push("i.kind = 'direct'");
+  }
+  const timeClauses: string[] = [
+    `${FEED_SORT_AT} >= ?`,
+    `(i.created_at >= ? AND ${FEED_SORT_AT} >= ?)`,
+  ];
+  params.push(q.windowStartMs, q.windowStartMs, q.dayBoundaryStartMs);
+  if (q.extraItemIds && q.extraItemIds.length > 0) {
+    const uniq = [...new Set(q.extraItemIds)];
+    timeClauses.push(`i.id IN (${uniq.map(() => "?").join(",")})`);
+    params.push(...uniq);
+  }
+  where.push(`(${timeClauses.join(" OR ")})`);
+
+  return db.all<DigestItemRow>(
+    `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            ${FEED_EFFECTIVE_READ_AT} AS read_at, st.saved_at, st.dismissed_at, st.dismiss_reason, 0 AS is_unwatched,
+            ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
+            ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
+            ev.time_resolution, ev.time_grain,
+            ${FEED_SORT_AT} AS sort_at
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+     JOIN entities e ON e.id = i.target_entity_id
+     JOIN events ev ON ev.ku_id = i.event_id
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+     WHERE ${where.join(" AND ")}
+     ORDER BY sort_at DESC, i.created_at DESC, i.id DESC`,
+    ...params,
+  );
+}
+
+export interface RealtimeCandidateRow extends DigestItemRow {
+  user_id: string;
+  watch_settings: string;
+  baseline_ms: number | null;
+}
+
+export function listRealtimeCandidatesForItemIds(
+  db: IntelligenceDatabase, itemIds: string[],
+): RealtimeCandidateRow[] {
+  if (itemIds.length === 0) return [];
+  const uniq = [...new Set(itemIds)];
+  return db.all<RealtimeCandidateRow>(
+    `SELECT i.*, w.user_id, w.settings AS watch_settings, w.baseline_ms,
+            COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
+            ${FEED_EFFECTIVE_READ_AT} AS read_at, st.saved_at, st.dismissed_at, st.dismiss_reason, 0 AS is_unwatched,
+            ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
+            ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
+            ev.time_resolution, ev.time_grain,
+            ${FEED_SORT_AT} AS sort_at
+     FROM intelligence_items i
+     JOIN watchlists w ON w.entity_id = i.target_entity_id
+     JOIN entities e ON e.id = i.target_entity_id
+     JOIN events ev ON ev.ku_id = i.event_id
+     LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = w.user_id
+     WHERE i.id IN (${uniq.map(() => "?").join(",")})
+       AND st.dismissed_at IS NULL
+       AND (w.baseline_ms IS NULL OR i.created_at >= w.baseline_ms)`,
+    ...uniq,
+  );
+}
+
+export function parseWatchSettingsSafe(raw: string | null | undefined): WatchSettings {
+  return parseSettings(raw);
+}
+
+export interface NotificationSettingsRow {
+  user_id: string;
+  feishu_enabled: number;
+  feishu_webhook_url: string | null;
+  feishu_secret: string | null;
+  wecom_enabled: number;
+  wecom_webhook_url: string | null;
+  email_enabled: number;
+  email_address: string | null;
+  realtime_enabled: number;
+  quiet_hours_enabled: number;
+  quiet_start: string;
+  quiet_end: string;
+  morning_digest_enabled: number;
+  morning_digest_time: string;
+  evening_digest_enabled: number;
+  evening_digest_time: string;
+  weekend_mute: number;
+  timezone: string;
+  updated_at: number;
+}
+
+export function getNotificationSettingsRow(
+  db: IntelligenceDatabase, userId: string,
+): NotificationSettingsRow | null {
+  return db.get<NotificationSettingsRow>(
+    "SELECT * FROM user_notification_settings WHERE user_id = ?",
+    userId,
+  ) ?? null;
+}
+
+export function upsertNotificationSettingsRow(
+  db: IntelligenceDatabase, row: NotificationSettingsRow,
+): void {
+  db.run(
+    `INSERT INTO user_notification_settings (
+       user_id, feishu_enabled, feishu_webhook_url, feishu_secret,
+       wecom_enabled, wecom_webhook_url, email_enabled, email_address,
+       realtime_enabled, quiet_hours_enabled, quiet_start, quiet_end,
+       morning_digest_enabled, morning_digest_time, evening_digest_enabled, evening_digest_time,
+       weekend_mute, timezone, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       feishu_enabled = excluded.feishu_enabled,
+       feishu_webhook_url = excluded.feishu_webhook_url,
+       feishu_secret = excluded.feishu_secret,
+       wecom_enabled = excluded.wecom_enabled,
+       wecom_webhook_url = excluded.wecom_webhook_url,
+       email_enabled = excluded.email_enabled,
+       email_address = excluded.email_address,
+       realtime_enabled = excluded.realtime_enabled,
+       quiet_hours_enabled = excluded.quiet_hours_enabled,
+       quiet_start = excluded.quiet_start,
+       quiet_end = excluded.quiet_end,
+       morning_digest_enabled = excluded.morning_digest_enabled,
+       morning_digest_time = excluded.morning_digest_time,
+       evening_digest_enabled = excluded.evening_digest_enabled,
+       evening_digest_time = excluded.evening_digest_time,
+       weekend_mute = excluded.weekend_mute,
+       timezone = excluded.timezone,
+       updated_at = excluded.updated_at`,
+    row.user_id, row.feishu_enabled, row.feishu_webhook_url, row.feishu_secret,
+    row.wecom_enabled, row.wecom_webhook_url, row.email_enabled, row.email_address,
+    row.realtime_enabled, row.quiet_hours_enabled, row.quiet_start, row.quiet_end,
+    row.morning_digest_enabled, row.morning_digest_time, row.evening_digest_enabled, row.evening_digest_time,
+    row.weekend_mute, row.timezone, row.updated_at,
+  );
+}
+
+export function listDigestCandidateUsers(db: IntelligenceDatabase): NotificationSettingsRow[] {
+  return db.all<NotificationSettingsRow>(
+    `SELECT * FROM user_notification_settings
+     WHERE (feishu_enabled = 1 OR wecom_enabled = 1 OR email_enabled = 1)
+       AND (morning_digest_enabled = 1 OR evening_digest_enabled = 1)`,
+  );
+}
+
+export interface NotificationDeliveryRow {
+  id: string;
+  user_id: string;
+  channel: string;
+  kind: string;
+  idempotency_key: string;
+  event_group_key: string | null;
+  item_id: string | null;
+  window_key: string | null;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: number;
+  lease_until: number | null;
+  leased_by: string | null;
+  payload_json: string;
+  title: string;
+  http_status: number | null;
+  last_error: string | null;
+  created_at: number;
+  sent_at: number | null;
+  updated_at: number;
+}
+
+export interface InsertDeliveryInput {
+  id?: string;
+  user_id: string;
+  channel: string;
+  kind: string;
+  idempotency_key: string;
+  event_group_key?: string | null;
+  item_id?: string | null;
+  window_key?: string | null;
+  status: string;
+  max_attempts: number;
+  next_attempt_at: number;
+  payload_json: string;
+  title: string;
+  last_error?: string | null;
+  now: number;
+}
+
+export function insertNotificationDelivery(
+  db: IntelligenceDatabase, input: InsertDeliveryInput,
+): { id: string; inserted: boolean } {
+  const id = input.id ?? `ndl_${randomUUID()}`;
+  const result = db.prepare(
+    `INSERT OR IGNORE INTO notification_deliveries (
+       id, user_id, channel, kind, idempotency_key, event_group_key, item_id, window_key,
+       status, attempts, max_attempts, next_attempt_at, payload_json, title, last_error,
+       created_at, sent_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+  ).run(
+    id, input.user_id, input.channel, input.kind, input.idempotency_key,
+    input.event_group_key ?? null, input.item_id ?? null, input.window_key ?? null,
+    input.status, input.max_attempts, input.next_attempt_at,
+    input.payload_json, input.title, input.last_error ?? null,
+    input.now, input.now,
+  );
+  return { id, inserted: Number(result.changes) > 0 };
+}
+
+export function claimNotificationDelivery(
+  db: IntelligenceDatabase, now: number, leaseMs: number, workerId: string,
+): NotificationDeliveryRow | null {
+  return db.transaction(() => {
+    const row = db.get<NotificationDeliveryRow>(
+      `SELECT * FROM notification_deliveries
+       WHERE (status = 'pending' AND next_attempt_at <= ?)
+          OR (status = 'sending' AND lease_until IS NOT NULL AND lease_until < ?)
+       ORDER BY next_attempt_at ASC, created_at ASC
+       LIMIT 1`,
+      now, now,
+    );
+    if (!row) return null;
+    db.run(
+      "UPDATE notification_deliveries SET status = 'sending', lease_until = ?, leased_by = ?, updated_at = ? WHERE id = ?",
+      now + leaseMs, workerId, now, row.id,
+    );
+    return { ...row, status: "sending", lease_until: now + leaseMs, leased_by: workerId, updated_at: now };
+  });
+}
+
+export function getNotificationDeliveryById(
+  db: IntelligenceDatabase, id: string,
+): NotificationDeliveryRow | null {
+  return db.get<NotificationDeliveryRow>("SELECT * FROM notification_deliveries WHERE id = ?", id) ?? null;
+}
+
+export function markDeliverySent(
+  db: IntelligenceDatabase, id: string, attempts: number, httpStatus: number | null, now: number,
+): void {
+  db.run(
+    `UPDATE notification_deliveries
+     SET status = 'sent', attempts = ?, http_status = ?, last_error = NULL,
+         lease_until = NULL, leased_by = NULL, sent_at = ?, updated_at = ?
+     WHERE id = ?`,
+    attempts, httpStatus, now, now, id,
+  );
+}
+
+export function markDeliverySkipped(
+  db: IntelligenceDatabase, id: string, reason: string, now: number,
+): void {
+  db.run(
+    `UPDATE notification_deliveries
+     SET status = 'skipped', last_error = ?, lease_until = NULL, leased_by = NULL, updated_at = ?
+     WHERE id = ?`,
+    reason, now, id,
+  );
+}
+
+export function markDeliveryFailed(
+  db: IntelligenceDatabase, id: string, attempts: number, error: string, httpStatus: number | null, now: number,
+): void {
+  db.run(
+    `UPDATE notification_deliveries
+     SET status = 'failed', attempts = ?, http_status = ?, last_error = ?,
+         lease_until = NULL, leased_by = NULL, updated_at = ?
+     WHERE id = ?`,
+    attempts, httpStatus, error, now, id,
+  );
+}
+
+export function retryDeliveryWithBackoff(
+  db: IntelligenceDatabase, id: string, attempts: number, nextAttemptAt: number,
+  error: string, httpStatus: number | null, now: number,
+): void {
+  db.run(
+    `UPDATE notification_deliveries
+     SET status = 'pending', attempts = ?, next_attempt_at = ?, http_status = ?, last_error = ?,
+         lease_until = NULL, leased_by = NULL, updated_at = ?
+     WHERE id = ?`,
+    attempts, nextAttemptAt, httpStatus, error, now, id,
+  );
+}
+
+export function listRecentDeliveries(
+  db: IntelligenceDatabase, userId: string, limit: number,
+): NotificationDeliveryRow[] {
+  return db.all<NotificationDeliveryRow>(
+    `SELECT * FROM notification_deliveries
+     WHERE user_id = ?
+     ORDER BY created_at DESC, id DESC
+     LIMIT ?`,
+    userId, limit,
+  );
+}
+
+export function listQuietDeferredItemIds(
+  db: IntelligenceDatabase, userId: string, sinceMs: number,
+): string[] {
+  return db.all<{ item_id: string }>(
+    `SELECT DISTINCT item_id FROM notification_deliveries
+     WHERE user_id = ? AND kind = 'realtime' AND status = 'skipped'
+       AND item_id IS NOT NULL AND created_at >= ?`,
+    userId, sinceMs,
+  ).map((r) => r.item_id);
+}
+
+export interface DigestCursorRow {
+  user_id: string;
+  slot: string;
+  local_date: string;
+  outcome: string;
+  window_end_ms: number;
+  updated_at: number;
+}
+
+export function getDigestCursor(
+  db: IntelligenceDatabase, userId: string, slot: string, localDate: string,
+): DigestCursorRow | null {
+  return db.get<DigestCursorRow>(
+    "SELECT * FROM digest_cursors WHERE user_id = ? AND slot = ? AND local_date = ?",
+    userId, slot, localDate,
+  ) ?? null;
+}
+
+export function getLastEnqueuedDigestCursor(
+  db: IntelligenceDatabase, userId: string,
+): DigestCursorRow | null {
+  return db.get<DigestCursorRow>(
+    `SELECT * FROM digest_cursors
+     WHERE user_id = ? AND outcome = 'enqueued'
+     ORDER BY window_end_ms DESC
+     LIMIT 1`,
+    userId,
+  ) ?? null;
+}
+
+export function upsertDigestCursor(db: IntelligenceDatabase, row: DigestCursorRow): void {
+  db.run(
+    `INSERT INTO digest_cursors (user_id, slot, local_date, outcome, window_end_ms, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, slot, local_date) DO UPDATE SET
+       outcome = excluded.outcome,
+       window_end_ms = excluded.window_end_ms,
+       updated_at = excluded.updated_at`,
+    row.user_id, row.slot, row.local_date, row.outcome, row.window_end_ms, row.updated_at,
+  );
+}
+
+export function pruneOldNotificationData(db: IntelligenceDatabase, cutoffMs: number): void {
+  db.run("DELETE FROM notification_deliveries WHERE created_at < ?", cutoffMs);
+  db.run("DELETE FROM digest_cursors WHERE updated_at < ?", cutoffMs);
+}

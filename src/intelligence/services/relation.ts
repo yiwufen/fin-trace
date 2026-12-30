@@ -258,6 +258,7 @@ function passesRelationGate(relation: RelationRecord, event: EventRecord): boole
 export interface RelationSyncResult {
   relations: number;
   newItems: number;
+  createdItemIds: string[];
   calls: number;
   skipped: number;
   limitations: string[];
@@ -269,13 +270,13 @@ export async function syncRelations(
 ): Promise<RelationSyncResult> {
   const config = deps.config;
   if (!config.indirect_enabled) {
-    return { relations: 0, newItems: 0, calls: 0, skipped: 0, limitations: ["间接提醒已关闭"] };
+    return { relations: 0, newItems: 0, createdItemIds: [], calls: 0, skipped: 0, limitations: ["间接提醒已关闭"] };
   }
   // 防御性检查：调度器已按开关取消任务，直接调用时再确认没有出现「所有关注者都关了间接提醒」仍投递的情况
   // 没有任何关注记录时（如内部工具直接触发）沿用原有行为
   const preferences = listWatchPreferences(deps.db, entity.id).map((pref) => pref.settings);
   if (preferences.length > 0 && !needsRelationSync(preferences, config)) {
-    return { relations: 0, newItems: 0, calls: 0, skipped: 0, limitations: ["所有关注者均已关闭间接提醒"] };
+    return { relations: 0, newItems: 0, createdItemIds: [], calls: 0, skipped: 0, limitations: ["所有关注者均已关闭间接提醒"] };
   }
 
   discoverRelationsFromEvents(deps, entity, now);
@@ -290,6 +291,7 @@ export async function syncRelations(
   }
 
   let newItems = 0;
+  const createdItemIds: string[] = [];
   let skipped = 0;
   const limitations = new Set<string>();
   const lookbackMs = config.sync.lookback_days * DAY_MS;
@@ -339,7 +341,10 @@ export async function syncRelations(
         impact_status: "potential",
       }, now);
       attachPath(deps.db, result.id, relation.id, 0);
-      if (result.created) newItems += 1;
+      if (result.created) {
+        newItems += 1;
+        createdItemIds.push(result.id);
+      }
     }
     touchRelationSync(deps.db, relation.id, now);
   }
@@ -347,6 +352,7 @@ export async function syncRelations(
   return {
     relations: relations.size,
     newItems,
+    createdItemIds,
     calls: traced.calls,
     skipped,
     limitations: [...limitations],

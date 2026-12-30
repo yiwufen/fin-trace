@@ -1,8 +1,10 @@
 // 情报模块 API — 同源携带 fin-trace-user cookie；错误带 HTTP 状态码供页面区分 404/409/503
 import type {
-  DismissReason, EntityDetail, EntityEventsQuery, EntityEventsResponse, EntitySearchResponse,
-  EvidenceResponse, FeedItem, FeedQuery, FeedResponse, IntelligenceStatus, RelationsResponse,
-  SavedResponse, SyncStatus, UnreadCountResponse, WatchlistEntry, WatchlistResponse, WatchSettings,
+  DeliveryLogItem, DigestResult, DismissReason, EntityDetail, EntityEventsQuery, EntityEventsResponse,
+  EntitySearchResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse, IntelligenceStatus,
+  NotificationChannel, NotificationSettingsPatch, NotificationSettingsResponse, NotificationSettingsView,
+  RelationsResponse, SavedResponse, SyncStatus, TestNotificationResponse, UnreadCountResponse,
+  WatchlistEntry, WatchlistResponse, WatchSettings,
 } from "./types";
 
 export class IntelligenceApiError extends Error {
@@ -147,6 +149,27 @@ export const intelligenceApi = {
 
   saved: (cursor?: string | null, limit = 20) =>
     request<SavedResponse>(withQuery("/saved", { cursor, limit })),
+
+  digest: (hours = 24) =>
+    request<DigestResult>(withQuery("/digest", { hours })),
+
+  notificationSettings: () =>
+    request<NotificationSettingsResponse>("/notifications/settings"),
+
+  saveNotificationSettings: (patch: NotificationSettingsPatch) =>
+    request<{ ok: boolean; settings: NotificationSettingsView }>("/notifications/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+
+  testNotification: (channel: NotificationChannel) =>
+    request<TestNotificationResponse>("/notifications/test", {
+      method: "POST",
+      body: JSON.stringify({ channel }),
+    }),
+
+  notificationLogs: (limit = 10) =>
+    request<{ items: DeliveryLogItem[] }>(withQuery("/notifications/logs", { limit })),
 };
 
 export function errorMessage(err: unknown, fallback = "操作失败，请稍后重试"): string {

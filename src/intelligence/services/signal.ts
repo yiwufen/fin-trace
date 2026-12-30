@@ -115,6 +115,13 @@ export function isRealtimePushAllowed(level: SignalLevel): boolean {
   return level !== "low";
 }
 
+/**
+ * #55 重点异动实时推送门禁：仅 high 级事件触发即时推送，normal/low 不做实时推送。
+ */
+export function isHighPriorityRealtimeSignal(level: SignalLevel): boolean {
+  return level === "high";
+}
+
 export const SIGNAL_LEVELS: readonly SignalLevel[] = ["high", "normal", "low"];
 
 export const FEED_TOPICS: readonly FeedTopic[] = ["risk", "capital", "earnings", "business", "personnel"];
