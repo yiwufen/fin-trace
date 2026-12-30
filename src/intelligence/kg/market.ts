@@ -37,7 +37,7 @@ const request: MarketCall = async (name, args, signal) => {
   }
 };
 
-export function marketGateway(call: MarketCall = request, timeoutMs?: number) {
+export function marketGateway(call: MarketCall = request, timeoutMs?: number, signal?: AbortSignal) {
   return async (name: Parameters<MarketCall>[0], args: Payload): Promise<Payload | null> => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -49,7 +49,14 @@ export function marketGateway(call: MarketCall = request, timeoutMs?: number) {
         // 两路供应商各有一次 5 秒请求和一次重试，给备源、旧快照和握手留出时间。
         }, timeoutMs ?? (name === "search_stocks" ? 7000 : 25000));
       });
-      const value = await Promise.race([call(name, args, controller.signal), timeout]);
+      const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      combined.throwIfAborted();
+      const value = await Promise.race([call(name, args, combined), timeout]);
+      // 日线接口以业务错误返回歧义和未覆盖标的，保留候选，避免泄露底层错误详情。
+      if (name === "get_stock_history" && isObject(value) && typeof value.error === "string") {
+        if (Array.isArray(value.candidates)) return { candidates: value.candidates };
+        if (value.error.startsWith("Unknown symbol:")) return { candidates: [] };
+      }
       return isObject(value) && !("error" in value) ? value : null;
     } catch {
       return null;

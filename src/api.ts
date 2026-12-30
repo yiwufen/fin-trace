@@ -150,7 +150,7 @@ function broadcastSSE(sessionId: string, eventType: string, data: unknown): void
 function startRun(sessionId: string, explorationId: string, chat = false) {
   const partial: ChatMessage[] = [];
   let text = "";
-  const tools = new Map<string, Record<string, unknown>>();
+  const tools = new Map<string, { name: string; input: Record<string, unknown> }>();
   function flushText() {
     if (text) partial.push({ role: "assistant", content: text, created_at: new Date().toISOString() });
     text = "";
@@ -159,7 +159,7 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
     flushText();
     const created_at = new Date().toISOString();
     partial.push(
-      { role: "assistant", created_at, content: [{ type: "tool_use", id, name: "graph_explore", input: tools.get(id) ?? {} }] },
+      { role: "assistant", created_at, content: [{ type: "tool_use", id, ...(tools.get(id) ?? { name: "graph_explore", input: {} }) }] },
       { role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] },
     );
     tools.delete(id);
@@ -170,9 +170,9 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
     // 完整回复已入写队列时，取消只追加提示，避免把同一段文字保存两次。
     committing: false,
     capture(event: string, payload: unknown) {
-      const data = payload as { text?: string; tool_use_id: string; args: Record<string, unknown>; result?: unknown; error?: string; is_error?: boolean };
+      const data = payload as { text?: string; tool_name: string; tool_use_id: string; args: Record<string, unknown>; result?: unknown; error?: string; is_error?: boolean };
       if (event === "text_delta") text += data.text ?? "";
-      if (event === "tool_start") tools.set(data.tool_use_id, data.args);
+      if (event === "tool_start") tools.set(data.tool_use_id, { name: data.tool_name, input: data.args });
       if (event === "tool_result") {
         const failed = !!data.is_error || !data.result;
         recordTool(data.tool_use_id, failed ? data.error ?? "探索失败" : JSON.stringify(data.result), failed);

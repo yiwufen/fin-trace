@@ -39,6 +39,36 @@ type MessageBubbleModule = {
   MessageBubble: (props: { message: ChatMessage; onOpenResearch?: (summary: ExplorationSummary) => void }) => unknown;
 };
 let loader: Promise<MessageBubbleModule> | null = null;
+
+test("行情消息回放保留快照、涨跌与歧义候选，不显示图谱工作台", async () => {
+  const html = await renderHtml(userToolResultMessage(JSON.stringify({
+    kind: "market", degraded: true,
+    quotes: [{ name: "腾讯控股", secid: "116.00700", price: 310, change: -2, change_pct: -0.64,
+      market_time: "15:55", source: "mock", stale: true, as_of: "15:56" }],
+    unresolved: [{ symbol: "000001", reason: "ambiguous", candidates: [
+      { name: "平安银行", secid: "0.000001" }, { name: "上证指数", secid: "1.000001" },
+    ] }],
+  })), true);
+  for (const value of ["行情已降级", "旧快照", "15:55", "15:56", "mock", "310.00", "-0.64%", "text-green-700",
+    "平安银行", "上证指数", "1.000001", "0.000001", "请确认"]) assert.ok(html.includes(value), value);
+  assert.doesNotMatch(html, /调查工作台|未发现相关线索/);
+});
+
+test("行情日线卡片展示上游 warning 提示条并按纯文本转义", async () => {
+  const html = await renderHtml(userToolResultMessage(JSON.stringify({
+    kind: "market",
+    tool: "get_stock_history",
+    name: "比亚迪",
+    secid: "0.002594",
+    source: "mock",
+    warning: "区间内存在除权除息 <script>alert(1)</script> 请留意复权口径",
+    range: { start: "2025-01-02", end: "2025-01-20", first: 200, last: 220, change: 20, change_pct: 10 },
+  })), false);
+  assert.match(html, /role="alert"/);
+  assert.ok(html.includes("区间内存在除权除息"));
+  assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(!html.includes("<script>alert(1)</script>"));
+});
 function loadMessageBubble(): Promise<MessageBubbleModule> {
   loader ??= (async () => {
     const outDir = resolve("node_modules/.cache/fin-trace-tests");

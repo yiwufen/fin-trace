@@ -17,13 +17,15 @@ import { randomUUID } from "node:crypto";
 import type { ChatMessage, ContentBlock, TextBlock, ToolUseBlock, ToolResultBlock } from "./types.js";
 import { getSystemPrompt, getEnvironmentContext, type ChatMode } from "./prompt.js";
 import { formatExplorationResult, sanitizeToolResultForLlm } from "./result-formatter.js";
-import { createLlmClient } from "../llm/client.js";
+import { createLlmClient, type LlmClient } from "../llm/client.js";
 import { toLlmApiError } from "../llm/errors.js";
 import { createLogger } from "../logger.js";
 import { readConfig } from "../agent/config.js";
 import { runExploration } from "../agent/loop.js";
 import type { StepEvent, ExplorationInput } from "../agent/state.js";
 import { categorize } from "../tool-categories.js";
+import { directMarketQuery, isMarketTool, MARKET_TOOLS, queryMarket } from "./market.js";
+import type { MarketCall } from "../intelligence/kg/market.js";
 
 const log = createLogger("chat");
 import type {
@@ -91,7 +93,27 @@ export async function handleUserMessage(
   broadcast: BroadcastFn,
   mode: ChatMode = "human",
   signal?: AbortSignal,
+  marketCall?: MarketCall,
+  llmClient?: LlmClient,
 ): Promise<ChatMessage[]> {
+  const direct = directMarketQuery(userMessage);
+  if (direct) {
+    const id = randomUUID();
+    const event = { tool_name: direct.name, tool_use_id: id };
+    signal?.throwIfAborted();
+    broadcast("tool_start", { ...event, args: direct.input });
+    const result = await queryMarket(direct.name, direct.input, signal, marketCall);
+    broadcast("tool_result", { ...event, result });
+    const messages: ChatMessage[] = [{
+      role: "assistant", created_at: new Date().toISOString(),
+      content: [
+        { type: "tool_use", id, ...direct },
+        { type: "tool_result", tool_use_id: id, content: JSON.stringify(result) },
+      ],
+    }];
+    broadcast("message_complete", { messages });
+    return messages;
+  }
   const apiMessages: MessageParam[] = historyToApiMessages(history);
 
   // 追加当前用户消息
@@ -100,7 +122,7 @@ export async function handleUserMessage(
     content: userMessage,
   });
 
-  return runOuterTurn(apiMessages, broadcast, mode, signal);
+  return runOuterTurn(apiMessages, broadcast, mode, signal, marketCall, llmClient);
 }
 
 // ─── ChatMessage[] → MessageParam[] ───
@@ -110,7 +132,14 @@ export async function handleUserMessage(
 // 持久化的 tool_result 含工作台字段（reliability_note / evidence_records），
 // 送 LLM 前经 sanitizeToolResultForLlm 剔除：只改写送 LLM 的副本，不改持久化消息。
 
-function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
+const FAST_PATH_ACK = "已展示上述行情查询结果。";
+
+function isToolResultMessage(msg: MessageParam | undefined): boolean {
+  return !!msg && msg.role === "user" && Array.isArray(msg.content) &&
+    msg.content.some((block) => block.type === "tool_result");
+}
+
+export function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
   const result: MessageParam[] = [];
 
   for (const msg of history) {
@@ -154,7 +183,21 @@ function historyToApiMessages(history: ChatMessage[]): MessageParam[] {
     }
   }
 
-  return result;
+  // 快路径直出持久化仅包含 [tool_use, tool_result]，拆出后末尾为 user(tool_result)。
+  // 若紧跟 user 消息（含即将追加的当前轮用户消息），在送往 LLM 的副本中补一条轻量 assistant 文本，
+  // 保证 Anthropic 角色严格交替、OpenAI/DeepSeek 不出现 tool 后直接跟 user。
+  const normalized: MessageParam[] = [];
+  for (const msg of result) {
+    if (msg.role === "user" && isToolResultMessage(normalized.at(-1))) {
+      normalized.push({ role: "assistant", content: FAST_PATH_ACK });
+    }
+    normalized.push(msg);
+  }
+  if (isToolResultMessage(normalized.at(-1))) {
+    normalized.push({ role: "assistant", content: FAST_PATH_ACK });
+  }
+
+  return normalized;
 }
 
 function blockToApiBlock(block: ContentBlock): LlmContentBlock {
@@ -180,6 +223,8 @@ async function runOuterTurn(
   broadcast: BroadcastFn,
   mode: ChatMode,
   signal?: AbortSignal,
+  marketCall?: MarketCall,
+  llmClient?: LlmClient,
 ): Promise<ChatMessage[]> {
   const newMessages: ChatMessage[] = [];
   const config = readConfig();
@@ -195,7 +240,7 @@ async function runOuterTurn(
       break;
     }
 
-    const llm = createLlmClient();
+    const llm = llmClient ?? createLlmClient();
 
     // ─── 流式调用 LLM ───
     const stream = llm.messages.stream({
@@ -203,7 +248,7 @@ async function runOuterTurn(
       max_tokens: config.llm.max_tokens,
       system: systemPrompt,
       messages: apiMessages,
-      tools: [GRAPH_EXPLORE_TOOL],
+      tools: [GRAPH_EXPLORE_TOOL, ...MARKET_TOOLS],
       signal,
     });
 
@@ -317,6 +362,10 @@ async function runOuterTurn(
     const serialCalls: LlmToolUseBlock[] = [];
 
     for (const tb of toolUseBlocks) {
+      if (isMarketTool(tb.name)) {
+        parallelCalls.push(tb);
+        continue;
+      }
       if (tb.name !== "graph_explore") continue;
       (categorize(tb.name) === "parallel" ? parallelCalls : serialCalls).push(tb);
     }
@@ -333,6 +382,12 @@ async function runOuterTurn(
     async function executeOneToolCall(tb: LlmToolUseBlock): Promise<void> {
       const args = (tb.input as Record<string, unknown>) ?? {};
       try {
+        if (isMarketTool(tb.name)) {
+          const result = await queryMarket(tb.name, args, signal, marketCall);
+          broadcast("tool_result", { tool_name: tb.name, tool_use_id: tb.id, result });
+          resultByToolUseId.set(tb.id, { summaryJson: JSON.stringify(result) });
+          return;
+        }
         const explorationInput: ExplorationInput = {
           goal: typeof args.goal === "string" ? args.goal : "",
           seed_entities: Array.isArray(args.seed_entities)

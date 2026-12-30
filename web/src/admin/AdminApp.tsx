@@ -4,7 +4,7 @@ import { watchHandshake, recoverTurn, matchesTurn, sendTurn, stopTurn, releaseDe
 import { useState, useCallback, useRef, useEffect } from "react";
 import type {
   SessionSummary, ChatMessage, ChatContentBlock, StepEvent,
-  ToolStartEvent, ExplorationSummary, TurnSegment,
+  ToolStartEvent, ToolResultEvent, TurnSegment,
 } from "../types";
 import {
   listSessions, createSession, archiveSession as archiveSessionApi,
@@ -247,7 +247,7 @@ export default function AdminApp() {
         const d = sessionsRef.current.get(sessionId);
         if (!d) return;
         const segs = d.segments;
-        const ev = e as { tool_use_id?: string; result?: ExplorationSummary; is_error?: boolean; error?: string };
+        const ev = e as ToolResultEvent;
         const tid = ev.tool_use_id;
         if (!tid) return;
         const toolSeg = segs.find((s) => s.type === "tool" && s.tool_use_id === tid);

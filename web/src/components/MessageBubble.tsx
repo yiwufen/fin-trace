@@ -1,5 +1,6 @@
 import type { ChatMessage, ChatContentBlock, ExplorationSummary } from "../types";
 import { StreamingText } from "./StreamingText";
+import { MarketCard } from "./MarketCard";
 import { FindingCard } from "./FindingCard";
 import { ThreadTimeline } from "./ThreadTimeline";
 import { getInvestigationStatus } from "../research/model";
@@ -48,7 +49,7 @@ export function MessageBubble({ message, onOpenResearch }: Props) {
   // 必须透传 onOpenResearch，否则结果卡片没有「打开调查工作台」入口）
   return (
     <div className="flex justify-start">
-      <div className="max-w-[90%] space-y-3">
+      <div className="max-w-[90%] space-y-3 has-[section[aria-label=证券行情]]:w-full">
         {message.content.map((block, i) => (
           <ContentBlockView key={i} block={block} onOpenResearch={onOpenResearch} />
         ))}
@@ -67,6 +68,7 @@ function ContentBlockView({ block, onOpenResearch }: { block: ChatContentBlock; 
       );
 
     case "tool_use":
+      if (block.name !== "graph_explore") return null;
       return (
         <div className="ml-4 border-l-2 border-blue-200 pl-3 py-1">
           <span className="text-xs text-gray-500 font-medium">
@@ -92,6 +94,9 @@ function ContentBlockView({ block, onOpenResearch }: { block: ChatContentBlock; 
       let summary: ExplorationSummary | null = null;
       try {
         const parsed: unknown = JSON.parse(block.content);
+        if (parsed && typeof parsed === "object" && "kind" in parsed && parsed.kind === "market") {
+          return <MarketCard result={parsed as import("../types").MarketResult} />;
+        }
         // JSON.parse("null") / "1" 不抛错，但不是可用摘要
         summary = parsed && typeof parsed === "object" && !Array.isArray(parsed)
           ? (parsed as ExplorationSummary)
