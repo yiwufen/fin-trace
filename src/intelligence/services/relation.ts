@@ -332,6 +332,7 @@ export async function syncRelations(
         target_entity_id: entity.id,
         event_id: event.ku_id,
         kind: "indirect",
+        actor_entity_id: related.id,
         title: (event.summary || event.description || "关联公司新事件").slice(0, 90),
         summary: event.summary || event.description || "该记录缺少描述，请查看证据原文。",
         relevance_reason: reason,

@@ -114,13 +114,23 @@ export interface EventRecord {
   participants: EventParticipant[];
 }
 
+export interface EntityEventItem extends EventRecord {
+  signal_level?: SignalLevel;
+}
+
 export interface EntityEventsResponse {
-  items: EventRecord[];
+  items: EntityEventItem[];
+  next_cursor?: string | null;
+  total_count?: number;
+  available_event_types?: string[];
   coverage: SyncStatus | null;
 }
 
 export type IntelligenceKind = "direct" | "indirect";
 export type ImpactStatus = "unknown" | "potential" | "confirmed";
+export type SignalLevel = "high" | "normal" | "low";
+export type FeedTopic = "risk" | "capital" | "earnings" | "business" | "personnel";
+export type DismissReason = "pan_mention" | "not_interested" | "wrong_entity";
 
 export interface IntelligencePathRecord {
   relation_id: string | null;
@@ -139,6 +149,7 @@ export interface FeedItem {
   target_entity_name: string;
   event_id: string;
   kind: IntelligenceKind;
+  signal_level?: SignalLevel;
   title: string;
   summary: string;
   relevance_reason: string;
@@ -146,6 +157,8 @@ export interface FeedItem {
   created_at: number;
   read_at: number | null;
   saved_at: number | null;
+  dismissed_at?: number | null;
+  dismiss_reason?: DismissReason | null;
   /** 所属公司已被本人取消关注（仅可能出现在收藏与证据详情中） */
   is_unwatched: boolean;
   paths: IntelligencePathRecord[];
@@ -163,6 +176,7 @@ export interface FeedRelatedItem {
   target_entity_id: string;
   target_entity_name: string;
   kind: IntelligenceKind;
+  signal_level?: SignalLevel;
   title: string;
   source_name: string | null;
   event_time: string | null;
@@ -181,6 +195,7 @@ export interface FeedCoverage {
 export interface FeedResponse {
   items: FeedItem[];
   next_cursor: string | null;
+  hidden_low_count?: number;
   coverage: FeedCoverage;
 }
 
@@ -231,10 +246,28 @@ export interface IntelligenceStatus {
 }
 
 export interface FeedQuery {
+  entity_id?: string | null;
   kind?: IntelligenceKind | null;
+  signal_level?: SignalLevel | string | null;
+  hide_low?: boolean;
+  topic?: FeedTopic | string | null;
   unread?: boolean;
+  q?: string | null;
   cursor?: string | null;
   limit?: number;
+}
+
+export interface EntityEventsQuery {
+  limit?: number;
+  cursor?: string | null;
+  event_type?: string | null;
+  topic?: FeedTopic | null;
+}
+
+export interface UnreadCountResponse {
+  count: number;
+  high_count?: number;
+  low_count?: number;
 }
 
 export interface Stock { secid: string; symbol: string; name: string }

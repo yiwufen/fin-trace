@@ -1,7 +1,7 @@
 // 展示用格式化与标签 — 不生成任何后端未提供的事实
 import type {
-  EntityCandidate, EvidenceResponse, EventRecord, FeedCoverage, FeedItem, ImpactStatus, IntelligenceKind, RelationRecord,
-  RelationVerification, SyncStatus, SyncStatusKind,
+  DismissReason, EntityCandidate, EvidenceResponse, EventRecord, FeedCoverage, FeedItem, FeedTopic,
+  ImpactStatus, IntelligenceKind, RelationRecord, RelationVerification, SignalLevel, SyncStatus, SyncStatusKind,
 } from "./types";
 
 export type Tone = "green" | "blue" | "gray" | "amber" | "red" | "violet";
@@ -122,6 +122,101 @@ export function kindPresentation(kind: IntelligenceKind): StatusPresentation {
   return kind === "direct"
     ? { label: "直接相关", tone: "blue", hint: "事件参与方包含你关注的公司" }
     : { label: "间接线索", tone: "violet", hint: "事件未提及你关注的公司，但沿已核验关系可能相关" };
+}
+
+export function signalLevelPresentation(level: SignalLevel | null | undefined): StatusPresentation {
+  switch (level) {
+    case "high":
+      return { label: "重点异动", tone: "red", hint: "重大风险、资本或业绩变动" };
+    case "low":
+      return { label: "弱相关提及", tone: "gray", hint: "泛泛提及或低噪音动态，已自动降权" };
+    default:
+      return { label: "常规动态", tone: "blue", hint: "一般经营与合作动态" };
+  }
+}
+
+export const FEED_TOPICS: readonly { value: FeedTopic; label: string }[] = [
+  { value: "risk", label: "风险监管" },
+  { value: "capital", label: "资本运作" },
+  { value: "earnings", label: "业绩披露" },
+  { value: "business", label: "商业合作" },
+  { value: "personnel", label: "人事变动" },
+];
+
+export const DISMISS_REASONS: readonly { value: DismissReason; label: string }[] = [
+  { value: "pan_mention", label: "泛泛提及" },
+  { value: "not_interested", label: "不关注方向" },
+  { value: "wrong_entity", label: "归属有误" },
+];
+
+export interface FeedFilterState {
+  entityId: string | null;
+  topic: FeedTopic | null;
+  kind: "all" | IntelligenceKind;
+  highOnly: boolean;
+  hideLow: boolean;
+  unreadOnly: boolean;
+  q: string;
+}
+
+export const DEFAULT_FEED_FILTERS: FeedFilterState = {
+  entityId: null,
+  topic: null,
+  kind: "all",
+  highOnly: false,
+  hideLow: true,
+  unreadOnly: false,
+  q: "",
+};
+
+const VALID_TOPICS = new Set<string>(FEED_TOPICS.map((t) => t.value));
+
+export function parseFeedFilterParams(search: string | URLSearchParams): FeedFilterState {
+  const params = typeof search === "string" ? new URLSearchParams(search) : search;
+  const rawEntity = params.get("entity")?.trim() || null;
+  const rawTopic = params.get("topic")?.trim() || "";
+  const topic = VALID_TOPICS.has(rawTopic) ? (rawTopic as FeedTopic) : null;
+  const rawKind = params.get("kind");
+  const kind: "all" | IntelligenceKind = rawKind === "direct" || rawKind === "indirect" ? rawKind : "all";
+  const highOnly = params.get("level") === "high";
+  const hideLow = highOnly ? true : params.get("hide_low") !== "0";
+  const unreadOnly = params.get("unread") === "1" || params.get("unread") === "true";
+  const q = params.get("q") ?? "";
+  return {
+    entityId: rawEntity,
+    topic,
+    kind,
+    highOnly,
+    hideLow,
+    unreadOnly,
+    q,
+  };
+}
+
+export function serializeFeedFilterParams(filters: FeedFilterState): string {
+  const params = new URLSearchParams();
+  if (filters.entityId) params.set("entity", filters.entityId);
+  if (filters.topic) params.set("topic", filters.topic);
+  if (filters.kind !== "all") params.set("kind", filters.kind);
+  if (filters.highOnly) {
+    params.set("level", "high");
+  } else if (!filters.hideLow) {
+    params.set("hide_low", "0");
+  }
+  if (filters.unreadOnly) params.set("unread", "1");
+  const trimmedQ = filters.q.trim();
+  if (trimmedQ) params.set("q", trimmedQ);
+  return params.toString();
+}
+
+export function hasActiveFeedFilters(filters: FeedFilterState): boolean {
+  return filters.entityId !== null
+    || filters.topic !== null
+    || filters.kind !== "all"
+    || filters.highOnly
+    || !filters.hideLow
+    || filters.unreadOnly
+    || filters.q.trim().length > 0;
 }
 
 export function impactPresentation(status: ImpactStatus): StatusPresentation {

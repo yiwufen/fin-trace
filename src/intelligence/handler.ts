@@ -3,17 +3,19 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createLogger } from "../logger.js";
-import { getIntelligence } from "./index.js";
+import { getIntelligence, type IntelligenceModule } from "./index.js";
 import {
-  countEventsForEntity, getEntity, getEntityAliases, getWatch, listEventsForEntity, listRelationsForEntity,
+  countEventsForEntity, getEntity, getEntityAliases, getWatch, listRelationsForEntity,
 } from "./db/repositories.js";
 import { validSecid } from "./services/market.js";
 import { addWatch, listWatchlist, patchWatchSettings, removeWatch } from "./services/watchlist.js";
 import {
-  entitySyncStatus, getEvidence, getFeed, getItemDetail, getSaved, getUnreadCount, markAllRead, markRead, setSaved,
+  dismiss, entitySyncStatus, getEntityEvents, getEvidence, getFeed, getItemDetail, getSaved,
+  getUnreadBreakdown, getUnreadCount, markAllRead, markReadDetailed, markUnread, setSaved, undismiss,
 } from "./services/feed.js";
+import { isValidDismissReason, isValidFeedTopic, isValidSignalLevel } from "./services/signal.js";
 import { searchEntities } from "./kg/entity-resolver.js";
-import type { IntelligenceKind } from "./types.js";
+import type { DismissReason, FeedTopic, IntelligenceKind, SignalLevel } from "./types.js";
 
 const log = createLogger("intelligence-api");
 const MAX_BODY_BYTES = 1_000_000;
@@ -54,16 +56,39 @@ function parseKind(value: string | null): IntelligenceKind | null {
   return value === "direct" || value === "indirect" ? value : null;
 }
 
+function parseBoolParam(value: string | null, defaultValue: boolean): { ok: true; value: boolean } | { ok: false } {
+  if (value === null || value === "") return { ok: true, value: defaultValue };
+  if (value === "1" || value === "true") return { ok: true, value: true };
+  if (value === "0" || value === "false") return { ok: true, value: false };
+  return { ok: false };
+}
+
+function parseCsvEnum<T extends string>(
+  raw: string | null,
+  guard: (v: string) => v is T,
+): { ok: true; values: T[] | null } | { ok: false } {
+  if (raw === null) return { ok: true, values: null };
+  const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) return { ok: false };
+  const out: T[] = [];
+  for (const part of parts) {
+    if (!guard(part)) return { ok: false };
+    if (!out.includes(part)) out.push(part);
+  }
+  return { ok: true, values: out };
+}
+
 export async function handleIntelligenceRequest(
-  req: IncomingMessage, res: ServerResponse, userId: string,
+  req: IncomingMessage, res: ServerResponse, userId: string, moduleOverride?: IntelligenceModule | null,
 ): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
   const method = req.method ?? "GET";
+  const resolvedModule = moduleOverride !== undefined ? moduleOverride : getIntelligence();
 
   // 模块状态对已登录用户始终可见，便于前端决定是否展示新入口
   if (path === "/api/account/intelligence/status" && method === "GET") {
-    const module = getIntelligence();
+    const module = resolvedModule;
     if (!module) {
       send(res, 200, { enabled: false, available: false, indirect_enabled: false, message: "情报模块未启用" });
       return true;
@@ -82,7 +107,7 @@ export async function handleIntelligenceRequest(
     return true;
   }
 
-  const module = getIntelligence();
+  const module = resolvedModule;
   if (!module || !module.available || !module.db) {
     send(res, 503, { error: "情报模块当前不可用，原有聊天与深度调查不受影响", code: "module_unavailable" });
     return true;
@@ -184,23 +209,55 @@ export async function handleIntelligenceRequest(
   // ─── 情报流（固定路径先于动态 ID） ───
   if (path === "/api/account/feed" && method === "GET") {
     const params = parseQuery(req);
+    const parsedSignalLevels = parseCsvEnum<SignalLevel>(params.get("signal_level"), isValidSignalLevel);
+    if (!parsedSignalLevels.ok) {
+      send(res, 400, { error: "无效的信号等级参数" });
+      return true;
+    }
+    const parsedHideLow = parseBoolParam(params.get("hide_low"), true);
+    if (!parsedHideLow.ok) {
+      send(res, 400, { error: "无效的 hide_low 参数" });
+      return true;
+    }
+    const parsedTopics = parseCsvEnum<FeedTopic>(params.get("topic"), isValidFeedTopic);
+    if (!parsedTopics.ok) {
+      send(res, 400, { error: "无效的主题筛选参数" });
+      return true;
+    }
+    const rawQ = params.get("q");
+    const trimmedQ = rawQ ? rawQ.trim() : null;
+    if (trimmedQ && trimmedQ.length > 100) {
+      send(res, 400, { error: "搜索关键词过长（最多 100 字）" });
+      return true;
+    }
+    const entityId = params.get("entity_id")?.trim() || null;
+    const rawLimit = Number(params.get("limit") ?? 20);
     const result = getFeed(db, userId, module.config, {
+      entityId,
       kind: parseKind(params.get("kind")),
+      signalLevels: parsedSignalLevels.values,
+      hideLow: parsedHideLow.value,
+      topics: parsedTopics.values,
       unreadOnly: params.get("unread") === "1" || params.get("unread") === "true",
+      q: trimmedQ || null,
       cursor: params.get("cursor"),
-      limit: Number(params.get("limit") ?? 20),
+      limit: Number.isFinite(rawLimit) ? rawLimit : 20,
     });
     if ("error" in result) send(res, 400, { error: result.error });
     else send(res, 200, result.response);
     return true;
   }
   if (path === "/api/account/feed/unread-count" && method === "GET") {
-    send(res, 200, { count: getUnreadCount(db, userId) });
+    const params = parseQuery(req);
+    const includeLow = params.get("include_low") === "1" || params.get("include_low") === "true";
+    send(res, 200, getUnreadBreakdown(db, userId, includeLow));
     return true;
   }
   if (path === "/api/account/feed/read-all" && method === "POST") {
     // 固定路径放在 /feed/:id 之前，否则会被当成 itemId
-    const marked = markAllRead(db, userId);
+    const body = await readJson(req);
+    const entityId = typeof body.entity_id === "string" && body.entity_id.trim() ? body.entity_id.trim() : null;
+    const marked = markAllRead(db, userId, Date.now(), entityId);
     send(res, 200, { ok: true, marked, count: getUnreadCount(db, userId) });
     return true;
   }
@@ -212,7 +269,7 @@ export async function handleIntelligenceRequest(
     return true;
   }
 
-  const itemMatch = path.match(/^\/api\/account\/feed\/([^/]+)(\/evidence|\/read|\/save)?$/);
+  const itemMatch = path.match(/^\/api\/account\/feed\/([^/]+)(\/evidence|\/read|\/save|\/dismiss)?$/);
   if (itemMatch) {
     const itemId = decodeURIComponent(itemMatch[1]);
     const sub = itemMatch[2];
@@ -229,8 +286,41 @@ export async function handleIntelligenceRequest(
       return true;
     }
     if (sub === "/read" && method === "POST") {
-      const ok = markRead(db, userId, itemId);
-      send(res, ok ? 200 : 404, ok ? { ok: true } : { error: "情报不存在或无权查看" });
+      const result = markReadDetailed(db, userId, itemId);
+      send(res, result ? 200 : 404, result ?? { error: "情报不存在或无权查看" });
+      return true;
+    }
+    if (sub === "/read" && method === "DELETE") {
+      const result = markUnread(db, userId, itemId);
+      send(res, result ? 200 : 404, result ?? { error: "情报不存在或无权查看" });
+      return true;
+    }
+    if (sub === "/dismiss" && method === "POST") {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJson(req);
+      } catch (err) {
+        send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+        return true;
+      }
+      let reason: DismissReason | null | undefined;
+      if (Object.prototype.hasOwnProperty.call(body, "reason")) {
+        if (body.reason === null) {
+          reason = null;
+        } else if (typeof body.reason === "string" && isValidDismissReason(body.reason)) {
+          reason = body.reason;
+        } else {
+          send(res, 400, { error: "无效的忽略原因" });
+          return true;
+        }
+      }
+      const result = dismiss(db, userId, itemId, reason);
+      send(res, result ? 200 : 404, result ?? { error: "情报不存在或无权查看" });
+      return true;
+    }
+    if (sub === "/dismiss" && method === "DELETE") {
+      const result = undismiss(db, userId, itemId);
+      send(res, result ? 200 : 404, result ?? { error: "情报不存在或无权查看" });
       return true;
     }
     if (sub === "/save" && (method === "PUT" || method === "DELETE")) {
@@ -305,11 +395,32 @@ export async function handleIntelligenceRequest(
       return true;
     }
     if (sub === "/events" && method === "GET") {
-      const limit = Math.min(Math.max(Number(parseQuery(req).get("limit") ?? 20), 1), 50);
-      send(res, 200, {
-        items: listEventsForEntity(db, entityId, limit),
-        coverage: entitySyncStatus(db, entityId),
+      const params = parseQuery(req);
+      const rawLimit = Number(params.get("limit") ?? 20);
+      const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+      const parsedTopics = parseCsvEnum<FeedTopic>(params.get("topic"), isValidFeedTopic);
+      if (!parsedTopics.ok) {
+        send(res, 400, { error: "无效的主题筛选参数" });
+        return true;
+      }
+      const rawEventType = params.get("event_type");
+      let eventTypes: string[] | null = null;
+      if (rawEventType !== null) {
+        const parts = [...new Set(rawEventType.split(",").map((s) => s.trim()).filter(Boolean))];
+        if (parts.length === 0 || parts.length > 32) {
+          send(res, 400, { error: "无效的事件类型参数" });
+          return true;
+        }
+        eventTypes = parts;
+      }
+      const result = getEntityEvents(db, entityId, {
+        limit,
+        cursor: params.get("cursor"),
+        eventTypes,
+        topics: parsedTopics.values,
       });
+      if ("error" in result) send(res, 400, { error: result.error });
+      else send(res, 200, result.response);
       return true;
     }
     if (sub === "/relations" && method === "GET") {

@@ -95,6 +95,9 @@ export interface EventParticipant {
 
 export type IntelligenceKind = "direct" | "indirect";
 export type ImpactStatus = "unknown" | "potential" | "confirmed";
+export type SignalLevel = "high" | "normal" | "low";
+export type FeedTopic = "risk" | "capital" | "earnings" | "business" | "personnel";
+export type DismissReason = "pan_mention" | "not_interested" | "wrong_entity";
 
 export interface IntelligenceItemRecord {
   id: string;
@@ -102,6 +105,7 @@ export interface IntelligenceItemRecord {
   target_entity_name: string;
   event_id: string;
   kind: IntelligenceKind;
+  signal_level: SignalLevel;
   title: string;
   summary: string;
   relevance_reason: string;
@@ -109,6 +113,8 @@ export interface IntelligenceItemRecord {
   created_at: number;
   read_at: number | null;
   saved_at: number | null;
+  dismissed_at: number | null;
+  dismiss_reason: DismissReason | null;
   /** 这条情报所属公司已被本人取消关注（仅可能出现在收藏与证据中） */
   is_unwatched: boolean;
   paths: IntelligencePathRecord[];
@@ -148,6 +154,7 @@ export interface FeedRelatedItem {
   target_entity_id: string;
   target_entity_name: string;
   kind: IntelligenceKind;
+  signal_level: SignalLevel;
   title: string;
   source_name: string | null;
   event_time: string | null;
@@ -164,6 +171,8 @@ export interface FeedItem extends IntelligenceItemRecord {
 export interface FeedResponse {
   items: FeedItem[];
   next_cursor: string | null;
+  /** 当前筛选条件（不含 signal_level/cursor）下因「隐藏弱提及」被折叠的弱提及事件数；未开启隐藏时为 0 */
+  hidden_low_count: number;
   coverage: {
     watchlist_count: number;
     /** 已完成同步的公司数：已更新、确认无记录或有数据但未完全覆盖 */
@@ -173,6 +182,18 @@ export interface FeedResponse {
     last_success_at: number | null;
     limits: string[];
   };
+}
+
+export interface EntityEventItem extends EventRecord {
+  signal_level: SignalLevel;
+}
+
+export interface EntityEventsResponse {
+  items: EntityEventItem[];
+  next_cursor: string | null;
+  total_count: number;
+  available_event_types: string[];
+  coverage: SyncStatus | null;
 }
 
 export interface EvidenceResponse {

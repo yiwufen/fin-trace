@@ -4,9 +4,12 @@
 import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase, SqlParam } from "../db/database.js";
 import type {
-  EntityRecord, EventParticipant, EventRecord, IntelligenceKind, ImpactStatus,
-  IntelligencePathRecord, RelationRecord, SyncStatus, SyncStatusKind, WatchSettings,
+  DismissReason, EntityRecord, EventParticipant, EventRecord, FeedTopic, IntelligenceKind, ImpactStatus,
+  IntelligencePathRecord, RelationRecord, SignalLevel, SyncStatus, SyncStatusKind, WatchSettings,
 } from "../types.js";
+import {
+  computeSignalLevelForItem, eventTypesForTopics, recomputeSignalLevelForItem, recomputeSignalLevelsForEvent,
+} from "../services/signal.js";
 
 interface EntityRow {
   id: string; kg_entity_id: string | null; canonical_name: string; entity_type: string | null;
@@ -46,15 +49,19 @@ interface EventEntityRow {
   entity_type: string | null; role: string; resolved: number;
 }
 interface ItemRow {
-  id: string; target_entity_id: string; event_id: string; kind: string; title: string; summary: string;
-  relevance_reason: string; impact_status: string; created_at: number; updated_at: number;
+  id: string; target_entity_id: string; event_id: string; kind: string; signal_level: string;
+  title: string; summary: string; relevance_reason: string; impact_status: string;
+  created_at: number; updated_at: number;
 }
 interface RelationRow {
   id: string; from_id: string; to_id: string; type: string; verification_status: string;
   valid_from: string | null; valid_to: string | null; reviewed_at: number | null; updated_at: number;
   last_sync_at: number | null;
 }
-interface UserStateRow { user_id: string; item_id: string; read_at: number | null; saved_at: number | null }
+interface UserStateRow {
+  user_id: string; item_id: string; read_at: number | null; saved_at: number | null;
+  dismissed_at: number | null; dismiss_reason: string | null; manual_unread: number;
+}
 
 export function nowIso(now = Date.now()): string {
   return new Date(now).toISOString();
@@ -315,14 +322,26 @@ export function relinkEventParticipants(db: IntelligenceDatabase, entityId?: str
     )
     : db.all<Group>("SELECT DISTINCT mention, kg_entity_id FROM event_entities WHERE entity_id IS NULL");
   let linked = 0;
+  const affectedKuIds = new Set<string>();
   for (const group of groups) {
     const target = findEntityForParticipant(db, group);
     if (!target || (entityId && target.id !== entityId)) continue;
+    const rows = db.all<{ ku_id: string }>(
+      "SELECT DISTINCT ku_id FROM event_entities WHERE entity_id IS NULL AND mention = ? AND kg_entity_id IS ?",
+      group.mention, group.kg_entity_id,
+    );
     const result = db.prepare(
       `UPDATE event_entities SET entity_id = ?, resolved = 1
        WHERE entity_id IS NULL AND mention = ? AND kg_entity_id IS ?`,
     ).run(target.id, group.mention, group.kg_entity_id);
-    linked += Number(result.changes);
+    const changes = Number(result.changes);
+    if (changes > 0) {
+      linked += changes;
+      for (const row of rows) affectedKuIds.add(row.ku_id);
+    }
+  }
+  for (const kuId of affectedKuIds) {
+    recomputeSignalLevelsForEvent(db, kuId);
   }
   return linked;
 }
@@ -709,13 +728,85 @@ export function getEventsByKuIds(db: IntelligenceDatabase, kuIds: string[]): Eve
 export function listEventsForEntity(db: IntelligenceDatabase, entityId: string, limit: number): EventRecord[] {
   const rows = db.all<EventRow>(
     `SELECT e.* FROM events e
-     JOIN event_entities ee ON ee.ku_id = e.ku_id
-     WHERE ee.entity_id = ?
+     WHERE EXISTS (SELECT 1 FROM event_entities ee WHERE ee.ku_id = e.ku_id AND ee.entity_id = ?)
      ORDER BY COALESCE(e.sort_at, e.first_seen_at) DESC, e.ku_id DESC
      LIMIT ?`,
     entityId, limit,
   );
   return getEventsByKuIds(db, rows.map((r) => r.ku_id));
+}
+
+export interface EntityEventsCursor {
+  sortAt: number;
+  kuId: string;
+}
+
+export interface EntityEventsQuery {
+  limit: number;
+  cursor: EntityEventsCursor | null;
+  eventTypes?: string[] | null;
+}
+
+export interface EntityEventsQueryResult {
+  events: EventRecord[];
+  lastSortAt: number | null;
+  hasMore: boolean;
+  totalCount: number;
+  availableEventTypes: string[];
+}
+
+export function queryEntityEvents(
+  db: IntelligenceDatabase, entityId: string, q: EntityEventsQuery,
+): EntityEventsQueryResult {
+  const availableEventTypes = db.all<{ event_type: string }>(
+    `SELECT DISTINCT e.event_type FROM events e
+     WHERE EXISTS (SELECT 1 FROM event_entities ee WHERE ee.ku_id = e.ku_id AND ee.entity_id = ?)
+       AND e.event_type != ''
+     ORDER BY e.event_type ASC`,
+    entityId,
+  ).map((r) => r.event_type);
+
+  if (q.eventTypes && q.eventTypes.length === 0) {
+    return { events: [], lastSortAt: null, hasMore: false, totalCount: 0, availableEventTypes };
+  }
+
+  const baseWhere: string[] = [
+    "EXISTS (SELECT 1 FROM event_entities ee WHERE ee.ku_id = e.ku_id AND ee.entity_id = ?)",
+  ];
+  const baseParams: SqlParam[] = [entityId];
+  if (q.eventTypes && q.eventTypes.length > 0) {
+    baseWhere.push(`e.event_type IN (${q.eventTypes.map(() => "?").join(",")})`);
+    baseParams.push(...q.eventTypes);
+  }
+
+  const totalRow = db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM events e WHERE ${baseWhere.join(" AND ")}`,
+    ...baseParams,
+  );
+  const totalCount = totalRow?.n ?? 0;
+
+  const pageWhere = [...baseWhere];
+  const pageParams = [...baseParams];
+  if (q.cursor) {
+    pageWhere.push("(COALESCE(e.sort_at, e.first_seen_at) < ? OR (COALESCE(e.sort_at, e.first_seen_at) = ? AND e.ku_id < ?))");
+    pageParams.push(q.cursor.sortAt, q.cursor.sortAt, q.cursor.kuId);
+  }
+  pageParams.push(q.limit + 1);
+
+  const rows = db.all<{ ku_id: string; sort_at: number }>(
+    `SELECT e.ku_id, COALESCE(e.sort_at, e.first_seen_at) AS sort_at
+     FROM events e
+     WHERE ${pageWhere.join(" AND ")}
+     ORDER BY sort_at DESC, e.ku_id DESC
+     LIMIT ?`,
+    ...pageParams,
+  );
+  const hasMore = rows.length > q.limit;
+  const pageRows = hasMore ? rows.slice(0, q.limit) : rows;
+  const events = getEventsByKuIds(db, pageRows.map((r) => r.ku_id));
+  const lastSortAt = pageRows.length > 0 ? pageRows[pageRows.length - 1].sort_at : null;
+
+  return { events, lastSortAt, hasMore, totalCount, availableEventTypes };
 }
 
 export function listNewEventIdsForEntity(db: IntelligenceDatabase, entityId: string, sinceMs: number): string[] {
@@ -738,6 +829,8 @@ export function countEventsForEntity(db: IntelligenceDatabase, entityId: string)
 export interface ItemUpsert {
   target_entity_id: string; event_id: string; kind: IntelligenceKind; title: string;
   summary: string; relevance_reason: string; impact_status?: ImpactStatus;
+  /** 间接线索时关联方实体 ID，用于即时计算 signal_level */
+  actor_entity_id?: string | null;
 }
 
 export function upsertIntelligenceItem(db: IntelligenceDatabase, item: ItemUpsert, now = Date.now()): { id: string; created: boolean } {
@@ -746,13 +839,25 @@ export function upsertIntelligenceItem(db: IntelligenceDatabase, item: ItemUpser
       "SELECT * FROM intelligence_items WHERE target_entity_id = ? AND event_id = ? AND kind = ?",
       item.target_entity_id, item.event_id, item.kind,
     );
-    if (existing) return { id: existing.id, created: false };
+    const signalLevel = computeSignalLevelForItem(db, {
+      itemId: existing?.id,
+      eventId: item.event_id,
+      targetEntityId: item.target_entity_id,
+      kind: item.kind,
+      actorEntityId: item.actor_entity_id,
+    });
+    if (existing) {
+      if (existing.signal_level !== signalLevel) {
+        db.run("UPDATE intelligence_items SET signal_level = ? WHERE id = ?", signalLevel, existing.id);
+      }
+      return { id: existing.id, created: false };
+    }
     const id = `item_${randomUUID()}`;
     db.run(
       `INSERT INTO intelligence_items
-         (id, target_entity_id, event_id, kind, title, summary, relevance_reason, impact_status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id, item.target_entity_id, item.event_id, item.kind, item.title, item.summary,
+         (id, target_entity_id, event_id, kind, signal_level, title, summary, relevance_reason, impact_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, item.target_entity_id, item.event_id, item.kind, signalLevel, item.title, item.summary,
       item.relevance_reason, item.impact_status ?? "unknown", now, now,
     );
     return { id, created: true };
@@ -766,6 +871,7 @@ export function attachPath(
     "INSERT OR IGNORE INTO intelligence_paths (item_id, relation_id, position) VALUES (?, ?, ?)",
     itemId, relationId, position,
   );
+  recomputeSignalLevelForItem(db, itemId);
 }
 
 export function getItemRow(db: IntelligenceDatabase, itemId: string): ItemRow | null {
@@ -776,11 +882,29 @@ export function getItemRow(db: IntelligenceDatabase, itemId: string): ItemRow | 
 const FEED_SORT_AT = "COALESCE(ev.sort_at, ev.first_seen_at)";
 /** 同一事件的归并键：上游聚类 ID；没有聚类时每条记录自成一组 */
 const FEED_GROUP_KEY = "COALESCE(ev.cluster_id, 'ku:' || ev.ku_id)";
+/** 未忽略条件 */
+const FEED_NOT_DISMISSED = "st.dismissed_at IS NULL";
 /**
- * 未读：本人没读过，且没有个人基线，或情报在基线之后生成（含首次建档的回查结果，用户正是等着这批结果）。
- * 基线用毫秒比较：strftime('%s') 只到秒，会把同一秒内生成的情报误判到基线另一侧
+ * 未读判定：
+ * 1. 未忽略（已忽略条目退出未读数与未读筛选）
+ * 2. 未标已读（st.read_at IS NULL）
+ * 3. 满足其一：无个人基线 / 情报在基线之后生成 / 用户显式点过「标为未读」(manual_unread = 1)
  */
-const FEED_UNREAD = "(st.read_at IS NULL AND (w.baseline_ms IS NULL OR i.created_at >= w.baseline_ms))";
+const FEED_UNREAD =
+  "(st.dismissed_at IS NULL AND st.read_at IS NULL AND (w.baseline_ms IS NULL OR i.created_at >= w.baseline_ms OR COALESCE(st.manual_unread, 0) = 1))";
+/**
+ * 返回给前端的有效 read_at：
+ * - 显式标过已读：返回 st.read_at
+ * - 显式标过未读：返回 NULL
+ * - 未操作过但早于关注基线：返回 w.baseline_ms（视为已读，与未读数口径对齐）
+ * - 其余：返回 NULL（未读）
+ */
+const FEED_EFFECTIVE_READ_AT =
+  "CASE WHEN st.read_at IS NOT NULL THEN st.read_at WHEN COALESCE(st.manual_unread, 0) = 1 THEN NULL WHEN w.baseline_ms IS NOT NULL AND i.created_at < w.baseline_ms THEN w.baseline_ms ELSE NULL END";
+
+export function escapeLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
 
 interface KindVisibility {
   direct: string[];
@@ -825,7 +949,16 @@ export interface FeedCursor {
 }
 
 export interface FeedQuery {
-  userId: string; kind: IntelligenceKind | null; unreadOnly: boolean; limit: number;
+  userId: string;
+  entityId?: string | null;
+  kind: IntelligenceKind | null;
+  signalLevels?: SignalLevel[] | null;
+  hideLow?: boolean;
+  topics?: FeedTopic[] | null;
+  unreadOnly: boolean;
+  q?: string | null;
+  includeDismissed?: boolean;
+  limit: number;
   cursor: FeedCursor | null;
 }
 
@@ -834,6 +967,7 @@ export interface FeedItemRow extends ItemRow {
   target_entity_name: string;
   target_canonical_name: string;
   read_at: number | null; saved_at: number | null;
+  dismissed_at: number | null; dismiss_reason: string | null;
   /** 1 表示该条来自已取消关注公司的历史收藏（仅为兼容 SQLite 输出保留数字类型） */
   is_unwatched: number;
   ku_id: string; event_type: string; event_summary: string; event_description: string;
@@ -843,16 +977,61 @@ export interface FeedItemRow extends ItemRow {
   sort_at: number;
 }
 
-/** 按事件发生时间倒序；同一毫秒批量入库的情报再按入库时间和 id 稳定排序；被本人关闭对应提醒的公司不进入情报流 */
-export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[] {
-  const params: SqlParam[] = [q.userId, q.userId];
+function appendFeedBaseFilters(
+  db: IntelligenceDatabase,
+  q: Pick<FeedQuery, "userId" | "entityId" | "kind" | "topics" | "unreadOnly" | "q" | "includeDismissed">,
+  where: string[],
+  params: SqlParam[],
+): void {
   const visibility: KindVisibility = listKindVisibility(db, q.userId);
-  const where: string[] = [kindVisibilitySql("i", visibility, params)];
+  where.push(kindVisibilitySql("i", visibility, params));
+  if (!q.includeDismissed) {
+    where.push(FEED_NOT_DISMISSED);
+  }
+  if (q.entityId) {
+    where.push("i.target_entity_id = ?");
+    params.push(q.entityId);
+  }
   if (q.kind) {
     where.push("i.kind = ?");
     params.push(q.kind);
   }
+  if (q.topics && q.topics.length > 0) {
+    const eventTypes = eventTypesForTopics(q.topics);
+    if (eventTypes.length > 0) {
+      where.push(`ev.event_type IN (${eventTypes.map(() => "?").join(",")})`);
+      params.push(...eventTypes);
+    } else {
+      where.push("0");
+    }
+  }
   if (q.unreadOnly) where.push(FEED_UNREAD);
+  const keyword = q.q?.trim();
+  if (keyword) {
+    const pattern = `%${escapeLike(keyword.toLowerCase())}%`;
+    where.push(`(
+      LOWER(i.title) LIKE ? ESCAPE '\\'
+      OR LOWER(i.summary) LIKE ? ESCAPE '\\'
+      OR LOWER(ev.summary) LIKE ? ESCAPE '\\'
+      OR LOWER(ev.description) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(w.display_name, e.canonical_name)) LIKE ? ESCAPE '\\'
+      OR LOWER(e.canonical_name) LIKE ? ESCAPE '\\'
+    )`);
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+}
+
+/** 按事件发生时间倒序；同一毫秒批量入库的情报再按入库时间和 id 稳定排序；被本人关闭对应提醒的公司不进入情报流 */
+export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[] {
+  const params: SqlParam[] = [q.userId, q.userId];
+  const where: string[] = [];
+  appendFeedBaseFilters(db, q, where, params);
+  if (q.signalLevels && q.signalLevels.length > 0) {
+    where.push(`i.signal_level IN (${q.signalLevels.map(() => "?").join(",")})`);
+    params.push(...q.signalLevels);
+  } else if (q.hideLow !== false) {
+    where.push("i.signal_level != 'low'");
+  }
   if (q.cursor) {
     where.push(`(${FEED_SORT_AT} < ? OR (${FEED_SORT_AT} = ? AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))))`);
     params.push(q.cursor.sortAt, q.cursor.sortAt, q.cursor.createdAt, q.cursor.createdAt, q.cursor.id);
@@ -862,7 +1041,7 @@ export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[]
 
   return db.all<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at, 0 AS is_unwatched,
+            ${FEED_EFFECTIVE_READ_AT} AS read_at, st.saved_at, st.dismissed_at, st.dismiss_reason, 0 AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -878,6 +1057,31 @@ export function queryFeed(db: IntelligenceDatabase, q: FeedQuery): FeedItemRow[]
   );
 }
 
+/** 统计当前筛选条件（不含 signal_level/cursor）下被隐藏的弱提及事件数（仅统计组内全部可见条目均为 low 的事件组） */
+export function countHiddenLowFeed(
+  db: IntelligenceDatabase,
+  q: Pick<FeedQuery, "userId" | "entityId" | "kind" | "topics" | "unreadOnly" | "q">,
+): number {
+  const params: SqlParam[] = [q.userId, q.userId];
+  const where: string[] = [];
+  appendFeedBaseFilters(db, q, where, params);
+  const row = db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM (
+       SELECT ${FEED_GROUP_KEY} AS g
+       FROM intelligence_items i
+       JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+       JOIN entities e ON e.id = i.target_entity_id
+       JOIN events ev ON ev.ku_id = i.event_id
+       LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+       WHERE ${where.join(" AND ")}
+       GROUP BY g
+       HAVING SUM(CASE WHEN i.signal_level != 'low' THEN 1 ELSE 0 END) = 0
+     )`,
+    ...params,
+  );
+  return row?.n ?? 0;
+}
+
 /** 收藏独立于关注与提醒偏好：取消关注后仍保留历史收藏，并标记公司已取消关注 */
 export function querySaved(db: IntelligenceDatabase, userId: string, limit: number, cursor: { saved_at: number; id: string } | null): FeedItemRow[] {
   const params: SqlParam[] = [userId, userId];
@@ -889,7 +1093,8 @@ export function querySaved(db: IntelligenceDatabase, userId: string, limit: numb
   params.push(limit);
   return db.all<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at, CASE WHEN w.user_id IS NULL THEN 1 ELSE 0 END AS is_unwatched,
+            ${FEED_EFFECTIVE_READ_AT} AS read_at, st.saved_at, st.dismissed_at, st.dismiss_reason,
+            CASE WHEN w.user_id IS NULL THEN 1 ELSE 0 END AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -909,7 +1114,8 @@ export function querySaved(db: IntelligenceDatabase, userId: string, limit: numb
 export function getItemVisibleToUser(db: IntelligenceDatabase, userId: string, itemId: string): FeedItemRow | null {
   return db.get<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at, CASE WHEN w.user_id IS NULL THEN 1 ELSE 0 END AS is_unwatched,
+            ${FEED_EFFECTIVE_READ_AT} AS read_at, st.saved_at, st.dismissed_at, st.dismiss_reason,
+            CASE WHEN w.user_id IS NULL THEN 1 ELSE 0 END AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -930,7 +1136,7 @@ export function listSiblingRows(db: IntelligenceDatabase, userId: string, itemId
   const visibilitySql = kindVisibilitySql("i", visibility, params);
   return db.all<FeedItemRow>(
     `SELECT i.*, COALESCE(w.display_name, e.canonical_name) AS target_entity_name, e.canonical_name AS target_canonical_name,
-            st.read_at, st.saved_at, 0 AS is_unwatched,
+            ${FEED_EFFECTIVE_READ_AT} AS read_at, st.saved_at, st.dismissed_at, st.dismiss_reason, 0 AS is_unwatched,
             ev.ku_id, ev.event_type, ev.summary AS event_summary, ev.description AS event_description,
             ev.event_time, ev.published_at, ev.first_seen_at, ev.cluster_id, ev.source_name, ev.source_url,
             ${FEED_SORT_AT} AS sort_at
@@ -987,7 +1193,7 @@ export function listPaths(db: IntelligenceDatabase, itemIds: string[]): Map<stri
   return map;
 }
 
-/** 未读数按"事件"计：同一事件的多条记录只算一条，与情报流卡片的归并方式一致；被关闭提醒的公司不计入 */
+/** 未读数按"事件"计：同一事件的多条记录只算一条，与情报流卡片的归并方式一致；排除已忽略与弱提及 */
 export function unreadByEntity(db: IntelligenceDatabase, userId: string): Map<string, number> {
   const params: SqlParam[] = [userId, userId];
   const visibility = kindVisibilitySql("i", listKindVisibility(db, userId), params);
@@ -997,46 +1203,84 @@ export function unreadByEntity(db: IntelligenceDatabase, userId: string): Map<st
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN events ev ON ev.ku_id = i.event_id
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD} AND ${visibility} GROUP BY i.target_entity_id`,
+     WHERE ${FEED_UNREAD} AND i.signal_level != 'low' AND ${visibility} GROUP BY i.target_entity_id`,
     ...params,
   );
   return new Map(rows.map(({ id, n }) => [id, n]));
 }
 
-export function countUnread(db: IntelligenceDatabase, userId: string): number {
+export function countUnread(db: IntelligenceDatabase, userId: string, includeLow = false): number {
   const params: SqlParam[] = [userId, userId];
   const visibilitySql = kindVisibilitySql("i", listKindVisibility(db, userId), params);
+  const lowClause = includeLow ? "" : " AND i.signal_level != 'low'";
   const row = db.get<{ n: number }>(
     `SELECT COUNT(DISTINCT ${FEED_GROUP_KEY}) AS n
      FROM intelligence_items i
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN events ev ON ev.ku_id = i.event_id
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD} AND ${visibilitySql}`,
+     WHERE ${FEED_UNREAD}${lowClause} AND ${visibilitySql}`,
     ...params,
   );
   return row?.n ?? 0;
 }
 
-export function listUnreadItemIds(db: IntelligenceDatabase, userId: string): string[] {
+export interface UnreadCountBreakdown {
+  count: number;
+  high_count: number;
+  low_count: number;
+}
+
+export function countUnreadBreakdown(
+  db: IntelligenceDatabase, userId: string, includeLow = false,
+): UnreadCountBreakdown {
+  const visibility = listKindVisibility(db, userId);
+  const queryCount = (extraCondition: string): number => {
+    const params: SqlParam[] = [userId, userId];
+    const visibilitySql = kindVisibilitySql("i", visibility, params);
+    const row = db.get<{ n: number }>(
+      `SELECT COUNT(DISTINCT ${FEED_GROUP_KEY}) AS n
+       FROM intelligence_items i
+       JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
+       JOIN events ev ON ev.ku_id = i.event_id
+       LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
+       WHERE ${FEED_UNREAD}${extraCondition} AND ${visibilitySql}`,
+      ...params,
+    );
+    return row?.n ?? 0;
+  };
+  return {
+    count: queryCount(includeLow ? "" : " AND i.signal_level != 'low'"),
+    high_count: queryCount(" AND i.signal_level = 'high'"),
+    low_count: queryCount(" AND i.signal_level = 'low'"),
+  };
+}
+
+export function listUnreadItemIds(db: IntelligenceDatabase, userId: string, entityId?: string | null): string[] {
   const params: SqlParam[] = [userId, userId];
   const visibilitySql = kindVisibilitySql("i", listKindVisibility(db, userId), params);
+  const entityClause = entityId ? " AND i.target_entity_id = ?" : "";
+  if (entityId) params.push(entityId);
   return db.all<{ id: string }>(
     `SELECT i.id FROM intelligence_items i
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD} AND ${visibilitySql}`,
+     WHERE ${FEED_UNREAD} AND ${visibilitySql}${entityClause}`,
     ...params,
   ).map((r) => r.id);
 }
 
-/** 把当前关注范围内的全部未读情报标为已读；只写 read_at，不动收藏状态。返回处理的条数 */
-export function markAllItemsRead(db: IntelligenceDatabase, userId: string, now = Date.now()): number {
-  const ids = listUnreadItemIds(db, userId);
+/** 把当前关注范围内的全部未读情报标为已读；只写 read_at 与清 manual_unread，不动收藏与忽略状态。返回处理的条数 */
+export function markAllItemsRead(
+  db: IntelligenceDatabase, userId: string, now = Date.now(), entityId?: string | null,
+): number {
+  const ids = listUnreadItemIds(db, userId, entityId);
   if (ids.length === 0) return 0;
   const upsert = db.prepare(
-    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at) VALUES (?, ?, ?, NULL)
-     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at, manual_unread) VALUES (?, ?, ?, NULL, 0)
+     ON CONFLICT(user_id, item_id) DO UPDATE SET
+       read_at = COALESCE(user_item_states.read_at, excluded.read_at),
+       manual_unread = 0`,
   );
   return db.transaction(() => {
     for (const id of ids) upsert.run(userId, id, now);
@@ -1044,20 +1288,11 @@ export function markAllItemsRead(db: IntelligenceDatabase, userId: string, now =
   });
 }
 
-export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now()): void {
-  db.run(
-    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at) VALUES (?, ?, ?, NULL)
-     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
-    userId, itemId, now,
-  );
-  // 同一事件会为每家关注公司各生成一条情报，上游还会把同一件事收录成多条记录（同一 cluster_id）：
-  // 情报流把它们合并成一张卡片，读过卡片即整组已读，避免未读数虚高。只写 read_at，不动已有的收藏状态；
-  // 被本人关闭提醒的公司对应记录不在当前情报流里，保持未读，重新开启后仍会提醒
-  const params: SqlParam[] = [userId, now, itemId, userId, itemId];
+function listVisibleSiblingIds(db: IntelligenceDatabase, userId: string, itemId: string): string[] {
+  const params: SqlParam[] = [itemId, userId, itemId];
   const visibilitySql = kindVisibilitySql("sibling", listKindVisibility(db, userId), params);
-  db.run(
-    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at)
-     SELECT ?, sibling.id, ?, NULL
+  return db.all<{ id: string }>(
+    `SELECT sibling.id
      FROM intelligence_items sibling
      JOIN intelligence_items origin ON origin.id = ?
      JOIN events origin_event ON origin_event.ku_id = origin.event_id
@@ -1066,10 +1301,87 @@ export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: s
      WHERE sibling.id != ?
        AND ${visibilitySql}
        AND (sibling.event_id = origin.event_id
-            OR (origin_event.cluster_id IS NOT NULL AND sibling_event.cluster_id = origin_event.cluster_id))
-     ON CONFLICT(user_id, item_id) DO UPDATE SET read_at = COALESCE(user_item_states.read_at, excluded.read_at)`,
+            OR (origin_event.cluster_id IS NOT NULL AND sibling_event.cluster_id = origin_event.cluster_id))`,
     ...params,
+  ).map((r) => r.id);
+}
+
+export function markItemRead(db: IntelligenceDatabase, userId: string, itemId: string, now = Date.now()): number {
+  const ids = [itemId, ...listVisibleSiblingIds(db, userId, itemId)];
+  const upsert = db.prepare(
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at, manual_unread) VALUES (?, ?, ?, NULL, 0)
+     ON CONFLICT(user_id, item_id) DO UPDATE SET
+       read_at = COALESCE(user_item_states.read_at, excluded.read_at),
+       manual_unread = 0`,
   );
+  db.transaction(() => {
+    for (const id of ids) upsert.run(userId, id, now);
+  });
+  const row = db.get<{ read_at: number | null }>(
+    "SELECT read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    userId, itemId,
+  );
+  return row?.read_at ?? now;
+}
+
+export function markItemUnread(db: IntelligenceDatabase, userId: string, itemId: string): void {
+  const ids = [itemId, ...listVisibleSiblingIds(db, userId, itemId)];
+  const upsert = db.prepare(
+    `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at, manual_unread) VALUES (?, ?, NULL, NULL, 1)
+     ON CONFLICT(user_id, item_id) DO UPDATE SET
+       read_at = NULL,
+       manual_unread = 1`,
+  );
+  db.transaction(() => {
+    for (const id of ids) upsert.run(userId, id);
+  });
+}
+
+export function dismissItem(
+  db: IntelligenceDatabase,
+  userId: string,
+  itemId: string,
+  reason: DismissReason | null | undefined,
+  now = Date.now(),
+): { dismissed_at: number; dismiss_reason: DismissReason | null } {
+  const ids = [itemId, ...listVisibleSiblingIds(db, userId, itemId)];
+  const hasExplicitReason = reason !== undefined;
+  const upsert = db.prepare(
+    hasExplicitReason
+      ? `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at, dismissed_at, dismiss_reason)
+         VALUES (?, ?, NULL, NULL, ?, ?)
+         ON CONFLICT(user_id, item_id) DO UPDATE SET
+           dismissed_at = COALESCE(user_item_states.dismissed_at, excluded.dismissed_at),
+           dismiss_reason = excluded.dismiss_reason`
+      : `INSERT INTO user_item_states (user_id, item_id, read_at, saved_at, dismissed_at, dismiss_reason)
+         VALUES (?, ?, NULL, NULL, ?, NULL)
+         ON CONFLICT(user_id, item_id) DO UPDATE SET
+           dismissed_at = COALESCE(user_item_states.dismissed_at, excluded.dismissed_at)`,
+  );
+  db.transaction(() => {
+    for (const id of ids) {
+      if (hasExplicitReason) upsert.run(userId, id, now, reason ?? null);
+      else upsert.run(userId, id, now);
+    }
+  });
+  const row = db.get<{ dismissed_at: number | null; dismiss_reason: string | null }>(
+    "SELECT dismissed_at, dismiss_reason FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    userId, itemId,
+  );
+  return {
+    dismissed_at: row?.dismissed_at ?? now,
+    dismiss_reason: (row?.dismiss_reason as DismissReason | null) ?? null,
+  };
+}
+
+export function undismissItem(db: IntelligenceDatabase, userId: string, itemId: string): void {
+  const ids = [itemId, ...listVisibleSiblingIds(db, userId, itemId)];
+  const update = db.prepare(
+    "UPDATE user_item_states SET dismissed_at = NULL, dismiss_reason = NULL WHERE user_id = ? AND item_id = ?",
+  );
+  db.transaction(() => {
+    for (const id of ids) update.run(userId, id);
+  });
 }
 
 export function setItemSaved(db: IntelligenceDatabase, userId: string, itemId: string, saved: boolean, now = Date.now()): void {

@@ -2,6 +2,7 @@
 // 表结构按阶段累积；新增列一律通过新迁移，禁止修改已发布版本
 
 import type { IntelligenceDatabase } from "./database.js";
+import { backfillSignalLevels } from "../services/signal.js";
 
 export interface Migration {
   version: number;
@@ -251,6 +252,21 @@ INSERT INTO schema_meta(key,value) VALUES ('market_profile_order','0');
 UPDATE entities SET market_bound_at=NULL, market_match_state=NULL
 WHERE market_secid IS NULL AND market_match_state IN ('unsupported','unmatched');
 `,
+  },
+  {
+    version: 11,
+    name: "signal-level-and-item-triage",
+    sql: `
+ALTER TABLE intelligence_items ADD COLUMN signal_level TEXT NOT NULL DEFAULT 'normal';
+CREATE INDEX idx_items_signal_level ON intelligence_items(signal_level);
+CREATE INDEX idx_items_event ON intelligence_items(event_id);
+
+ALTER TABLE user_item_states ADD COLUMN dismissed_at INTEGER;
+ALTER TABLE user_item_states ADD COLUMN dismiss_reason TEXT;
+ALTER TABLE user_item_states ADD COLUMN manual_unread INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX idx_user_states_dismissed ON user_item_states(user_id, dismissed_at);
+`,
+    backfill: backfillSignalLevels,
   },
 ];
 
