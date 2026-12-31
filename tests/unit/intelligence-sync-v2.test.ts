@@ -885,6 +885,87 @@ await test("复核 P2：syncDirectEntity 首次同步只收到被拒绝的旧快
   }
 });
 
+// 7d. 复核 P2（b5f9bf2）：页级事务回滚后不得把未提交的事件 / 情报计为已保存进展
+await test("复核 P2：首个有效页写游标失败并回滚 → failed 且不计未提交事件 / 情报（库中无事件、情报、游标）；已有成功页后再回滚 → partial 只按已提交页统计；批量入口同样不计回滚页", async () => {
+  const now = Date.parse("2026-12-30T02:00:00Z");
+  const mk = (ku: string, summary: string, kgId: string) => ({
+    ku_id: ku, unit_type: "investment", summary, description: summary, entity_ids: [kgId], ingested_at: "2026-12-29T04:00:00Z",
+    time: { event_time: "2026-12-29T00:00:00Z" },
+    entities: [{ mention: "公司", entity_id: kgId, entity_type: "Company", role: "actor" }],
+  });
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const fakeGw = makeFakeGateway();
+  const a = ensureEntity(db, { kg_entity_id: "kg_a", canonical_name: "公司甲", entity_type: "Company" }, now);
+  const b = ensureEntity(db, { kg_entity_id: "kg_b", canonical_name: "公司乙", entity_type: "Company" }, now);
+  for (const e of [a, b]) insertWatch(db, `u_${e.kg_entity_id}`, e.id, { notify_direct: true, notify_indirect: false }, now);
+  const client: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEventsFeed(): Promise<SyncEventsFeedResponse> {
+      return { items: [mk("ku_feed_rollback", "批量回滚页", "kg_b")], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_feed", corpus_version: 1 };
+    },
+    async getEntityRelations(): Promise<SyncEntityRelationsResponse> { throw new Error("unused"); },
+    async getEntityEvents(_id, params): Promise<SyncEntityEventsResponse> {
+      return params?.cursor === "cur_a_p2"
+        ? { items: [mk("ku_a2", "甲 2", "kg_a")], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_a_tail", corpus_version: 1 }
+        : { items: [mk("ku_a1", "甲 1", "kg_a")], count: 1, has_more: true, next_cursor: "cur_a_p2", sync_cursor: "cur_a_tail", corpus_version: 1 };
+    },
+  };
+  const deps = { db, gateway: fakeGw.gateway, config, syncClient: client, now: () => now };
+  const scopeA = `entity:${a.id}`;
+  const itemsFor = (ku: string) => db.get<{ n: number }>("SELECT COUNT(*) AS n FROM intelligence_items WHERE event_id = ?", ku)!.n;
+
+  // 1. 首个有效页：游标 INSERT 失败 → 页事务回滚 → failed，返回与库中都没有该页的事件 / 情报 / 游标
+  db.exec("CREATE TRIGGER fail_cursor_insert BEFORE INSERT ON sync_cursors BEGIN SELECT RAISE(ABORT, 'cursor write failed'); END;");
+  const r1 = await syncDirectEntity(deps, a);
+  assert.equal(r1.status, "failed", "首个有效页回滚后不得记为 partial");
+  assert.equal(r1.newEvents, 0);
+  assert.equal(r1.newItems, 0);
+  assert.deepEqual(r1.createdItemIds, []);
+  assert.equal(listEventsForEntity(db, a.id, 10).length, 0);
+  assert.equal(itemsFor("ku_a1"), 0);
+  assert.equal(getSyncCursor(db, scopeA), null, "游标未写入");
+  assert.equal(getSyncState(db, a.id)?.status, "failed");
+  assert.match(r1.error ?? "", /cursor write failed/);
+  assert.equal(getSyncState(db, a.id)?.last_success_at, null);
+
+  // 2. 首页恢复提交，第二页游标 UPDATE 失败 → partial，只按已提交的首页统计
+  db.exec("DROP TRIGGER fail_cursor_insert");
+  db.exec(`CREATE TRIGGER fail_cursor_update BEFORE UPDATE ON sync_cursors WHEN NEW.scope_key = '${scopeA}' BEGIN SELECT RAISE(ABORT, 'cursor update failed'); END;`);
+  const r2 = await syncDirectEntity(deps, a);
+  assert.equal(r2.status, "partial", "已有成功页后失败才是 partial");
+  assert.equal(r2.newEvents, 1, "只计已提交页的事件");
+  assert.equal(r2.createdItemIds.length, 1, "只计已提交页的情报");
+  assert.deepEqual(listEventsForEntity(db, a.id, 10).map((e) => e.ku_id), ["ku_a1"], "回滚页的事件不在库中");
+  assert.equal(itemsFor("ku_a2"), 0);
+  assert.equal(getSyncCursor(db, scopeA)?.cursor, "cur_a_p2", "保留已完成页的下一页游标");
+
+  // 3. 故障解除后断点续传：第二页提交 → ready，补齐 1 个事件
+  db.exec("DROP TRIGGER fail_cursor_update");
+  const r3 = await syncDirectEntity(deps, a);
+  assert.equal(r3.status, "ready");
+  assert.equal(r3.newEvents, 1);
+  assert.deepEqual(listEventsForEntity(db, a.id, 10).map((e) => e.ku_id).sort(), ["ku_a1", "ku_a2"]);
+  assert.equal(getSyncCursor(db, scopeA)?.cursor, "cur_a_tail");
+
+  // 4. 批量入口：游标写入失败 → 回滚页不计入返回值，库中无事件 / 情报 / 游标
+  db.exec("CREATE TRIGGER fail_feed_cursor BEFORE INSERT ON sync_cursors WHEN NEW.scope_key = 'feed:watched' BEGIN SELECT RAISE(ABORT, 'feed cursor write failed'); END;");
+  const res = await syncWatchedBatchViaFeed({ db, config, syncClient: client, now: () => now }, [a, b], now);
+  assert.equal(res.newEvents, 0);
+  assert.deepEqual(res.createdItemIds, []);
+  assert.equal(listEventsForEntity(db, b.id, 10).length, 0);
+  assert.equal(itemsFor("ku_feed_rollback"), 0);
+  assert.equal(getSyncCursor(db, "feed:watched"), null);
+  assert.equal(getSyncState(db, b.id), null, "回滚页不更新主体覆盖状态");
+  db.exec("DROP TRIGGER fail_feed_cursor");
+  const res2 = await syncWatchedBatchViaFeed({ db, config, syncClient: client, now: () => now }, [a, b], now);
+  assert.equal(res2.newEvents, 1);
+  assert.equal(res2.createdItemIds.length, 1);
+  assert.equal(getSyncCursor(db, "feed:watched")?.cursor, "cur_feed");
+  db.close();
+});
+
 // 8. P1-1: 中间页同时返回 next_cursor 与 sync_cursor 时中断恢复必须持久化 next_cursor 而非 sync_cursor
 await test("P1-1: 中间页中断持久化 next_cursor 而非尾部 sync_cursor，且 next_cursor 停滞立即停止不死循环", async () => {
   const db = await openIntelligenceDatabase(":memory:");

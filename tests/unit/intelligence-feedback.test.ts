@@ -835,6 +835,127 @@ await test("复核 P2：记录退避 25s 与路由冷却 5s 重叠——噪音�
   db.close();
 });
 
+// ─── 复核 P2（b5f9bf2）：上游 429 共享退避与通道路由冷却重叠时的顶层截止 ───
+
+/**
+ * 同一真实 Sync 客户端：第 1 次 /feedback 在闸门 A 放开后返回上游 429（Retry-After），第 2 次在闸门 B 放开后返回路由 404
+ * （进入 fallbackMs 冷却），之后 201。两次请求同时在途，模拟"先 429 再 404"的并发时序
+ */
+function overlapClient(clock: () => number, fallbackMs: number, retryAfterMs: number): {
+  client: IntelligenceSyncClient; calls: () => number; releaseA: () => void; releaseB: () => void;
+} {
+  let calls = 0;
+  let releaseA!: () => void;
+  let releaseB!: () => void;
+  const gateA = new Promise<void>((r) => { releaseA = r; });
+  const gateB = new Promise<void>((r) => { releaseB = r; });
+  const json = (body: unknown, status: number, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+  const client = new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", apiKey: "k", now: clock, fallbackCooldownMs: fallbackMs,
+    fetchFn: async (input, init) => {
+      if (!String(input).endsWith("/feedback")) return json({ query: "q", items: [], count: 0, total: 0, limit: 8, offset: 0, has_more: false, corpus_version: 1 }, 200);
+      calls += 1;
+      if (calls === 1) {
+        await gateA;
+        return json({ code: "RATE_LIMITED" }, 429, { "Retry-After": String(Math.round(retryAfterMs / 1000)) });
+      }
+      if (calls === 2) {
+        await gateB;
+        return json({ detail: "Not Found" }, 404);
+      }
+      const sent = JSON.parse(String(init?.body ?? "{}")) as { ku_id: string; label: string };
+      return json({ feedback_id: "fb_ok", ku_id: sent.ku_id, label: sent.label, status: "pending", deduplicated: false, created_at: "2026-12-30T08:00:00Z" }, 201);
+    },
+  });
+  return { client, calls: () => calls, releaseA, releaseB };
+}
+
+await test("复核 P2：上游 429 与通道路由冷却重叠——两种先后顺序下，429 记录回放、无记录标签与即时路由 503 的顶层截止都取两者较晚者；较短一方到期后仍按较晚一方拒绝；记录投影保留自身退避", async () => {
+  // 顺序 A：先 429（2s）后路由 404（冷却 10s）；顺序 B：先 429（10s）后路由 404（冷却 2s）
+  for (const c of [
+    { name: "429 2s → 冷却 10s", retryMs: 2_000, coolingMs: 10_000, shortMs: 2_000 },
+    { name: "429 10s → 冷却 2s", retryMs: 10_000, coolingMs: 2_000, shortMs: 2_000 },
+  ] as const) {
+    const { db, itemDirect } = await scenario();
+    let clock = now;
+    const sync = overlapClient(() => clock, c.coolingMs, c.retryMs);
+    const deps = { db, syncClient: sync.client, now: () => clock };
+    const later = now + Math.max(c.retryMs, c.coolingMs);
+
+    // 1+2. 两个不同标签的反馈同时在途：先结算上游 429，再结算路由 404（进入通道冷却）
+    const inFlightLimited = submitFeedback(deps, "alice", itemDirect, "useful");
+    const inFlightRouted = submitFeedback(deps, "alice", itemDirect, "wrong_attribution");
+    for (let i = 0; i < 50 && sync.calls() < 2; i += 1) await new Promise((r) => setImmediate(r));
+    assert.equal(sync.calls(), 2, `${c.name}：两条请求都已到达模拟上游（第二条未被本地共享 429 拦截）`);
+    sync.releaseA();
+    const limited = await inFlightLimited;
+    assert.equal(limited.status, 429, c.name);
+    if (limited.status === 429) {
+      assert.equal(limited.body.code, "feedback_upstream_limited");
+      assert.equal(limited.body.scope, "service");
+      assert.equal(limited.body.retry_at, now + c.retryMs, `${c.name}：首次 429 的截止（此刻还没有通道冷却）`);
+      assert.equal(limited.body.feedback?.status, "retryable");
+    }
+    // 即时路由失败：503 service，顶层截止 = max(429 窗口, 冷却)（之前只告知冷却）
+    sync.releaseB();
+    const routed = await inFlightRouted;
+    assert.equal(routed.status, 503, c.name);
+    if (routed.status === 503) {
+      assert.equal(routed.body.code, "feedback_unavailable");
+      assert.equal(routed.body.scope, "service");
+      assert.equal(routed.body.retry_at, later, `${c.name}：即时路由失败须反映仍在生效的上游 429`);
+    }
+    assert.equal(sync.calls(), 2, "两次模拟上游请求");
+    const row = getFeedback(db, "alice", "ku_dir", "wrong_attribution")!;
+    assert.equal(row.state, "retryable");
+
+    // 3. 第 1 毫秒：回放 429 记录（已存在记录的标签）→ 顶层截止为较晚者，投影保留记录自身截止
+    clock = now + 1;
+    const replayLimited = await submitFeedback(deps, "alice", itemDirect, "useful");
+    assert.equal(replayLimited.status, 429, c.name);
+    if (replayLimited.status === 429) {
+      assert.equal(replayLimited.body.scope, "service");
+      assert.equal(replayLimited.body.retry_at, later, `${c.name}：429 记录回放不得只给 429 窗口`);
+      assert.equal(replayLimited.body.feedback?.status, "retryable");
+      assert.equal(replayLimited.body.feedback?.retry_at, now + c.retryMs, `${c.name}：投影保留记录自身的退避（不含通道冷却）`);
+    }
+    // 4. 回放路由失败记录（顺序 B 下 429 窗口更长）→ 同样取较晚者
+    const replayRouted = await submitFeedback(deps, "alice", itemDirect, "wrong_attribution");
+    assert.equal(replayRouted.status, 503, c.name);
+    if (replayRouted.status === 503) {
+      assert.equal(replayRouted.body.scope, "service");
+      assert.equal(replayRouted.body.retry_at, later, `${c.name}：记录级瞬态回放在 429 窗口内须反映服务级限制`);
+    }
+    // 5. 没有反馈记录的标签 → 429 service / 较晚者
+    const noRecord = await submitFeedback(deps, "alice", itemDirect, "noise");
+    assert.equal(noRecord.status, 429, c.name);
+    if (noRecord.status === 429) {
+      assert.equal(noRecord.body.code, "feedback_upstream_limited");
+      assert.equal(noRecord.body.scope, "service");
+      assert.equal(noRecord.body.retry_at, later, `${c.name}：公共 429 检查不得先于路由冷却返回过早截止`);
+    }
+    assert.equal(sync.calls(), 2, "回放与本地拒绝都不访问上游");
+
+    // 6. 较短一方到期后（2.5s）：所有标签仍按较晚一方的截止被拒绝，不会提前放行后二次失败
+    clock = now + c.shortMs + 500;
+    for (const label of ["useful", "wrong_attribution", "noise"] as const) {
+      const still = await submitFeedback(deps, "alice", itemDirect, label);
+      assert.equal(still.status === 429 || still.status === 503, true, `${c.name}：${label} 在 ${c.shortMs + 500}ms 仍被拒绝`);
+      assert.equal(still.body.scope, "service", `${c.name}：${label}`);
+      assert.equal(still.body.retry_at, later, `${c.name}：${label} 截止仍为较晚者`);
+    }
+    assert.equal(sync.calls(), 2);
+
+    // 7. 较晚一方到期后：有用标签重试成功
+    clock = later + 500;
+    const recovered = await submitFeedback(deps, "alice", itemDirect, "useful");
+    assert.equal(recovered.status, 201, c.name);
+    assert.equal(sync.calls(), 3);
+    db.close();
+  }
+});
+
 await test("情报流 / 证据回显当前用户反馈；他人不可见；无效标签判定", async () => {
   const { db, itemDirect } = await scenario();
   const s = stub();

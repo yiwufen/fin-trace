@@ -102,11 +102,20 @@ function statusForCode(code: string | null): 404 | 422 {
 }
 
 /**
+ * 当前仍生效的服务级限制的较晚截止：上游 429 共享退避与通道路由冷却都约束所有用户 / 标签（scope=service），
+ * 顶层截止必须反映全部仍在生效的限制，否则前端会提前放行并撞上可预见的二次失败；都不生效为 null
+ */
+function serviceDeadline(globalRetryUntil: number | null | undefined, coolingUntil: number | null, now: number): number | null {
+  const pending = [globalRetryUntil ?? null, coolingUntil].filter((v): v is number => v !== null && v > now);
+  return pending.length > 0 ? Math.max(...pending) : null;
+}
+
+/**
  * 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409；retryable 未到期 → 429 / 503。
  * 顶层 retry_at 与 scope 只表述一种约束：
- * - 通道处于路由冷却（coolingUntil > now，整条通道对所有标签都拒绝）→ scope=service、retry_at=冷却截止（即使记录自身的退避或租约更晚），
+ * - 有服务级限制生效（上游 429 共享窗口或通道路由冷却）→ scope=service、retry_at=其中较晚者（即使记录自身的退避或租约更晚），
  *   其他标签只受这个共享窗口限制；本标签自己的退避 / 发送状态通过 feedback 投影（retry_at）保留，由前端对本标签取较晚者
- * - 通道可用：sending 租约与记录级瞬态只约束本条记录 → label、retry_at=记录截止
+ * - 没有：sending 租约与记录级瞬态只约束本条记录 → label、retry_at=记录截止
  */
 function replayBlocked(
   row: FeedbackRow, now: number, globalRetryUntil: number | null, coolingUntil: number | null = null,
@@ -114,21 +123,23 @@ function replayBlocked(
   const state = toPublicFeedbackState(row, now, globalRetryUntil);
   if (state.status === "sent") return { status: 200, body: { feedback: state }, retryAfterSec: null };
   if (state.status === "rejected") return errorResult(statusForCode(row.last_code), row.last_code ?? "feedback_rejected", null, now, state);
-  const cooling = coolingUntil !== null && coolingUntil > now ? coolingUntil : null;
+  const shared = serviceDeadline(globalRetryUntil, coolingUntil, now);
   if (state.status === "sending") {
-    // 409 仍表示现有租约；通道冷却中时顶层截止改为通道窗口（service），投影保留租约截止
-    return errorResult(409, "feedback_sending", cooling ?? state.retry_at, now, state, cooling !== null ? "service" : "label");
+    // 409 仍表示现有租约；有服务级限制时顶层截止改为共享窗口（service），投影保留租约截止
+    return errorResult(409, "feedback_sending", shared ?? state.retry_at, now, state, shared !== null ? "service" : "label");
   }
   const pending = row.next_attempt_at !== null && row.next_attempt_at > now;
   if (!pending) return null;
   const limited = row.last_code !== null && LIMITED_CODES.has(row.last_code);
-  if (limited) return errorResult(429, row.last_code as string, state.retry_at, now, state);
-  // 记录级瞬态：通道可用 → label / 记录截止；通道冷却中 → service / 冷却截止，记录退避见投影
-  return errorResult(
-    503, "feedback_unavailable",
-    cooling ?? state.retry_at, now, state,
-    cooling !== null ? "service" : "label",
-  );
+  if (limited) {
+    const code = row.last_code as string;
+    // 记录自身的上游 429：顶层截止反映全部服务级限制；用户防刷仍只按记录截止
+    return code === "feedback_upstream_limited"
+      ? errorResult(429, code, shared ?? state.retry_at, now, state)
+      : errorResult(429, code, state.retry_at, now, state);
+  }
+  // 记录级瞬态：有服务级限制 → service / 共享截止（记录退避见投影）；否则 label / 记录截止
+  return errorResult(503, "feedback_unavailable", shared ?? state.retry_at, now, state, shared !== null ? "service" : "label");
 }
 
 function usableFeedbackClient(
@@ -196,17 +207,20 @@ function failureFromSyncError(
   } catch {
     global = undefined;
   }
-  // CAS 未命中（租约已被更新的请求接管）：按当前记录回放；通道路由冷却仍在窗口内时按服务级作用域回放
+  const fallbackUntil = client ? client.getFeedbackSubmitFallbackUntil() : 0;
+  const cooling = fallbackUntil > now ? fallbackUntil : null;
+  // CAS 未命中（租约已被更新的请求接管）：按当前记录回放，服务级限制（上游 429 / 通道冷却）取较晚截止
   if (!written && current && global !== undefined) {
-    const cooling = client ? client.getFeedbackSubmitFallbackUntil() : 0;
-    const replay = replayBlocked(current, now, global, cooling > now ? cooling : null);
+    const replay = replayBlocked(current, now, global, cooling);
     if (replay) return replay;
   }
   const state = current && global !== undefined ? toPublicFeedbackState(current, now, global) : undefined;
   if (outcome.kind === "rejected") return errorResult(statusForCode(outcome.code), outcome.code, null, now, state);
-  if (outcome.code === "feedback_upstream_limited") return errorResult(429, outcome.code, outcome.nextAttemptAt, now, state);
-  // 路由冷却是反馈通道级（service）；其余瞬态失败只约束本条记录（label）
-  return errorResult(503, outcome.code, outcome.nextAttemptAt, now, state, err.isRouteMissing ? "service" : "label");
+  // 顶层服务级截止反映全部仍生效的服务限制（刚写入的上游 429 窗口、并发写入的其他窗口、通道路由冷却）；记录自身的截止见投影
+  const shared = serviceDeadline(global, cooling, now);
+  if (outcome.code === "feedback_upstream_limited") return errorResult(429, outcome.code, shared ?? outcome.nextAttemptAt, now, state);
+  // 路由冷却是反馈通道级（service）；没有任何服务级限制的瞬态失败只约束本条记录（label）
+  return errorResult(503, outcome.code, shared ?? outcome.nextAttemptAt, now, state, shared !== null ? "service" : "label");
 }
 
 /**
@@ -248,14 +262,15 @@ export async function submitFeedback(
       if (replay) return replay;
     }
     if (globalRetryUntil !== null && globalRetryUntil > now) {
-      return errorResult(429, "feedback_upstream_limited", globalRetryUntil, now,
+      // 顶层截止取上游 429 与通道路由冷却中较晚者：两者都是服务级限制，提前放行只会撞上可预见的二次失败
+      return errorResult(429, "feedback_upstream_limited", serviceDeadline(globalRetryUntil, coolingUntil, now) ?? globalRetryUntil, now,
         existing ? toPublicFeedbackState(existing, now, globalRetryUntil) : undefined);
     }
   } catch {
     return errorResult(503, "feedback_storage_error", null, now);
   }
 
-  // 3. 未配置 / 处于路由冷却：直接 503，附 retry_at
+  // 3. 未配置 / 处于路由冷却：直接 503，附 retry_at（与仍在生效的上游 429 共享窗口取较晚者）
   if (!client) {
     let state: FeedbackPublicState | undefined;
     try {
@@ -264,7 +279,7 @@ export async function submitFeedback(
     } catch {
       // 读不到记录时省略投影
     }
-    return errorResult(503, "feedback_unavailable", coolingUntil, now, state, "service");
+    return errorResult(503, "feedback_unavailable", serviceDeadline(globalRetryUntil, coolingUntil, now) ?? coolingUntil, now, state, "service");
   }
 
   // 4. 原子占位（计数防刷、抢占租约、登记尝试）；payload 只在首次创建时写入
@@ -294,9 +309,9 @@ export async function submitFeedback(
     return errorResult(429, "feedback_rate_limited", claim.retryAt, now);
   }
   if (claim.kind === "upstream_limited") {
-    // 预读到占位之间其他进程写入了上游 429 共享截止：按 429 回放，不访问上游
+    // 预读到占位之间其他进程写入了上游 429 共享截止：按 429 回放，不访问上游；顶层截止同样合并通道路由冷却
     const state = claim.row ? toPublicFeedbackState(claim.row, now, claim.retryAt) : undefined;
-    return errorResult(429, "feedback_upstream_limited", claim.retryAt, now, state);
+    return errorResult(429, "feedback_upstream_limited", serviceDeadline(claim.retryAt, coolingUntil, now) ?? claim.retryAt, now, state);
   }
   if (claim.kind === "state") {
     const replay = replayBlocked(claim.row, now, globalRetryUntil, coolingUntil);

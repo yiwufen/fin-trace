@@ -441,24 +441,22 @@ async function syncDirectViaSyncApi(
         ? page.next_cursor
         : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
-      // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传
-      deps.db.transaction(() => {
+      // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传。
+      // 事务返回本页结果，提交成功后才累计：游标写入等页内失败回滚后，不得把未提交的事件 / 情报计为已保存的进展
+      const pageResult = deps.db.transaction((): { newEvents: number; liveUnits: number; itemIds: string[] } => {
         // 被版本拒绝的旧快照不派生情报（库中保留已更正的事件与参与方）；游标照常推进
         const persisted = persistUnitsDetailed(deps.db, units, now);
-        totalNewEvents += persisted.newEvents;
         const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
-        totalLiveUnits += liveUnits.length;
-        if (options.createDirectItems) {
-          const ids = createDirectItems(
+        const itemIds = options.createDirectItems
+          ? createDirectItems(
             deps.db,
             entity,
             liveUnits,
             now,
             config.sync.feed_event_types,
             { backfill: isInitial && pageIndex === 0 },
-          );
-          createdItemIds.push(...ids);
-        }
+          )
+          : [];
         upsertSyncCursor(deps.db, {
           scope_key: scopeKey,
           endpoint,
@@ -466,7 +464,11 @@ async function syncDirectViaSyncApi(
           corpus_version: page.corpus_version ?? null,
           last_ingested_at: lastIngestedAt,
         }, now);
+        return { newEvents: persisted.newEvents, liveUnits: liveUnits.length, itemIds };
       });
+      totalNewEvents += pageResult.newEvents;
+      totalLiveUnits += pageResult.liveUnits;
+      createdItemIds.push(...pageResult.itemIds);
 
       totalUnits += units.length;
 
@@ -798,11 +800,12 @@ export async function syncWatchedBatchViaFeed(
           ? page.next_cursor
           : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
-        deps.db.transaction(() => {
+        // 页级事务返回本页结果，提交成功后才累计：回滚页的事件与情报不计入返回值
+        const pageResult = deps.db.transaction((): { newEvents: number; itemIds: string[] } => {
           // 被版本拒绝的旧快照不参与分发：旧参与关系不得新增情报、更新错误主体的覆盖状态或触发投递；游标照常推进
           const persisted = persistUnitsDetailed(deps.db, units, now);
-          totalNewEvents += persisted.newEvents;
           const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
+          const pageItemIds: string[] = [];
 
           const hitEntities = new Set<EntityRecord>();
           for (const unit of liveUnits) {
@@ -820,7 +823,7 @@ export async function syncWatchedBatchViaFeed(
             for (const target of matchedTargets) {
               hitEntities.add(target);
               const ids = createDirectItems(deps.db, target, [unit], now, deps.config.sync.feed_event_types);
-              createdItemIds.push(...ids);
+              pageItemIds.push(...ids);
             }
           }
 
@@ -846,7 +849,10 @@ export async function syncWatchedBatchViaFeed(
             corpus_version: page.corpus_version ?? null,
             last_ingested_at: lastIngestedAt,
           }, now);
+          return { newEvents: persisted.newEvents, itemIds: pageItemIds };
         });
+        totalNewEvents += pageResult.newEvents;
+        createdItemIds.push(...pageResult.itemIds);
 
         if (cursorStuck) break;
         if (hasNextPage) {
