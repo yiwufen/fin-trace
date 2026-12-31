@@ -142,16 +142,25 @@ function replayBlocked(
   return errorResult(503, "feedback_unavailable", shared ?? state.retry_at, now, state, shared !== null ? "service" : "label");
 }
 
+/** 入口接受的可用反馈客户端：submitFeedback / isConfigured 必备，可用性查询与冷却查询方法可省略 */
+export type UsableFeedbackClient = Pick<SyncFeedbackClientLike, "submitFeedback" | "isConfigured"> & Partial<SyncFeedbackClientLike>;
+
+/** 通道路由冷却截止的统一安全读取：客户端未实现冷却查询方法时按无冷却（0）处理，与 usableFeedbackClient 的缺省一致 */
+function feedbackCoolingUntil(client: UsableFeedbackClient | null): number {
+  return client && typeof client.getFeedbackSubmitFallbackUntil === "function" ? client.getFeedbackSubmitFallbackUntil() : 0;
+}
+
 function usableFeedbackClient(
   deps: FeedbackDeps, now: number,
-): { client: SyncFeedbackClientLike | null; coolingUntil: number | null } {
+): { client: UsableFeedbackClient | null; coolingUntil: number | null } {
   const client = deps.syncClient;
   if (!client || typeof client.submitFeedback !== "function" || typeof client.isConfigured !== "function" || !client.isConfigured()) {
     return { client: null, coolingUntil: null };
   }
   const available = typeof client.isFeedbackSubmitAvailable !== "function" || client.isFeedbackSubmitAvailable(now);
-  const until = typeof client.getFeedbackSubmitFallbackUntil === "function" ? client.getFeedbackSubmitFallbackUntil() : 0;
-  return { client: available ? (client as SyncFeedbackClientLike) : null, coolingUntil: !available && until > now ? until : null };
+  const until = feedbackCoolingUntil(client as UsableFeedbackClient);
+  // 保留可选能力类型：调用方只能通过 feedbackCoolingUntil 读取冷却，不得把客户端断言为完整类型
+  return { client: available ? (client as UsableFeedbackClient) : null, coolingUntil: !available && until > now ? until : null };
 }
 
 function retryDelayMs(retryAfterMs: number | null, fallbackMs: number): number {
@@ -161,7 +170,7 @@ function retryDelayMs(retryAfterMs: number | null, fallbackMs: number): number {
 
 /** Sync 错误 → 本地失败结果；以 CAS 释放租约并写入对应终态，CAS 未命中时按当前记录回放。now 为收到上游响应的时刻，用于计算 429 / 瞬态重试截止 */
 function failureFromSyncError(
-  db: IntelligenceDatabase, key: FeedbackLeaseKey, err: SyncClientError, now: number, client: SyncFeedbackClientLike | null,
+  db: IntelligenceDatabase, key: FeedbackLeaseKey, err: SyncClientError, now: number, client: UsableFeedbackClient | null,
 ): FeedbackHttpResult {
   let outcome: FeedbackOutcome;
   if (err.status === 404 && err.code === "KU_NOT_FOUND") {
@@ -182,7 +191,8 @@ function failureFromSyncError(
     }
     outcome = { kind: "retryable", code: "feedback_upstream_limited", nextAttemptAt: retryAt };
   } else if (err.isRouteMissing) {
-    const coolingUntil = client ? client.getFeedbackSubmitFallbackUntil() : 0;
+    // 与结算处使用同一安全读取：省略冷却查询方法的客户端按无通道路由冷却处理
+    const coolingUntil = feedbackCoolingUntil(client);
     outcome = { kind: "retryable", code: "feedback_unavailable", nextAttemptAt: coolingUntil > now ? coolingUntil : null };
   } else {
     // 401/403、503、传输超时已写、无效 201 等：等效 retryable 503，稍后以同一 external_id 重试
@@ -207,7 +217,7 @@ function failureFromSyncError(
   } catch {
     global = undefined;
   }
-  const fallbackUntil = client ? client.getFeedbackSubmitFallbackUntil() : 0;
+  const fallbackUntil = feedbackCoolingUntil(client);
   const cooling = fallbackUntil > now ? fallbackUntil : null;
   // CAS 未命中（租约已被更新的请求接管）：按当前记录回放，服务级限制（上游 429 / 通道冷却）取较晚截止
   if (!written && current && global !== undefined) {

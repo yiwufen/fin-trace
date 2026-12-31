@@ -17,7 +17,7 @@ import {
 } from "../../src/intelligence/db/repositories.js";
 import { removeWatch } from "../../src/intelligence/services/watchlist.js";
 import { DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
-import { feedbackForKus, submitFeedback } from "../../src/intelligence/services/feedback.js";
+import { feedbackForKus, submitFeedback, type FeedbackClientLike } from "../../src/intelligence/services/feedback.js";
 import { getEvidence, getFeed, getSaved, setSaved } from "../../src/intelligence/services/feed.js";
 import {
   IntelligenceSyncClient, SyncClientError, type SyncFeedbackSubmitPayload, type SyncFeedbackSubmitResponse,
@@ -954,6 +954,109 @@ await test("复核 P2：上游 429 与通道路由冷却重叠——两种先后
     assert.equal(sync.calls(), 3);
     db.close();
   }
+});
+
+// ─── 复核 P2（87a80ce）：省略可选冷却查询方法的前反馈客户端在普通上游错误时不得抛异常 ───
+
+await test("复核 P2：只实现 isConfigured + submitFeedback 的最小客户端——上游 429 / 普通 503 / 404 KU_NOT_FOUND / 路由缺失都返回结构化响应（按无通道路由冷却处理）；带冷却查询方法的客户端仍遵循服务截止", async () => {
+  const { db, itemDirect } = await scenario();
+  let clock = now;
+  /** 入口公开依赖类型允许的最小客户端：没有 isFeedbackSubmitAvailable / getFeedbackSubmitFallbackUntil */
+  const minimalClient = (error: () => SyncClientError): FeedbackClientLike => ({
+    isConfigured: () => true,
+    async submitFeedback() { throw error(); },
+  });
+  const depsFor = (client: FeedbackClientLike) => ({ db, syncClient: client, now: () => clock });
+
+  // 上游 429 → 429 service（服务级共享退避，retry_at 按响应时刻 + retryAfterMs）
+  const limited = await submitFeedback(depsFor(minimalClient(() => err(429, "RATE_LIMITED", { retryable: true, retryAfterMs: 3_000 }))), "alice", itemDirect, "useful");
+  assert.equal(limited.status, 429);
+  if (limited.status === 429) {
+    assert.equal(limited.body.code, "feedback_upstream_limited");
+    assert.equal(limited.body.scope, "service");
+    assert.equal(limited.body.retry_at, now + 3_000);
+    assert.equal(limited.body.feedback?.status, "retryable");
+  }
+  assert.equal(getFeedbackUpstreamRetryUntil(db), now + 3_000, "最小客户端的 429 同样写入服务级共享退避");
+  // 共享窗口内其他标签：本地 429，不访问最小客户端
+  const shared = await submitFeedback(depsFor(minimalClient(() => { throw new Error("共享退避期内不得访问上游"); })), "bob", itemDirect, "noise");
+  assert.equal(shared.status, 429);
+  if (shared.status === 429) {
+    assert.equal(shared.body.code, "feedback_upstream_limited");
+    assert.equal(shared.body.retry_at, now + 3_000);
+  }
+
+  // 普通 503（共享窗口已过）→ 503 label，记录级 2s 退避
+  clock = now + 3_500;
+  const transient = await submitFeedback(depsFor(minimalClient(() => err(503, "UPSTREAM_UNAVAILABLE", { retryable: true }))), "alice", itemDirect, "noise");
+  assert.equal(transient.status, 503);
+  if (transient.status === 503) {
+    assert.equal(transient.body.code, "feedback_unavailable");
+    assert.equal(transient.body.scope, "label", "没有服务级限制时只约束本标签");
+    assert.equal(transient.body.retry_at, clock + 2_000);
+  }
+  // 同卡其他标签不受这条记录级退避约束（走另一条最小客户端，直接成功）
+  const otherOk = await submitFeedback(
+    depsFor({ isConfigured: () => true, async submitFeedback() { return { feedback_id: "fb_min", ku_id: "ku_dir", entity_id: null, cluster_id: null, label: "useful", status: "pending", deduplicated: false, created_at: "2026-12-30T08:00:00Z" }; } }),
+    "bob", itemDirect, "useful",
+  );
+  assert.equal(otherOk.status, 201);
+
+  // 业务 404 KU_NOT_FOUND → 404 feedback_ku_not_found（永久拒绝，无截止）
+  const kuNotFound = await submitFeedback(depsFor(minimalClient(() => err(404, "KU_NOT_FOUND"))), "alice", itemDirect, "wrong_attribution");
+  assert.equal(kuNotFound.status, 404);
+  if (kuNotFound.status === 404) {
+    assert.equal(kuNotFound.body.code, "feedback_ku_not_found");
+    assert.equal(kuNotFound.body.retry_at, null);
+    assert.equal("scope" in kuNotFound.body, false);
+  }
+  // 再点回放：不再访问客户端
+  const kuReplay = await submitFeedback(depsFor(minimalClient(() => { throw new Error("永久拒绝回放不得访问上游"); })), "alice", itemDirect, "wrong_attribution");
+  assert.equal(kuReplay.status, 404);
+  if (kuReplay.status === 404) assert.equal(kuReplay.body.code, "feedback_ku_not_found");
+
+  // 路由缺失：最小客户端没有冷却查询方法 → 按无通道路由冷却处理，返回无截止的 503，不抛异常
+  const routeMissing = await submitFeedback(depsFor(minimalClient(() => err(404, "NOT_FOUND", { isRouteMissing: true }))), "bob", itemDirect, "wrong_attribution");
+  assert.equal(routeMissing.status, 503);
+  if (routeMissing.status === 503) {
+    assert.equal(routeMissing.body.code, "feedback_unavailable");
+    assert.equal(routeMissing.body.retry_at, null, "无法得知冷却截止时不编造截止");
+    assert.equal("scope" in routeMissing.body, false);
+  }
+
+  // 对照：同时带可用性与冷却查询方法的客户端（与真实 Sync 客户端一致），路由缺失仍按冷却截止返回 service（服务截止与标签隔离行为不变）
+  clock = now + 10_000; // 共享 429 窗口（3s）与噪音的记录退避（5.5s）都已到期
+  const coolUntil = clock + 60_000;
+  let coolingCalls = 0;
+  let channelCooling = false; // 路由缺失后通道进入冷却，与真实客户端的状态翻转一致
+  const withCooling: FeedbackClientLike = {
+    isConfigured: () => true,
+    isFeedbackSubmitAvailable: () => !channelCooling,
+    getFeedbackSubmitFallbackUntil: () => (channelCooling ? coolUntil : 0),
+    async submitFeedback() { coolingCalls += 1; channelCooling = true; throw err(404, "NOT_FOUND", { isRouteMissing: true }); },
+  };
+  const routed = await submitFeedback(depsFor(withCooling), "alice", itemDirect, "noise");
+  assert.equal(routed.status, 503);
+  if (routed.status === 503) {
+    assert.equal(routed.body.scope, "service");
+    assert.equal(routed.body.retry_at, coolUntil);
+  }
+  // 冷却期内同标签回放与其他标签都按服务截止拒绝，且不再访问客户端
+  clock = now + 10_001;
+  const routedReplay = await submitFeedback(depsFor(withCooling), "alice", itemDirect, "noise");
+  assert.equal(routedReplay.status, 503);
+  if (routedReplay.status === 503) {
+    assert.equal(routedReplay.body.scope, "service");
+    assert.equal(routedReplay.body.retry_at, coolUntil);
+  }
+  const otherCooling = await submitFeedback(depsFor(withCooling), "alice", itemDirect, "useful");
+  assert.equal(otherCooling.status, 503);
+  if (otherCooling.status === 503) {
+    assert.equal(otherCooling.body.scope, "service");
+    assert.equal(otherCooling.body.retry_at, coolUntil);
+  }
+  assert.equal(coolingCalls, 1);
+  db.close();
 });
 
 await test("情报流 / 证据回显当前用户反馈；他人不可见；无效标签判定", async () => {
