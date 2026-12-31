@@ -641,6 +641,45 @@ await test("复核 P2：记录级截止（409 租约 / 记录瞬态 503）只约
   assert.match(actions, /return pending\.length > 0 \? Math\.max\(\.\.\.pending\) : null;/);
 });
 
+await test("复核 P2：两个截止重叠时每个标签的状态——记录退避 25s 与通道冷却 5s：其他标签 5s 后放行、本标签仍等到 25s；租约 10s 与通道冷却 30s：本标签租约到期后仍等到 30s，其他标签受共享截止", () => {
+  const t0 = 1_700_000_000_000;
+  // 1. 服务端返回 service / 通道截止 5s，噪音标签自己的 25s 退避经投影保留
+  const noise: FeedbackPublicState = { label: "noise", status: "retryable", retry_at: t0 + 25_000, code: "feedback_unavailable" };
+  const serviceError: FeedbackErrorState = { label: "noise", message: "反馈通道暂时不可用，请稍后重试", retryAt: t0 + 5_000, scope: "service" };
+  const stateOf = (state: FeedbackPublicState | undefined, error: FeedbackErrorState, label: FeedbackLabel, now: number) => {
+    const deadline = errorDeadlineFor(error, label, now);
+    const blocked = labelBlockedReason(state, now, deadline);
+    return { blocked, cooldownAt: cooldownTimeFor(state, blocked === "cooldown" ? "cooldown" : null, deadline, now) };
+  };
+  // 其他标签：只受共享截止 5s 限制，5s 后放行
+  assert.deepEqual(stateOf(undefined, serviceError, "useful", t0), { blocked: "cooldown", cooldownAt: t0 + 5_000 });
+  assert.deepEqual(stateOf(undefined, serviceError, "useful", t0 + 5_000), { blocked: null, cooldownAt: null }, "冷却结束后其他标签立即可提交");
+  // 噪音本身：顶层截止到期后仍按投影里的 25s 记录退避等待，提示 25s
+  assert.deepEqual(stateOf(noise, serviceError, "noise", t0), { blocked: "cooldown", cooldownAt: t0 + 25_000 }, "本标签取较晚截止");
+  assert.deepEqual(stateOf(noise, serviceError, "noise", t0 + 5_500), { blocked: "cooldown", cooldownAt: t0 + 25_000 }, "通道恢复后仍是记录级退避");
+  assert.deepEqual(stateOf(noise, serviceError, "noise", t0 + 25_000), { blocked: null, cooldownAt: null });
+  // 定时器：先对准共享截止 5s，再对准噪音的 25s
+  assert.equal(nextFeedbackDeadline([noise], serviceError.retryAt, t0), t0 + 5_000);
+  assert.equal(nextFeedbackDeadline([noise], serviceError.retryAt, t0 + 5_000), t0 + 25_000);
+
+  // 2. 409（发送中租约 10s）叠加通道冷却 30s：服务端返回 service / 30s，投影保留租约
+  const sending: FeedbackPublicState = { label: "useful", status: "sending", retry_at: t0 + 10_000, code: null };
+  const leaseError: FeedbackErrorState = { label: "useful", message: "反馈正在发送，请稍候", retryAt: t0 + 30_000, scope: "service" };
+  // 其他标签：受共享截止 30s 限制（通道实际仍冷却）
+  assert.deepEqual(stateOf(undefined, leaseError, "noise", t0), { blocked: "cooldown", cooldownAt: t0 + 30_000 });
+  assert.deepEqual(stateOf(undefined, leaseError, "noise", t0 + 30_000), { blocked: null, cooldownAt: null });
+  // 本标签：租约到期前显示发送中；到期后仍冷却到通道截止（较晚者）
+  assert.deepEqual(stateOf(sending, leaseError, "useful", t0), { blocked: "sending", cooldownAt: null });
+  assert.deepEqual(stateOf(sending, leaseError, "useful", t0 + 10_000), { blocked: "cooldown", cooldownAt: t0 + 30_000 });
+  assert.deepEqual(stateOf(sending, leaseError, "useful", t0 + 30_000), { blocked: null, cooldownAt: null });
+  // 通道可用时的普通 409：label / 租约截止，其他标签不受影响
+  const plainLease: FeedbackErrorState = { label: "useful", message: "反馈正在发送，请稍候", retryAt: t0 + 10_000, scope: "label" };
+  assert.equal(errorDeadlineFor(plainLease, "noise", t0), null);
+  assert.equal(labelBlockedReason(undefined, t0, errorDeadlineFor(plainLease, "noise", t0)), null);
+  assert.equal(labelBlockedReason(sending, t0, errorDeadlineFor(plainLease, "useful", t0)), "sending");
+  assert.equal(labelBlockedReason(sending, t0 + 10_000, errorDeadlineFor(plainLease, "useful", t0 + 10_000)), null, "租约到期即可重试");
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) {
   console.error(failures.join("\n\n"));

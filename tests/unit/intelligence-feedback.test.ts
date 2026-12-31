@@ -714,6 +714,127 @@ await test("P2 复核修复：错误体 scope——409 租约与记录级瞬态 
   db.close();
 });
 
+// ─── 复核 P2（73d45ea）：记录退避 / 租约与路由冷却重叠时的作用域与截止 ───
+
+/** 路由缺失一次后冷却 fallbackMs 的真实 Sync 客户端；冷却结束后 /feedback 恢复 201，其余路由返回空搜索结果 */
+function routeMissingClient(clock: () => number, fallbackMs: number): { client: IntelligenceSyncClient; feedbackCalls: () => number } {
+  let coolingUntil = 0;
+  let calls = 0;
+  const client = new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", apiKey: "k", now: clock, fallbackCooldownMs: fallbackMs,
+    fetchFn: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/feedback")) {
+        calls += 1;
+        if (coolingUntil === 0) {
+          coolingUntil = clock() + fallbackMs;
+          return new Response(JSON.stringify({ detail: "Not Found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+        }
+        const sent = JSON.parse(String(init?.body ?? "{}")) as { ku_id: string; label: string };
+        return new Response(JSON.stringify({ feedback_id: "fb_ok", ku_id: sent.ku_id, label: sent.label, status: "pending", deduplicated: false, created_at: "2026-12-30T08:00:00Z" }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ query: "q", items: [], count: 0, total: 0, limit: 8, offset: 0, has_more: false, corpus_version: 1 }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  return { client, feedbackCalls: () => calls };
+}
+
+await test("复核 P2：记录退避 25s 与路由冷却 5s 重叠——噪音重放为 service / 通道截止 5s 且投影保留 25s；冷却结束后其他标签可提交、噪音仍是 label / 25s；租约 10s 与路由冷却 30s 重叠 → 409 service 带通道截止，租约过期后恢复 503 service，在途请求仍结算 201", async () => {
+  const { db, itemDirect } = await scenario();
+  let clock = now;
+
+  // 1. 噪音标签先遇到普通 503 → 记录级 25s 退避（label）
+  const transient = stub({ error: () => err(503, "UPSTREAM_UNAVAILABLE", { retryable: true, retryAfterMs: 25_000 }) });
+  const noiseFirst = await submitFeedback({ db, syncClient: transient.client, now: () => clock }, "alice", itemDirect, "noise");
+  assert.equal(noiseFirst.status, 503);
+  if (noiseFirst.status === 503) {
+    assert.equal(noiseFirst.body.scope, "label");
+    assert.equal(noiseFirst.body.retry_at, now + 25_000);
+  }
+  // 2. 另一标签随后遇到路由缺失 → 通道冷却 5s（service）
+  const route = routeMissingClient(() => clock, 5_000);
+  const coolUntil = now + 5_000;
+  const routeHit = await submitFeedback({ db, syncClient: route.client, now: () => clock }, "alice", itemDirect, "wrong_attribution");
+  assert.equal(routeHit.status, 503);
+  if (routeHit.status === 503) {
+    assert.equal(routeHit.body.scope, "service");
+    assert.equal(routeHit.body.retry_at, coolUntil);
+  }
+  const callsAfterHit = route.feedbackCalls();
+  // 3. 重叠期：噪音重放 → 顶层只表述通道窗口（service / 5s），记录自己的 25s 退避通过投影保留
+  clock = now + 1_000;
+  const replayNoise = await submitFeedback({ db, syncClient: route.client, now: () => clock }, "alice", itemDirect, "noise");
+  assert.equal(replayNoise.status, 503);
+  if (replayNoise.status === 503) {
+    assert.equal(replayNoise.body.scope, "service", "通道冷却中重放：共享窗口约束所有标签");
+    assert.equal(replayNoise.body.retry_at, coolUntil, "顶层截止只表述通道窗口，不得把 25s 记录退避当作服务级截止");
+    assert.equal(replayNoise.retryAfterSec, 4);
+    assert.deepEqual(replayNoise.body.feedback, { label: "noise", status: "retryable", retry_at: now + 25_000, code: "feedback_unavailable" }, "记录退避经投影保留");
+  }
+  const otherPending = await submitFeedback({ db, syncClient: route.client, now: () => clock }, "alice", itemDirect, "useful");
+  assert.equal(otherPending.status, 503);
+  if (otherPending.status === 503) {
+    assert.equal(otherPending.body.scope, "service");
+    assert.equal(otherPending.body.retry_at, coolUntil, "其他标签只受共享截止限制");
+  }
+  assert.equal(route.feedbackCalls(), callsAfterHit, "冷却期内的回放不访问上游");
+  // 4. 通道冷却结束（5.5s）：另一标签已可成功提交，早于噪音的 25s 退避
+  clock = now + 5_500;
+  const otherOk = await submitFeedback({ db, syncClient: route.client, now: () => clock }, "alice", itemDirect, "useful");
+  assert.equal(otherOk.status, 201, "冷却结束后其他标签立即可提交");
+  assert.equal(route.feedbackCalls(), callsAfterHit + 1);
+  // 噪音仍是真正的记录级退避：label / 25s，不访问上游
+  const noiseStillPending = await submitFeedback({ db, syncClient: route.client, now: () => clock }, "alice", itemDirect, "noise");
+  assert.equal(noiseStillPending.status, 503);
+  if (noiseStillPending.status === 503) {
+    assert.equal(noiseStillPending.body.scope, "label", "通道可用后恢复记录级作用域");
+    assert.equal(noiseStillPending.body.retry_at, now + 25_000);
+  }
+  assert.equal(route.feedbackCalls(), callsAfterHit + 1, "记录退避未到期不访问上游");
+  // 25s 后噪音重试成功
+  clock = now + 25_500;
+  const noiseOk = await submitFeedback({ db, syncClient: route.client, now: () => clock }, "alice", itemDirect, "noise");
+  assert.equal(noiseOk.status, 201);
+  assert.equal(route.feedbackCalls(), callsAfterHit + 2);
+
+  // 5. 发送租约（10s）与路由冷却（30s）重叠：另一标签确认通道仍冷却 30s
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = stub({ respond: async () => { await gate; return ok201(); } });
+  const inflight = submitFeedback({ db, syncClient: slow.client, now: () => now }, "bob", itemDirect, "useful");
+  await new Promise((r) => setImmediate(r));
+  const route30 = routeMissingClient(() => now, 30_000);
+  const cool30 = now + 30_000;
+  const hit30 = await submitFeedback({ db, syncClient: route30.client, now: () => now + 100 }, "bob", itemDirect, "wrong_attribution");
+  assert.equal(hit30.status, 503);
+  if (hit30.status === 503) {
+    assert.equal(hit30.body.scope, "service");
+    assert.equal(hit30.body.retry_at, cool30);
+  }
+  // 重放发送中的标签：409 仍表示现有租约，但顶层截止为通道窗口（service / 30s），投影保留租约截止
+  const replaySending = await submitFeedback({ db, syncClient: route30.client, now: () => now + 200 }, "bob", itemDirect, "useful");
+  assert.equal(replaySending.status, 409);
+  if (replaySending.status === 409) {
+    assert.equal(replaySending.body.code, "feedback_sending");
+    assert.equal(replaySending.body.scope, "service", "通道冷却中：其他标签同样受共享截止限制");
+    assert.equal(replaySending.body.retry_at, cool30, "传递实际的通道截止");
+    assert.deepEqual(replaySending.body.feedback, { label: "useful", status: "sending", retry_at: now + FEEDBACK_LEASE_MS, code: null }, "投影保留发送中租约");
+  }
+  assert.equal(slow.calls.length, 1, "重放期间没有额外上游提交");
+  // 租约过期后（冷却仍在）再提交 → 503 service / 冷却截止
+  const afterLease = await submitFeedback({ db, syncClient: route30.client, now: () => now + FEEDBACK_LEASE_MS + 500 }, "bob", itemDirect, "useful");
+  assert.equal(afterLease.status, 503);
+  if (afterLease.status === 503) {
+    assert.equal(afterLease.body.scope, "service");
+    assert.equal(afterLease.body.retry_at, cool30);
+  }
+  // 原在途请求仍可正常结算为 201
+  release();
+  assert.equal((await inflight).status, 201);
+  assert.equal(getFeedback(db, "bob", "ku_dir", "useful")?.state, "sent");
+  db.close();
+});
+
 await test("情报流 / 证据回显当前用户反馈；他人不可见；无效标签判定", async () => {
   const { db, itemDirect } = await scenario();
   const s = stub();

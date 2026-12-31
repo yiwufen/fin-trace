@@ -789,6 +789,102 @@ await test("复核 P1：syncWatchedBatchViaFeed 与 syncDirectEntity 重放严�
   }
 });
 
+// 7c. 复核 P2（73d45ea）：直接同步的业务状态只看有效单元——仅含被拒绝旧快照的页等价于空响应，游标仍推进
+await test("复核 P2：syncDirectEntity 首次同步只收到被拒绝的旧快照 → empty（不是 ready）、零事件零情报、游标推进；空页对照、正常有效页 ready、混合页与中断后的状态", async () => {
+  const now = Date.parse("2026-12-30T02:00:00Z");
+  const mk = (ku: string, type: string, summary: string, updated: string, kgId: string) => ({
+    ku_id: ku, unit_type: type, summary, description: summary, entity_ids: [kgId], ingested_at: updated, updated_at: updated,
+    time: { event_time: "2026-12-29T00:00:00Z" },
+    entities: [{ mention: "公司", entity_id: kgId, entity_type: "Company", role: "actor" }],
+  });
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const fakeGw = makeFakeGateway();
+  const a = ensureEntity(db, { kg_entity_id: "kg_a", canonical_name: "公司甲", entity_type: "Company" }, now);
+  const b = ensureEntity(db, { kg_entity_id: "kg_b", canonical_name: "公司乙", entity_type: "Company" }, now);
+  const c = ensureEntity(db, { kg_entity_id: "kg_c", canonical_name: "公司丙", entity_type: "Company" }, now);
+  const d = ensureEntity(db, { kg_entity_id: "kg_d", canonical_name: "公司丁", entity_type: "Company" }, now);
+  for (const e of [a, b, c, d]) insertWatch(db, `u_${e.kg_entity_id}`, e.id, { notify_direct: true, notify_indirect: false }, now);
+  const v2 = mk("ku_x", "debt_default", "新版：归甲", "2026-12-29T03:00:00Z", "kg_a");
+  const v1 = mk("ku_x", "debt_default", "旧版：归乙", "2026-12-29T02:00:00Z", "kg_b");
+  const client: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEventsFeed() { throw new Error("unused"); },
+    async getEntityRelations(): Promise<SyncEntityRelationsResponse> { throw new Error("unused"); },
+    async getEntityEvents(id, params): Promise<SyncEntityEventsResponse> {
+      const tail = (items: unknown[], cursor: string, more = false): SyncEntityEventsResponse =>
+        ({ items, count: items.length, has_more: more, next_cursor: more ? `${cursor}_next` : null, sync_cursor: cursor, corpus_version: 1 });
+      if (id === "kg_b" && !params?.cursor) return tail([v1], "cur_b_stale");
+      if (id === "kg_b") return tail([v1, mk("ku_b_new", "investment", "乙的新事件", "2026-12-29T04:00:00Z", "kg_b")], "cur_b_mixed");
+      if (id === "kg_c") return tail([], "cur_c_empty");
+      if (id === "kg_d") return tail([mk("ku_d_new", "investment", "丁的新事件", "2026-12-29T04:00:00Z", "kg_d")], "cur_d");
+      return tail([v2], "cur_a");
+    },
+  };
+  const deps = { db, gateway: fakeGw.gateway, config, syncClient: client, now: () => now };
+
+  // 正常有效页：A ready，1 个事件、1 条情报
+  const ra = await syncDirectEntity(deps, a);
+  assert.equal(ra.status, "ready");
+  assert.equal(ra.newEvents, 1);
+  assert.equal(ra.createdItemIds.length, 1);
+  assert.equal(getSyncCursor(db, `entity:${a.id}`)?.cursor, "cur_a");
+  assert.equal(getSyncState(db, a.id)?.status, "ready");
+
+  // 首次同步只收到严格较旧、已被拒绝的快照：B 等价于空响应 → empty，不是 ready
+  const rb = await syncDirectEntity(deps, b);
+  assert.equal(rb.status, "empty", "仅含被拒绝快照的页不得标记 ready");
+  assert.equal(rb.newEvents, 0);
+  assert.equal(rb.createdItemIds.length, 0);
+  assert.equal(listEventsForEntity(db, b.id, 10).length, 0);
+  assert.equal(getSyncState(db, b.id)?.status, "empty");
+  assert.equal(getSyncState(db, b.id)?.message, "当前查询范围暂无新增记录");
+  assert.equal(getSyncCursor(db, `entity:${b.id}`)?.cursor, "cur_b_stale", "游标照常推进");
+  assert.equal(getSyncState(db, a.id)?.status, "ready", "A 的状态不受影响");
+
+  // 对照：真正的空响应同样是 empty
+  const rc = await syncDirectEntity(deps, c);
+  assert.equal(rc.status, "empty");
+  assert.equal(getSyncCursor(db, `entity:${c.id}`)?.cursor, "cur_c_empty");
+
+  // 正常有效页的首次同步：D ready
+  const rd = await syncDirectEntity(deps, d);
+  assert.equal(rd.status, "ready");
+  assert.equal(rd.newEvents, 1);
+  assert.equal(getSyncCursor(db, `entity:${d.id}`)?.cursor, "cur_d");
+
+  // 混合页：一条被拒绝的旧快照 + 一条新事件 → ready，只计 1 个新事件
+  const rb2 = await syncDirectEntity(deps, b);
+  assert.equal(rb2.status, "ready");
+  assert.equal(rb2.newEvents, 1);
+  assert.equal(rb2.createdItemIds.length, 1);
+  assert.deepEqual(listEventsForEntity(db, b.id, 10).map((e) => e.ku_id), ["ku_b_new"]);
+  assert.equal(getSyncCursor(db, `entity:${b.id}`)?.cursor, "cur_b_mixed");
+  db.close();
+
+  // 旧快照页之后中断：没有有效事件 → failed（不是 partial），已读页的游标仍保存
+  {
+    const db2 = await openIntelligenceDatabase(":memory:");
+    const a2 = ensureEntity(db2, { kg_entity_id: "kg_a", canonical_name: "公司甲", entity_type: "Company" }, now);
+    const b2 = ensureEntity(db2, { kg_entity_id: "kg_b", canonical_name: "公司乙", entity_type: "Company" }, now);
+    const client2: SyncApiClientLike = {
+      ...client,
+      async getEntityEvents(id, params): Promise<SyncEntityEventsResponse> {
+        if (id === "kg_a") return { items: [v2], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_a", corpus_version: 1 };
+        if (!params?.cursor) return { items: [v1], count: 1, has_more: true, next_cursor: "cur_b_p2", sync_cursor: "cur_b_tail", corpus_version: 1 };
+        throw new SyncClientError("overloaded", { status: 503, code: "LANE_OVERLOADED", retryable: true });
+      },
+    };
+    await syncDirectEntity({ db: db2, gateway: fakeGw.gateway, config, syncClient: client2, now: () => now }, a2);
+    const r = await syncDirectEntity({ db: db2, gateway: fakeGw.gateway, config, syncClient: client2, now: () => now }, b2);
+    assert.equal(r.status, "failed", "只读到被拒绝快照后中断：没有有效进展，不是 partial");
+    assert.equal(getSyncState(db2, b2.id)?.message, "更新失败，保留上次数据");
+    assert.equal(getSyncCursor(db2, `entity:${b2.id}`)?.cursor, "cur_b_p2", "已读页的游标仍保存，下次断点续传");
+    db2.close();
+  }
+});
+
 // 8. P1-1: 中间页同时返回 next_cursor 与 sync_cursor 时中断恢复必须持久化 next_cursor 而非 sync_cursor
 await test("P1-1: 中间页中断持久化 next_cursor 而非尾部 sync_cursor，且 next_cursor 停滞立即停止不死循环", async () => {
   const db = await openIntelligenceDatabase(":memory:");

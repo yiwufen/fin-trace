@@ -406,7 +406,10 @@ async function syncDirectViaSyncApi(
   let cursorResetRetried = false;
   let calls = 0;
   let totalNewEvents = 0;
+  /** 已读取的单元数：用于游标推进与成功扫描覆盖的判断（被版本拒绝的单元也算已读页） */
   let totalUnits = 0;
+  /** 通过版本校验、可参与业务状态判断的单元数：被拒绝的旧快照对当前主体没有有效事件 */
+  let totalLiveUnits = 0;
   const createdItemIds: string[] = [];
   const limitations = new Set<string>();
   let hasMoreRemaining = false;
@@ -444,6 +447,7 @@ async function syncDirectViaSyncApi(
         const persisted = persistUnitsDetailed(deps.db, units, now);
         totalNewEvents += persisted.newEvents;
         const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
+        totalLiveUnits += liveUnits.length;
         if (options.createDirectItems) {
           const ids = createDirectItems(
             deps.db,
@@ -512,18 +516,19 @@ async function syncDirectViaSyncApi(
     }
   }
 
-  // 首次同步且本轮没有返回事件时，仍按公司档案中已有缓存事件补齐情报
-  if (options.createDirectItems && isInitial && totalUnits === 0 && !failed) {
+  // 首次同步且本轮没有有效事件时（空页或只含被版本拒绝的旧快照），仍按公司档案中已有缓存事件补齐情报
+  if (options.createDirectItems && isInitial && totalLiveUnits === 0 && !failed) {
     const ids = createDirectItems(deps.db, entity, [], now, config.sync.feed_event_types, { backfill: true });
     createdItemIds.push(...ids);
   }
 
+  // 业务状态只看有效单元：仅含被拒绝旧快照的页对当前主体等价于空响应（游标与覆盖区间仍按已读页推进）
   const existingEventCount = countEventsForEntity(deps.db, entity.id);
   const status: SyncStatusKind = failed
-    ? totalUnits > 0 ? "partial" : "failed"
+    ? totalLiveUnits > 0 ? "partial" : "failed"
     : hasMoreRemaining
       ? "partial"
-      : (totalUnits === 0 && existingEventCount === 0) ? "empty" : "ready";
+      : (totalLiveUnits === 0 && existingEventCount === 0) ? "empty" : "ready";
 
   const coverageTo = failed
     ? previous?.coverage_to ?? null
@@ -546,7 +551,7 @@ async function syncDirectViaSyncApi(
     limits: [...limitations],
     next_run_at: nextRunAt,
     message: failed
-      ? totalUnits > 0 ? "同步中断，已保存部分进展，稍后自动续传" : "更新失败，保留上次数据"
+      ? totalLiveUnits > 0 ? "同步中断，已保存部分进展，稍后自动续传" : "更新失败，保留上次数据"
       : hasMoreRemaining
         ? "还有部分事件待拉取，稍后自动断点续传"
         : status === "empty"

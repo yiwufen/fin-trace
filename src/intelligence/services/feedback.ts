@@ -102,9 +102,11 @@ function statusForCode(code: string | null): 404 | 422 {
 }
 
 /**
- * 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409（label）；retryable 未到期 → 429 / 503。
- * 记录级瞬态 503：若反馈通道当前仍处于路由冷却（coolingUntil > now，整条通道对所有标签都拒绝），
- * 有效截止是服务级冷却 → scope=service 且 retry_at 取两者较晚；否则只约束本条记录 → label
+ * 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409；retryable 未到期 → 429 / 503。
+ * 顶层 retry_at 与 scope 只表述一种约束：
+ * - 通道处于路由冷却（coolingUntil > now，整条通道对所有标签都拒绝）→ scope=service、retry_at=冷却截止（即使记录自身的退避或租约更晚），
+ *   其他标签只受这个共享窗口限制；本标签自己的退避 / 发送状态通过 feedback 投影（retry_at）保留，由前端对本标签取较晚者
+ * - 通道可用：sending 租约与记录级瞬态只约束本条记录 → label、retry_at=记录截止
  */
 function replayBlocked(
   row: FeedbackRow, now: number, globalRetryUntil: number | null, coolingUntil: number | null = null,
@@ -112,15 +114,19 @@ function replayBlocked(
   const state = toPublicFeedbackState(row, now, globalRetryUntil);
   if (state.status === "sent") return { status: 200, body: { feedback: state }, retryAfterSec: null };
   if (state.status === "rejected") return errorResult(statusForCode(row.last_code), row.last_code ?? "feedback_rejected", null, now, state);
-  if (state.status === "sending") return errorResult(409, "feedback_sending", state.retry_at, now, state);
+  const cooling = coolingUntil !== null && coolingUntil > now ? coolingUntil : null;
+  if (state.status === "sending") {
+    // 409 仍表示现有租约；通道冷却中时顶层截止改为通道窗口（service），投影保留租约截止
+    return errorResult(409, "feedback_sending", cooling ?? state.retry_at, now, state, cooling !== null ? "service" : "label");
+  }
   const pending = row.next_attempt_at !== null && row.next_attempt_at > now;
   if (!pending) return null;
   const limited = row.last_code !== null && LIMITED_CODES.has(row.last_code);
   if (limited) return errorResult(429, row.last_code as string, state.retry_at, now, state);
-  const cooling = coolingUntil !== null && coolingUntil > now ? coolingUntil : null;
+  // 记录级瞬态：通道可用 → label / 记录截止；通道冷却中 → service / 冷却截止，记录退避见投影
   return errorResult(
     503, "feedback_unavailable",
-    cooling !== null ? Math.max(state.retry_at ?? cooling, cooling) : state.retry_at, now, state,
+    cooling ?? state.retry_at, now, state,
     cooling !== null ? "service" : "label",
   );
 }
