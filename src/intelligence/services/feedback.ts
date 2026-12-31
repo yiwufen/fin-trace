@@ -101,8 +101,14 @@ function statusForCode(code: string | null): 404 | 422 {
   return code !== null && PERMANENT_404_CODES.has(code) ? 404 : 422;
 }
 
-/** 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409（label）；retryable 未到期 → 429 / 503（记录级，label） */
-function replayBlocked(row: FeedbackRow, now: number, globalRetryUntil: number | null): FeedbackHttpResult | null {
+/**
+ * 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409（label）；retryable 未到期 → 429 / 503。
+ * 记录级瞬态 503：若反馈通道当前仍处于路由冷却（coolingUntil > now，整条通道对所有标签都拒绝），
+ * 有效截止是服务级冷却 → scope=service 且 retry_at 取两者较晚；否则只约束本条记录 → label
+ */
+function replayBlocked(
+  row: FeedbackRow, now: number, globalRetryUntil: number | null, coolingUntil: number | null = null,
+): FeedbackHttpResult | null {
   const state = toPublicFeedbackState(row, now, globalRetryUntil);
   if (state.status === "sent") return { status: 200, body: { feedback: state }, retryAfterSec: null };
   if (state.status === "rejected") return errorResult(statusForCode(row.last_code), row.last_code ?? "feedback_rejected", null, now, state);
@@ -110,11 +116,12 @@ function replayBlocked(row: FeedbackRow, now: number, globalRetryUntil: number |
   const pending = row.next_attempt_at !== null && row.next_attempt_at > now;
   if (!pending) return null;
   const limited = row.last_code !== null && LIMITED_CODES.has(row.last_code);
+  if (limited) return errorResult(429, row.last_code as string, state.retry_at, now, state);
+  const cooling = coolingUntil !== null && coolingUntil > now ? coolingUntil : null;
   return errorResult(
-    limited ? 429 : 503,
-    limited ? (row.last_code as string) : "feedback_unavailable",
-    state.retry_at, now, state,
-    limited ? undefined : "label",
+    503, "feedback_unavailable",
+    cooling !== null ? Math.max(state.retry_at ?? cooling, cooling) : state.retry_at, now, state,
+    cooling !== null ? "service" : "label",
   );
 }
 
@@ -183,9 +190,10 @@ function failureFromSyncError(
   } catch {
     global = undefined;
   }
-  // CAS 未命中（租约已被更新的请求接管）：按当前记录回放
+  // CAS 未命中（租约已被更新的请求接管）：按当前记录回放；通道路由冷却仍在窗口内时按服务级作用域回放
   if (!written && current && global !== undefined) {
-    const replay = replayBlocked(current, now, global);
+    const cooling = client ? client.getFeedbackSubmitFallbackUntil() : 0;
+    const replay = replayBlocked(current, now, global, cooling > now ? cooling : null);
     if (replay) return replay;
   }
   const state = current && global !== undefined ? toPublicFeedbackState(current, now, global) : undefined;
@@ -221,13 +229,16 @@ export async function submitFeedback(
     return errorResult(503, "feedback_unavailable", null, now);
   }
 
+  // 反馈通道可用性（未配置 / 路由冷却）只读客户端状态：先于记录回放判定，供回放结果标注服务级作用域
+  const { client, coolingUntil } = usableFeedbackClient(deps, now);
+
   // 2. 已有记录优先回放：已确认的成功、永久拒绝、活动租约与未到期的重试截止
   let globalRetryUntil: number | null = null;
   try {
     globalRetryUntil = getFeedbackUpstreamRetryUntil(db);
     const existing = getFeedback(db, userId, kuId, label);
     if (existing) {
-      const replay = replayBlocked(existing, now, globalRetryUntil);
+      const replay = replayBlocked(existing, now, globalRetryUntil, coolingUntil);
       if (replay) return replay;
     }
     if (globalRetryUntil !== null && globalRetryUntil > now) {
@@ -239,7 +250,6 @@ export async function submitFeedback(
   }
 
   // 3. 未配置 / 处于路由冷却：直接 503，附 retry_at
-  const { client, coolingUntil } = usableFeedbackClient(deps, now);
   if (!client) {
     let state: FeedbackPublicState | undefined;
     try {
@@ -283,7 +293,7 @@ export async function submitFeedback(
     return errorResult(429, "feedback_upstream_limited", claim.retryAt, now, state);
   }
   if (claim.kind === "state") {
-    const replay = replayBlocked(claim.row, now, globalRetryUntil);
+    const replay = replayBlocked(claim.row, now, globalRetryUntil, coolingUntil);
     if (replay) return replay;
   }
   if (claim.kind !== "claimed") {
@@ -308,7 +318,7 @@ export async function submitFeedback(
     if (written) return accepted;
     // CAS 未命中（租约已被更新的请求接管）：按当前记录回放；上游已以同一 external_id 接受，仍如实返回 201
     const row = getFeedback(db, userId, kuId, label);
-    return (row ? replayBlocked(row, settledAt, globalRetryUntil) : null) ?? accepted;
+    return (row ? replayBlocked(row, settledAt, globalRetryUntil, coolingUntil !== null && coolingUntil > settledAt ? coolingUntil : null) : null) ?? accepted;
   } catch (err) {
     if (err instanceof SyncClientError) {
       return failureFromSyncError(db, key, err, clock(), client);

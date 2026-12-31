@@ -216,13 +216,31 @@ function prepareSnapshotParticipants(
   return result;
 }
 
+export interface PersistUnitsResult {
+  /** 新增事件数（已存在的 KU 更新不计） */
+  newEvents: number;
+  /** 被版本拒绝的 KU（严格较旧的权威快照，整条跳过）：调用方不得再用这些原始单元派生情报、更新主体覆盖状态或触发投递 */
+  staleKuIds: Set<string>;
+}
+
+/** 兼容只需新增事件数的调用（MCP 增量 / 关系链路） */
 export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], now: number): number {
+  return persistUnitsDetailed(db, units, now).newEvents;
+}
+
+/**
+ * 落库一批归一化单元。单条 KU 的版本检查、事件 upsert、参与方写入与 signal 重算在同一短事务内完成；
+ * 严格较旧的权威快照整条跳过并记入 staleKuIds，供 Sync 分发路径剔除对应原始单元
+ * （库中保留的是已更正的事件与参与方，旧单元的 event_type / 参与方 / entity_ids 不得再用于选择跟踪主体和创建条目）
+ */
+export function persistUnitsDetailed(db: IntelligenceDatabase, units: NormalizedUnit[], now: number): PersistUnitsResult {
   let newEvents = 0;
+  const staleKuIds = new Set<string>();
   const resolveCache = new Map<string, EntityRecord | null>();
   for (const unit of units) {
     // 单条 KU 的版本检查、事件 upsert、参与方写入与 signal 重算放在同一短事务（外层有事务时为 savepoint），
-    // 避免检查版本与写入之间被并发写入的新版本覆盖；返回是否为新增事件
-    const isNew = db.transaction((): boolean => {
+    // 避免检查版本与写入之间被并发写入的新版本覆盖；返回 "new" / "existing" / "stale"
+    const outcome = db.transaction((): "new" | "existing" | "stale" => {
       const existingRow = db.get<{ ku_id: string; participant_snapshot_at: number | null }>(
         "SELECT ku_id, participant_snapshot_at FROM events WHERE ku_id = ?", unit.ku_id,
       );
@@ -236,7 +254,7 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
       // 必须先比较版本再写事件：旧数据一旦 upsert，会把上游已更正的 event_type / 摘要回滚成旧值，
       // 再经 signal 重算把旧分类传播到情报流与 hidden_low_count。无快照版本的 MCP 增量不受此限制
       if (incomingSnapshot !== null && currentSnapshot !== null && incomingSnapshot < currentSnapshot) {
-        return false;
+        return "stale";
       }
 
       // 事件其他字段沿用原 upsert 语义；参与方列由下方按快照 / 增量分别处理
@@ -266,7 +284,7 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
           for (const row of prepared) upsertEventParticipant(db, unit.ku_id, row);
           setParticipantSnapshotAt(db, unit.ku_id, incomingSnapshot);
           recomputeSignalLevelsForEvent(db, unit.ku_id);
-          return !existed;
+          return existed ? "existing" : "new";
         }
       }
 
@@ -274,7 +292,7 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
         // 已有权威版本的 KU 收到同版有效快照：事件字段已按同版本内容刷新，参与方整份跳过（不产生重复行），
         // 仍按当前 event_type 重算 signal。更旧的快照已在上方整条返回
         recomputeSignalLevelsForEvent(db, unit.ku_id);
-        return false;
+        return "existing";
       }
 
       let participants: NormalizedUnit["participants"] = unit.participants;
@@ -301,13 +319,19 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
       }
       if (existed) {
         recomputeSignalLevelsForEvent(db, unit.ku_id);
-        return false;
+        return "existing";
       }
-      return true;
+      return "new";
     });
-    if (isNew) newEvents += 1;
+    if (outcome === "new") newEvents += 1;
+    else if (outcome === "stale") staleKuIds.add(unit.ku_id);
   }
-  return newEvents;
+  return { newEvents, staleKuIds };
+}
+
+/** 剔除被版本拒绝的旧快照单元后可供情报分发的单元；没有拒绝时原样返回 */
+function dispatchableUnits(units: NormalizedUnit[], staleKuIds: ReadonlySet<string>): NormalizedUnit[] {
+  return staleKuIds.size === 0 ? units : units.filter((unit) => !staleKuIds.has(unit.ku_id));
 }
 
 function directItem(
@@ -416,12 +440,15 @@ async function syncDirectViaSyncApi(
 
       // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传
       deps.db.transaction(() => {
-        totalNewEvents += persistUnits(deps.db, units, now);
+        // 被版本拒绝的旧快照不派生情报（库中保留已更正的事件与参与方）；游标照常推进
+        const persisted = persistUnitsDetailed(deps.db, units, now);
+        totalNewEvents += persisted.newEvents;
+        const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
         if (options.createDirectItems) {
           const ids = createDirectItems(
             deps.db,
             entity,
-            units,
+            liveUnits,
             now,
             config.sync.feed_event_types,
             { backfill: isInitial && pageIndex === 0 },
@@ -767,10 +794,13 @@ export async function syncWatchedBatchViaFeed(
           : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
         deps.db.transaction(() => {
-          totalNewEvents += persistUnits(deps.db, units, now);
+          // 被版本拒绝的旧快照不参与分发：旧参与关系不得新增情报、更新错误主体的覆盖状态或触发投递；游标照常推进
+          const persisted = persistUnitsDetailed(deps.db, units, now);
+          totalNewEvents += persisted.newEvents;
+          const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
 
           const hitEntities = new Set<EntityRecord>();
-          for (const unit of units) {
+          for (const unit of liveUnits) {
             const matchedTargets = new Set<EntityRecord>();
             for (const kgId of unit.entity_ids ?? []) {
               const target = byKgId.get(kgId);

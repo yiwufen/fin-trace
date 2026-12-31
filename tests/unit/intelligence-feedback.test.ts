@@ -461,9 +461,13 @@ await test("401 / 503 / 超时 / 无效 201 回执 → 503 feedback_unavailable�
     const row = getFeedback(db, "alice", "ku_dir", "useful")!;
     assert.equal(row.state, "retryable", name);
     assert.equal(row.lease_token, null, "租约已释放");
-    // 未到期 → 503 回放且不访问上游
+    // 未到期 → 503 回放且不访问上游；通道可用时这是真实的记录级退避 → 只约束本标签（label）
     const early = await submitFeedback({ db, syncClient: s.client, now: () => clock + 500 }, "alice", itemDirect, "useful");
     assert.equal(early.status, 503, name);
+    if (early.status === 503) {
+      assert.equal(early.body.scope, "label", `${name}: 记录级退避回放为 label`);
+      assert.equal(early.body.retry_at, clock + 2_000);
+    }
     assert.equal(s.calls.length, 1, `${name}: 未到期不访问上游`);
     // 到期后重试成功，external_id 不变
     const recovered = stub();
@@ -491,15 +495,27 @@ await test("401 / 503 / 超时 / 无效 201 回执 → 503 feedback_unavailable�
   if (r.status === 503) {
     assert.equal(r.body.code, "feedback_unavailable");
     assert.equal(r.body.retry_at, coolingUntil);
+    assert.equal(r.body.scope, "service", "路由冷却：首次返回服务级作用域");
   }
   assert.equal(routeMissing.isFeedbackSubmitAvailable(now), false);
   assert.equal(routeMissing.isEntitySearchAvailable(now), true, "反馈路由缺失不影响实体搜索");
   await routeMissing.searchEntities({ q: "京东方" });
   assert.equal(routeMissing.isEntitySearchAvailable(now), true);
-  // 冷却中再次提交：直接 503 且 retry_at 为冷却截止，不访问上游
+  // 冷却中再次提交（同标签、已有记录）：直接 503 且 retry_at 为冷却截止，不访问上游；
+  // 作用域必须与首次一致为 service——通道在整个窗口内对所有标签都拒绝，不能因回落记录级回放而误标为 label
   const again = await submitFeedback({ db, syncClient: routeMissing, now: () => now + 1 }, "alice", itemDirect, "noise");
   assert.equal(again.status, 503);
-  if (again.status === 503) assert.equal(again.body.retry_at, coolingUntil);
+  if (again.status === 503) {
+    assert.equal(again.body.retry_at, coolingUntil);
+    assert.equal(again.body.scope, "service", "同标签重放仍为服务级作用域");
+    assert.equal(again.body.feedback?.status, "retryable");
+  }
+  const otherLabel = await submitFeedback({ db, syncClient: routeMissing, now: () => now + 2 }, "alice", itemDirect, "useful");
+  assert.equal(otherLabel.status, 503);
+  if (otherLabel.status === 503) {
+    assert.equal(otherLabel.body.scope, "service");
+    assert.equal(otherLabel.body.retry_at, coolingUntil, "三次截止完全相同");
+  }
   db.close();
 });
 
@@ -654,6 +670,21 @@ await test("P2 复核修复：错误体 scope——409 租约与记录级瞬态 
   const bobWrong = await submitFeedback(alice(transient), "bob", itemDirect, "wrong_attribution");
   assert.equal(bobWrong.status, 201, "另一用户同标签不受记录级截止约束");
   assert.equal(transient.calls.length, 2);
+  // 记录级退避期间通道进入路由冷却：同标签回放的有效截止是服务级冷却 → service，且 retry_at 取较晚者，不访问上游
+  transient.coolingUntil = now + 45_000;
+  const coolingReplay = await submitFeedback(alice(transient), "alice", itemDirect, "wrong_attribution");
+  assert.equal(coolingReplay.status, 503);
+  if (coolingReplay.status === 503) {
+    assert.equal(coolingReplay.body.code, "feedback_unavailable");
+    assert.equal(coolingReplay.body.scope, "service", "通道冷却中回放记录级退避 → 服务级作用域");
+    assert.equal(coolingReplay.body.retry_at, now + 45_000, "截止取记录退避与通道冷却的较晚者");
+  }
+  assert.equal(transient.calls.length, 2, "冷却回放不访问上游");
+  // 冷却结束后同标签回放回到记录级语义（记录退避也已到期 → 重新占位并成功）
+  transient.coolingUntil = 0;
+  const afterCooling = await submitFeedback({ db, syncClient: transient.client, now: () => now + 60_000 }, "alice", itemDirect, "wrong_attribution");
+  assert.equal(afterCooling.status, 201);
+  assert.equal(transient.calls.length, 3);
 
   // 路由冷却：反馈通道级 → service
   const cooling = stub({ coolingUntil: now + 45_000 });

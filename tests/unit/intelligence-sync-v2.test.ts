@@ -664,6 +664,131 @@ await test("syncWatchedBatchViaFeed 批量拉取精确分发多实体并汇报 u
   db.close();
 });
 
+// 7b. 复核 P1（3709a7e）：被版本拒绝的旧快照不得经真实 Sync 入口（批量 / 单实体）派生误归属情报或改变 hidden_low_count
+await test("复核 P1：syncWatchedBatchViaFeed 与 syncDirectEntity 重放严格较旧快照——不新增情报、不更新错误主体覆盖状态、hidden_low_count 稳定、游标照常推进", async () => {
+  const now = Date.parse("2026-12-30T02:00:00Z");
+  const mkItem = (ku: string, type: string, summary: string, updated: string, ents: Array<[string, string]>, entityIds: string[]) => ({
+    ku_id: ku, unit_type: type, summary, description: summary, entity_ids: entityIds, ingested_at: updated, updated_at: updated,
+    time: { event_time: "2026-12-29T00:00:00Z" },
+    entities: ents.map(([mention, id]) => ({ mention, entity_id: id, entity_type: "Company", role: "actor" })),
+  });
+  const feedOf = (db: ReturnType<typeof openIntelligenceDatabase> extends Promise<infer T> ? T : never, user: string) =>
+    getFeed(db, user, DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 }).response;
+  const feedClient = (v2: ReturnType<typeof mkItem>, v1: ReturnType<typeof mkItem>): SyncApiClientLike => ({
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents(): Promise<SyncEntityEventsResponse> { throw new Error("unused"); },
+    async getEntityRelations(): Promise<SyncEntityRelationsResponse> { throw new Error("unused"); },
+    // 首轮拉到新版页（游标 → cur_v2）；下一轮带游标拉到严格较旧的版本页
+    async getEventsFeed(params): Promise<SyncEventsFeedResponse> {
+      return params?.cursor === "cur_v2"
+        ? { items: [v1], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_v1", corpus_version: 2 }
+        : { items: [v2], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_v2", corpus_version: 2 };
+    },
+  });
+
+  // A. 误归属：新版把事件归到 A，重放仍归到 B 的旧版
+  {
+    const db = await openIntelligenceDatabase(":memory:");
+    const config = resolveIntelligenceConfig({});
+    const a = ensureEntity(db, { kg_entity_id: "kg_a", canonical_name: "公司甲", entity_type: "Company" }, now);
+    const b = ensureEntity(db, { kg_entity_id: "kg_b", canonical_name: "公司乙", entity_type: "Company" }, now);
+    insertWatch(db, "u_b", b.id, { notify_direct: true, notify_indirect: false }, now);
+    const deps = { db, config, syncClient: feedClient(
+      mkItem("ku_x", "debt_default", "新版：公司甲违约", "2026-12-29T03:00:00Z", [["公司甲", "kg_a"]], ["kg_a"]),
+      mkItem("ku_x", "debt_default", "旧版：公司乙违约", "2026-12-29T02:00:00Z", [["公司乙", "kg_b"]], ["kg_b"]),
+    ), now: () => now };
+    const first = await syncWatchedBatchViaFeed(deps, [a, b], now);
+    assert.equal(first.newEvents, 1);
+    assert.equal(first.createdItemIds.length, 1, "新版为 A 创建条目");
+    let feed = feedOf(db, "u_b");
+    assert.equal(feed.items.length, 0);
+    assert.equal(feed.hidden_low_count, 0);
+    // 重放严格较旧的版本（下一页 / 下一次拉取）
+    const replay = await syncWatchedBatchViaFeed(deps, [a, b], now + 60_000);
+    assert.equal(replay.calls, 1);
+    assert.equal(replay.newEvents, 0);
+    assert.equal(replay.createdItemIds.length, 0, "旧快照不派生情报");
+    const ev = db.get<{ event_type: string; summary: string }>("SELECT event_type, summary FROM events WHERE ku_id = ?", "ku_x")!;
+    assert.equal(ev.event_type, "debt_default");
+    assert.equal(ev.summary, "新版：公司甲违约", "事件主记录保持新版");
+    assert.deepEqual(listEventsForEntity(db, b.id, 10).map((e) => e.ku_id), [], "B 不是参与方");
+    assert.deepEqual(listEventsForEntity(db, a.id, 10).map((e) => e.ku_id), ["ku_x"]);
+    const items = db.all<{ target_entity_id: string; title: string }>("SELECT target_entity_id, title FROM intelligence_items WHERE event_id = ?", "ku_x");
+    assert.deepEqual(items.map((i) => [i.target_entity_id, i.title]), [[a.id, "新版：公司甲违约"]], "只有 A 的条目，标题取自新版");
+    assert.equal(getSyncState(db, b.id), null, "旧参与关系不更新错误主体的覆盖状态");
+    feed = feedOf(db, "u_b");
+    assert.equal(feed.items.length, 0, "跟踪 B 的用户不收到旧版情报");
+    assert.equal(feed.hidden_low_count, 0);
+    assert.equal(getSyncCursor(db, "feed:watched")?.cursor, "cur_v1", "旧页仍推进游标");
+    db.close();
+  }
+
+  // B. 隐藏计数：推送类型配置为 debt_default；新版更正为 meeting 且只归 A，重放归 B 的旧版 debt_default
+  {
+    const db = await openIntelligenceDatabase(":memory:");
+    const config = resolveIntelligenceConfig({ sync: { feed_event_types: ["debt_default"] } });
+    const a = ensureEntity(db, { kg_entity_id: "kg_a2", canonical_name: "公司甲", entity_type: "Company" }, now);
+    const b = ensureEntity(db, { kg_entity_id: "kg_b2", canonical_name: "公司乙", entity_type: "Company" }, now);
+    insertWatch(db, "u_b2", b.id, { notify_direct: true, notify_indirect: false }, now);
+    insertWatch(db, "u_a2", a.id, { notify_direct: true, notify_indirect: false }, now);
+    const deps = { db, config, syncClient: feedClient(
+      mkItem("ku_y", "meeting", "更正为业绩说明会", "2026-12-29T03:00:00Z", [["公司甲", "kg_a2"]], ["kg_a2"]),
+      mkItem("ku_y", "debt_default", "旧版：债务违约", "2026-12-29T02:00:00Z", [["公司乙", "kg_b2"]], ["kg_b2"]),
+    ), now: () => now };
+    const first = await syncWatchedBatchViaFeed(deps, [a, b], now);
+    assert.equal(first.newEvents, 1);
+    assert.equal(first.createdItemIds.length, 0, "meeting 不在推送类型内");
+    assert.deepEqual([feedOf(db, "u_b2").items.length, feedOf(db, "u_b2").hidden_low_count], [0, 0]);
+    const replay = await syncWatchedBatchViaFeed(deps, [a, b], now + 60_000);
+    assert.equal(replay.newEvents, 0);
+    assert.equal(replay.createdItemIds.length, 0, "旧版 debt_default 不为 B 创建条目");
+    assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM intelligence_items WHERE event_id = ?", "ku_y")!.n, 0);
+    for (const user of ["u_b2", "u_a2"]) {
+      const feed = feedOf(db, user);
+      assert.equal(feed.items.length, 0, user);
+      assert.equal(feed.hidden_low_count, 0, `${user}：hidden_low_count 不因旧快照改变`);
+    }
+    assert.equal(getSyncState(db, b.id), null);
+    db.close();
+  }
+
+  // C. 单实体入口：同一 KU 新旧版本交替返回，旧摘要不得覆盖条目
+  {
+    const db = await openIntelligenceDatabase(":memory:");
+    const config = resolveIntelligenceConfig({});
+    const fakeGw = makeFakeGateway();
+    const s = ensureEntity(db, { kg_entity_id: "kg_s", canonical_name: "公司丙", entity_type: "Company" }, now);
+    insertWatch(db, "u_s", s.id, { notify_direct: true, notify_indirect: false }, now);
+    const client: SyncApiClientLike = {
+      isConfigured: () => true,
+      isAvailable: () => true,
+      // 首轮拉到新版页（游标 → cur_s2）；下一轮带游标拉到严格较旧的版本页
+      async getEntityEvents(_id, params): Promise<SyncEntityEventsResponse> {
+        return params?.cursor === "cur_s2"
+          ? { items: [mkItem("ku_z", "regulatory_action", "旧版：监管问询", "2026-12-29T02:00:00Z", [["公司丙", "kg_s"]], ["kg_s"])], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_s1", corpus_version: 3 }
+          : { items: [mkItem("ku_z", "regulatory_action", "新版：监管处罚", "2026-12-29T03:00:00Z", [["公司丙", "kg_s"]], ["kg_s"])], count: 1, has_more: false, next_cursor: null, sync_cursor: "cur_s2", corpus_version: 3 };
+      },
+      async getEventsFeed() { throw new Error("unused"); },
+      async getEntityRelations(): Promise<SyncEntityRelationsResponse> { throw new Error("unused"); },
+    };
+    const first = await syncDirectEntity({ db, gateway: fakeGw.gateway, config, syncClient: client, now: () => now }, s);
+    assert.equal(first.createdItemIds.length, 1, "新版为 S 创建条目");
+    const replay = await syncDirectEntity({ db, gateway: fakeGw.gateway, config, syncClient: client, now: () => now + 60_000 }, s);
+    assert.equal(replay.createdItemIds.length, 0, "旧快照不派生情报");
+    assert.deepEqual(
+      db.all<{ title: string }>("SELECT title FROM intelligence_items WHERE event_id = ?", "ku_z").map((r) => r.title),
+      ["新版：监管处罚"],
+      "条目标题保持新版摘要",
+    );
+    assert.equal(getSyncCursor(db, `entity:${s.id}`)?.cursor, "cur_s1", "旧页仍推进游标");
+    const feed = feedOf(db, "u_s");
+    assert.equal(feed.items.length, 1);
+    assert.equal(feed.hidden_low_count, 0);
+    db.close();
+  }
+});
+
 // 8. P1-1: 中间页同时返回 next_cursor 与 sync_cursor 时中断恢复必须持久化 next_cursor 而非 sync_cursor
 await test("P1-1: 中间页中断持久化 next_cursor 而非尾部 sync_cursor，且 next_cursor 停滞立即停止不死循环", async () => {
   const db = await openIntelligenceDatabase(":memory:");
