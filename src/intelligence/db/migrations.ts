@@ -380,6 +380,50 @@ CREATE INDEX IF NOT EXISTS idx_urw_user_target
 ALTER TABLE intelligence_items ADD COLUMN alert_meta TEXT;
 `,
   },
+  {
+    version: 14,
+    name: "sync-master-data-role-snapshot-and-feedback",
+    sql: `
+-- 1. 实体主数据（Sync /entities/search 回写）：上游短名、请求序号（防旧回复覆盖新结果）、上游明确无 A/H 映射标记
+ALTER TABLE entities ADD COLUMN master_short_name TEXT;
+ALTER TABLE entities ADD COLUMN master_search_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE entities ADD COLUMN master_no_market INTEGER NOT NULL DEFAULT 0 CHECK (master_no_market IN (0, 1));
+
+-- 2. 事件参与方权威快照时间（epoch ms）；有值后 Sync 完整闭集角色列表整份替换该 KU 的 event_entities
+ALTER TABLE events ADD COLUMN participant_snapshot_at INTEGER;
+
+-- 3. 用户反馈幂等记录：(user_id, ku_id, label) 联合主键；不引用 item ID 或 watchlist，取消关注后保留
+CREATE TABLE IF NOT EXISTS user_item_feedback (
+  user_id TEXT NOT NULL,
+  ku_id TEXT NOT NULL REFERENCES events(ku_id) ON DELETE CASCADE,
+  label TEXT NOT NULL CHECK (label IN ('useful', 'noise', 'wrong_attribution')),
+  external_id TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'retryable', 'rejected')),
+  upstream_feedback_id TEXT,
+  last_code TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  next_attempt_at INTEGER,
+  lease_token TEXT,
+  lease_until INTEGER,
+  PRIMARY KEY (user_id, ku_id, label)
+);
+
+-- 4. 每用户真实上游尝试（清理过期槽后统计近 60 秒，用于 10 次/分钟防刷）
+CREATE TABLE IF NOT EXISTS feedback_attempts (
+  id INTEGER PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  attempted_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_attempts_user_time
+  ON feedback_attempts(user_id, attempted_at);
+CREATE INDEX IF NOT EXISTS idx_feedback_attempts_time
+  ON feedback_attempts(attempted_at);
+`,
+    // 存量按本地已知角色重算：mentioned_only 与旧 unknown 写法混合同样命中泛提及 low
+    backfill: backfillSignalLevels,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

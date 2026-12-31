@@ -1,0 +1,306 @@
+// 用户反馈回流服务 — 情报卡 / 证据页的三标签反馈（useful / noise / wrong_attribution）提交到上游 POST /api/sync/v1/feedback
+// 红线：
+//   1. 严格按会话用户隔离；external_id = ft:v1:<userId>:<sha256([ku_id,label])>，同一 (caller, external_id) 上游幂等
+//   2. 浏览器只收到本地错误与公开投影，绝不返回 external_id、上游反馈 ID、凭据、内部地址或上游原始错误
+//   3. 每次用户点击最多一次真实上游尝试；业务错误 rejected 永久提示，瞬态错误 retryable 由用户稍后手动重试
+//   4. 不改任何计费 / 扣次路径
+
+import { createHash } from "node:crypto";
+import { createLogger } from "../../logger.js";
+import type { IntelligenceDatabase } from "../db/database.js";
+import {
+  claimFeedback, completeFeedback, getFeedback, getFeedbackUpstreamRetryUntil, listFeedbackForKus, releaseFeedbackLease,
+  setFeedbackUpstreamRetryUntil, toPublicFeedbackState, type FeedbackLeaseKey, type FeedbackOutcome, type FeedbackRow,
+} from "../db/feedback-repository.js";
+import { getEntity, getItemVisibleToUser } from "../db/repositories.js";
+import { SyncClientError, type SyncFeedbackClientLike, type SyncFeedbackSubmitPayload } from "../kg/sync-client.js";
+import type { FeedbackLabel, FeedbackPublicState } from "../types.js";
+
+const log = createLogger("intelligence-feedback");
+
+/** 会话用户 ID 允许的格式：保证 external_id 总长不超过上游 128 字符上限（ft:v1: 6 + userId ≤ 57 + : 1 + sha256 64） */
+const USER_ID_PATTERN = /^[A-Za-z0-9_-]{1,57}$/;
+const KU_ID_MAX_CODE_POINTS = 64;
+const ENTITY_ID_MAX_CODE_POINTS = 64;
+/** 瞬态失败后的默认重试延迟 */
+const DEFAULT_RETRY_MS = 2_000;
+/** 上游 429 缺少有效 Retry-After 时的默认窗口 */
+const DEFAULT_RATE_LIMIT_MS = 10_000;
+const MIN_RETRY_MS = 1_000;
+
+export type FeedbackClientLike = Partial<SyncFeedbackClientLike>;
+
+export interface FeedbackDeps {
+  db: IntelligenceDatabase;
+  syncClient?: FeedbackClientLike | null;
+  now?: () => number;
+}
+
+export interface FeedbackErrorBody {
+  error: string;
+  code: string;
+  retry_at: number | null;
+  feedback?: FeedbackPublicState;
+}
+
+export type FeedbackHttpResult =
+  | { status: 200 | 201; body: { feedback: FeedbackPublicState }; retryAfterSec: null }
+  | { status: 400 | 404 | 409 | 422 | 429 | 503; body: FeedbackErrorBody; retryAfterSec: number | null };
+
+const MESSAGES: Record<string, string> = {
+  not_found: "情报不存在或无权查看",
+  feedback_ku_not_found: "该记录已不在知识库中，无法反馈",
+  feedback_entity_not_found: "该主体已不在知识库中，无法反馈",
+  feedback_rejected: "上游未接受该反馈",
+  feedback_sending: "反馈正在发送，请稍候",
+  feedback_rate_limited: "反馈过于频繁，请稍后再试",
+  feedback_upstream_limited: "反馈服务限流，请稍后再试",
+  feedback_unavailable: "反馈通道暂时不可用，请稍后重试",
+  feedback_storage_error: "本地反馈记录暂不可用，请稍后重试",
+};
+
+const PERMANENT_404_CODES: ReadonlySet<string> = new Set(["feedback_ku_not_found", "feedback_entity_not_found"]);
+const LIMITED_CODES: ReadonlySet<string> = new Set(["feedback_upstream_limited", "feedback_rate_limited"]);
+
+function errorResult(
+  status: 400 | 404 | 409 | 422 | 429 | 503, code: string, retryAt: number | null, now: number, feedback?: FeedbackPublicState,
+): FeedbackHttpResult {
+  return {
+    status,
+    body: { error: MESSAGES[code] ?? "反馈提交失败", code, retry_at: retryAt, ...(feedback ? { feedback } : {}) },
+    retryAfterSec: retryAt !== null ? Math.max(1, Math.ceil((retryAt - now) / 1000)) : null,
+  };
+}
+
+function statusForCode(code: string | null): 404 | 422 {
+  return code !== null && PERMANENT_404_CODES.has(code) ? 404 : 422;
+}
+
+/** 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409；retryable 未到期 → 429 / 503 */
+function replayBlocked(row: FeedbackRow, now: number, globalRetryUntil: number | null): FeedbackHttpResult | null {
+  const state = toPublicFeedbackState(row, now, globalRetryUntil);
+  if (state.status === "sent") return { status: 200, body: { feedback: state }, retryAfterSec: null };
+  if (state.status === "rejected") return errorResult(statusForCode(row.last_code), row.last_code ?? "feedback_rejected", null, now, state);
+  if (state.status === "sending") return errorResult(409, "feedback_sending", state.retry_at, now, state);
+  const pending = row.next_attempt_at !== null && row.next_attempt_at > now;
+  if (!pending) return null;
+  const limited = row.last_code !== null && LIMITED_CODES.has(row.last_code);
+  return errorResult(
+    limited ? 429 : 503,
+    limited ? (row.last_code as string) : "feedback_unavailable",
+    state.retry_at, now, state,
+  );
+}
+
+function usableFeedbackClient(
+  deps: FeedbackDeps, now: number,
+): { client: SyncFeedbackClientLike | null; coolingUntil: number | null } {
+  const client = deps.syncClient;
+  if (!client || typeof client.submitFeedback !== "function" || typeof client.isConfigured !== "function" || !client.isConfigured()) {
+    return { client: null, coolingUntil: null };
+  }
+  const available = typeof client.isFeedbackSubmitAvailable !== "function" || client.isFeedbackSubmitAvailable(now);
+  const until = typeof client.getFeedbackSubmitFallbackUntil === "function" ? client.getFeedbackSubmitFallbackUntil() : 0;
+  return { client: available ? (client as SyncFeedbackClientLike) : null, coolingUntil: !available && until > now ? until : null };
+}
+
+function retryDelayMs(retryAfterMs: number | null, fallbackMs: number): number {
+  const base = retryAfterMs !== null && Number.isFinite(retryAfterMs) ? retryAfterMs : fallbackMs;
+  return Math.max(MIN_RETRY_MS, Math.round(base));
+}
+
+/** Sync 错误 → 本地失败结果；以 CAS 释放租约并写入对应终态，CAS 未命中时按当前记录回放 */
+function failureFromSyncError(
+  db: IntelligenceDatabase, key: FeedbackLeaseKey, err: SyncClientError, now: number, client: SyncFeedbackClientLike | null,
+): FeedbackHttpResult {
+  let outcome: FeedbackOutcome;
+  if (err.status === 404 && err.code === "KU_NOT_FOUND") {
+    outcome = { kind: "rejected", code: "feedback_ku_not_found" };
+  } else if (err.status === 404 && err.code === "ENTITY_NOT_FOUND") {
+    outcome = { kind: "rejected", code: "feedback_entity_not_found" };
+  } else if (err.status === 400 || err.status === 422
+    || err.code === "INVALID_FEEDBACK" || err.code === "INVALID_FEEDBACK_LABEL" || err.code === "INVALID_ENTITY_ROLE") {
+    outcome = { kind: "rejected", code: "feedback_rejected" };
+  } else if (err.status === 429) {
+    // 服务级共享截止：同一上游 429 窗口内所有用户的反馈都不再访问上游
+    const retryAt = now + retryDelayMs(err.retryAfterMs, DEFAULT_RATE_LIMIT_MS);
+    try {
+      setFeedbackUpstreamRetryUntil(db, retryAt);
+    } catch {
+      // 存储异常不改变分类，记录截止仍写入
+    }
+    outcome = { kind: "retryable", code: "feedback_upstream_limited", nextAttemptAt: retryAt };
+  } else if (err.isRouteMissing) {
+    const coolingUntil = client ? client.getFeedbackSubmitFallbackUntil() : 0;
+    outcome = { kind: "retryable", code: "feedback_unavailable", nextAttemptAt: coolingUntil > now ? coolingUntil : null };
+  } else {
+    // 401/403、503、传输超时已写、无效 201 等：等效 retryable 503，稍后以同一 external_id 重试
+    outcome = { kind: "retryable", code: "feedback_unavailable", nextAttemptAt: now + retryDelayMs(err.retryAfterMs, DEFAULT_RETRY_MS) };
+  }
+
+  let written = false;
+  try {
+    written = completeFeedback(db, key, outcome, now);
+  } catch {
+    // 存储异常：终态未写入，租约到期后可重试
+  }
+  // 普通日志只记分类与状态码，不记 external_id、上游 ID、凭据、内部地址或上游原始错误
+  log.warn({ status: err.status, code: outcome.code, routeMissing: err.isRouteMissing, settled: written }, "反馈提交未成功");
+
+  // 读取当前记录与全局退避；undefined 表示读取失败（null 表示没有共享退避窗口）
+  let current: FeedbackRow | null = null;
+  let global: number | null | undefined;
+  try {
+    current = getFeedback(db, key.userId, key.kuId, key.label);
+    global = getFeedbackUpstreamRetryUntil(db);
+  } catch {
+    global = undefined;
+  }
+  // CAS 未命中（租约已被更新的请求接管）：按当前记录回放
+  if (!written && current && global !== undefined) {
+    const replay = replayBlocked(current, now, global);
+    if (replay) return replay;
+  }
+  const state = current && global !== undefined ? toPublicFeedbackState(current, now, global) : undefined;
+  if (outcome.kind === "rejected") return errorResult(statusForCode(outcome.code), outcome.code, null, now, state);
+  if (outcome.code === "feedback_upstream_limited") return errorResult(429, outcome.code, outcome.nextAttemptAt, now, state);
+  return errorResult(503, outcome.code, outcome.nextAttemptAt, now, state);
+}
+
+/**
+ * 提交一条反馈。每次调用最多发起一次真实上游尝试；响应只含本地错误与公开投影。
+ * 状态码：400 校验 / 404 不可见或永久不存在 / 409 发送中 / 429 节流 / 503 通道不可用 / 422 上游业务拒绝 / 201 首次落定 / 200 已确认回放
+ */
+export async function submitFeedback(
+  deps: FeedbackDeps, userId: string, itemId: string, label: FeedbackLabel,
+): Promise<FeedbackHttpResult> {
+  const now = deps.now?.() ?? Date.now();
+  const db = deps.db;
+
+  // 1. 可见性按会话与查询键判断：当前关注或已收藏的情报可反馈，他人私有条目一律 404
+  let visible: ReturnType<typeof getItemVisibleToUser>;
+  try {
+    visible = getItemVisibleToUser(db, userId, itemId);
+  } catch {
+    return errorResult(503, "feedback_storage_error", null, now);
+  }
+  if (!visible) return errorResult(404, "not_found", null, now);
+  const kuId = visible.ku_id;
+  if (!kuId || [...kuId].length > KU_ID_MAX_CODE_POINTS) return errorResult(404, "not_found", null, now);
+  if (!USER_ID_PATTERN.test(userId)) {
+    log.warn({ reason: "identity_format" }, "反馈用户标识格式异常，已本地拒绝");
+    return errorResult(503, "feedback_unavailable", null, now);
+  }
+
+  // 2. 已有记录优先回放：已确认的成功、永久拒绝、活动租约与未到期的重试截止
+  let globalRetryUntil: number | null = null;
+  try {
+    globalRetryUntil = getFeedbackUpstreamRetryUntil(db);
+    const existing = getFeedback(db, userId, kuId, label);
+    if (existing) {
+      const replay = replayBlocked(existing, now, globalRetryUntil);
+      if (replay) return replay;
+    }
+    if (globalRetryUntil !== null && globalRetryUntil > now) {
+      return errorResult(429, "feedback_upstream_limited", globalRetryUntil, now,
+        existing ? toPublicFeedbackState(existing, now, globalRetryUntil) : undefined);
+    }
+  } catch {
+    return errorResult(503, "feedback_storage_error", null, now);
+  }
+
+  // 3. 未配置 / 处于路由冷却：直接 503，附 retry_at
+  const { client, coolingUntil } = usableFeedbackClient(deps, now);
+  if (!client) {
+    let state: FeedbackPublicState | undefined;
+    try {
+      const existing = getFeedback(db, userId, kuId, label);
+      state = existing ? toPublicFeedbackState(existing, now, globalRetryUntil) : undefined;
+    } catch {
+      // 读不到记录时省略投影
+    }
+    return errorResult(503, "feedback_unavailable", coolingUntil, now, state);
+  }
+
+  // 4. 原子占位（计数防刷、抢占租约、登记尝试）；payload 只在首次创建时写入
+  let kgEntityId: string | null = null;
+  try {
+    kgEntityId = visible.kind === "direct" ? getEntity(db, visible.target_entity_id)?.kg_entity_id ?? null : null;
+  } catch {
+    kgEntityId = null;
+  }
+  const externalId = `ft:v1:${userId}:${createHash("sha256").update(JSON.stringify([kuId, label])).digest("hex")}`;
+  const payload: SyncFeedbackSubmitPayload = {
+    ku_id: kuId,
+    label,
+    external_id: externalId,
+    ...(kgEntityId && [...kgEntityId].length <= ENTITY_ID_MAX_CODE_POINTS ? { entity_id: kgEntityId } : {}),
+    submitted_at: new Date(now).toISOString(),
+    source_context: { client: "fin-trace", kind: visible.kind },
+  };
+  let claim: ReturnType<typeof claimFeedback>;
+  try {
+    claim = claimFeedback(db, { userId, kuId, label, externalId, payload: JSON.stringify(payload) }, now);
+  } catch {
+    log.warn({ reason: "claim" }, "反馈占位写入失败");
+    return errorResult(503, "feedback_storage_error", null, now);
+  }
+  if (claim.kind === "rate_limited") {
+    return errorResult(429, "feedback_rate_limited", claim.retryAt, now);
+  }
+  if (claim.kind === "state") {
+    const replay = replayBlocked(claim.row, now, globalRetryUntil);
+    if (replay) return replay;
+  }
+  if (claim.kind !== "claimed") {
+    return errorResult(503, "feedback_unavailable", now + DEFAULT_RETRY_MS, now);
+  }
+
+  const key: FeedbackLeaseKey = { userId, kuId, label, leaseToken: claim.row.lease_token ?? "" };
+
+  // 5. 单次上游调用
+  try {
+    const response = await client.submitFeedback(JSON.parse(claim.row.payload) as SyncFeedbackSubmitPayload);
+    const accepted: FeedbackHttpResult = { status: 201, body: { feedback: { label, status: "sent", retry_at: null, code: null } }, retryAfterSec: null };
+    let written = false;
+    try {
+      written = completeFeedback(db, key, { kind: "sent", upstreamFeedbackId: response.feedback_id }, now);
+    } catch {
+      // 存储异常：记录仍为 sending，租约到期后以同一 external_id 重放可得到同一上游记录
+    }
+    if (written) return accepted;
+    // CAS 未命中（租约已被更新的请求接管）：按当前记录回放；上游已以同一 external_id 接受，仍如实返回 201
+    const row = getFeedback(db, userId, kuId, label);
+    return (row ? replayBlocked(row, now, globalRetryUntil) : null) ?? accepted;
+  } catch (err) {
+    if (err instanceof SyncClientError) return failureFromSyncError(db, key, err, now, client);
+    // 非 Sync 错误（含本地存储异常）：释放租约并按可重试处理，不泄露细节
+    log.warn({ reason: "unexpected" }, "反馈提交出现未预期错误");
+    try {
+      releaseFeedbackLease(db, key, now);
+    } catch {
+      // 存储异常忽略，租约到期后可重试
+    }
+    return errorResult(503, "feedback_unavailable", now + DEFAULT_RETRY_MS, now);
+  }
+}
+
+/** 情报流 / 详情 / 证据 / 收藏页回显：按已授权返回的 KU 批量映射当前用户的反馈状态；读失败按无记录处理 */
+export function feedbackForKus(
+  db: IntelligenceDatabase, userId: string, kuIds: readonly string[], now = Date.now(),
+): Map<string, FeedbackPublicState[]> {
+  const map = new Map<string, FeedbackPublicState[]>();
+  const uniq = [...new Set(kuIds.filter(Boolean))];
+  if (uniq.length === 0) return map;
+  try {
+    const global = getFeedbackUpstreamRetryUntil(db);
+    for (const row of listFeedbackForKus(db, userId, uniq)) {
+      const list = map.get(row.ku_id) ?? [];
+      list.push(toPublicFeedbackState(row, now, global));
+      map.set(row.ku_id, list);
+    }
+  } catch {
+    return new Map();
+  }
+  return map;
+}

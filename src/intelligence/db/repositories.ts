@@ -3,6 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase, SqlParam } from "../db/database.js";
+import { pickDisplayRole } from "../kg/entity-role.js";
 import type {
   DismissReason, EntityRecord, EventParticipant, EventRecord, FeedTopic, IndirectAlertMeta, IntelligenceKind, ImpactStatus,
   IntelligencePathRecord, RelationCategory, RelationRecord, SignalLevel, SyncStatus, SyncStatusKind, WatchSettings,
@@ -14,6 +15,10 @@ import {
 interface EntityRow {
   id: string; kg_entity_id: string | null; canonical_name: string; entity_type: string | null;
   resolution_status: string; created_at: string; updated_at: string;
+  market_secid: string | null; market_symbol: string | null; market_name: string | null;
+  market_bound_at: number | null; market_authoritative: number; market_profile_order: number;
+  market_match_state: string | null;
+  master_short_name: string | null; master_search_order: number; master_no_market: number;
 }
 interface AliasRow { entity_id: string; alias: string; normalized_alias: string }
 interface WatchRow {
@@ -43,6 +48,7 @@ interface EventRow {
   source_doc_id: string | null; evidence_texts: string | null;
   time_resolution: string | null; time_grain: string | null; confidence: number | null;
   sort_at: number | null;
+  participant_snapshot_at?: number | null;
 }
 interface EventEntityRow {
   ku_id: string; entity_id: string | null; mention: string; kg_entity_id: string | null;
@@ -115,7 +121,44 @@ function toEntityRecord(row: EntityRow): EntityRecord {
     resolution_status: row.resolution_status as EntityRecord["resolution_status"],
     created_at: row.created_at,
     updated_at: row.updated_at,
+    master_short_name: row.master_short_name ?? null,
   };
+}
+
+/** 参与方展示键：本地 entity_id → kg_entity_id → 规范化 mention（与归属规则 findEntityForParticipant 的优先级一致） */
+function participantIdentityKey(p: Pick<EventEntityRow, "entity_id" | "kg_entity_id" | "mention">): string {
+  if (p.entity_id) return `ent:${p.entity_id}`;
+  if (p.kg_entity_id) return `kg:${p.kg_entity_id}`;
+  return `m:${normalizeName(p.mention)}`;
+}
+
+/**
+ * 展示层收敛：event_entities 主键含 role，同一身份可能有多条角色行（上游角色归一前后并存）。
+ * 每个身份只保留首个出现位置，显示角色按 actor > target > counterparty > regulator > insider > 实质旧角色 > unknown > mentioned_only 取一个。
+ * 仅用于展示，不替代 signal.ts 用全量角色做的判定
+ */
+function collapseParticipantsForDisplay(participants: EventEntityRow[]): EventParticipant[] {
+  const groups = new Map<string, { index: number; roles: string[]; first: EventEntityRow; resolved: boolean }>();
+  participants.forEach((p, index) => {
+    const key = participantIdentityKey(p);
+    const group = groups.get(key);
+    if (group) {
+      group.roles.push(p.role);
+      group.resolved = group.resolved || p.resolved === 1;
+      return;
+    }
+    groups.set(key, { index, roles: [p.role], first: p, resolved: p.resolved === 1 });
+  });
+  return [...groups.values()]
+    .sort((a, b) => a.index - b.index)
+    .map((group) => ({
+      mention: group.first.mention,
+      entity_id: group.first.entity_id,
+      kg_entity_id: group.first.kg_entity_id,
+      entity_type: group.first.entity_type,
+      role: pickDisplayRole(group.roles) ?? group.first.role,
+      resolved: group.resolved,
+    }));
 }
 
 function toEventRecord(row: EventRow, participants: EventEntityRow[]): EventRecord {
@@ -135,14 +178,7 @@ function toEventRecord(row: EventRow, participants: EventEntityRow[]): EventReco
     time_resolution: row.time_resolution ?? null,
     time_grain: row.time_grain ?? null,
     confidence: typeof row.confidence === "number" ? row.confidence : null,
-    participants: participants.map((p) => ({
-      mention: p.mention,
-      entity_id: p.entity_id,
-      kg_entity_id: p.kg_entity_id,
-      entity_type: p.entity_type,
-      role: p.role,
-      resolved: p.resolved === 1,
-    })),
+    participants: collapseParticipantsForDisplay(participants),
   };
 }
 
@@ -172,6 +208,36 @@ export interface EntityInput {
   entity_type?: string | null;
   aliases?: string[];
   resolution_status?: EntityRecord["resolution_status"];
+  /** 写入行情绑定时使用的名称（如市场短名），缺省用档案名 */
+  marketName?: string;
+}
+
+/** 与 services/market.ts validSecid 同一规则：沪深六位、港股五位 */
+const VALID_SECID_PATTERN = /^(?:[01]\.\d{6}|116\.\d{5})$/;
+const SUPPORTED_MARKETS: ReadonlySet<number> = new Set([0, 1, 116]);
+
+export function isValidMarketSecid(secid: unknown): secid is string {
+  return typeof secid === "string" && VALID_SECID_PATTERN.test(secid);
+}
+
+/** 同步实体别名并回链尚未归属的参与方；新建实体或别名扩充后调用（事件可能先于实体入库） */
+function syncAliasesAndRelink(db: IntelligenceDatabase, row: EntityRow, aliases: readonly string[], isNew: boolean): void {
+  const known = new Set(
+    db.all<{ normalized_alias: string }>("SELECT normalized_alias FROM entity_aliases WHERE entity_id = ?", row.id)
+      .map((r) => r.normalized_alias),
+  );
+  const merged = new Set<string>([row.canonical_name, ...aliases].filter(Boolean));
+  let aliasesAdded = false;
+  for (const alias of merged) {
+    const normalized = normalizeName(alias);
+    if (!normalized) continue;
+    db.run(
+      "INSERT INTO entity_aliases (entity_id, alias, normalized_alias) VALUES (?, ?, ?) ON CONFLICT(entity_id, normalized_alias) DO UPDATE SET alias = excluded.alias",
+      row.id, alias, normalized,
+    );
+    if (!known.has(normalized)) aliasesAdded = true;
+  }
+  if (isNew || aliasesAdded) relinkEventParticipants(db, row.id);
 }
 
 /** 新建或复用实体。kg_entity_id 是唯一合并依据，名称相同不足以合并 */
@@ -204,33 +270,133 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
     }
 
     // 上游画像提供权威 secid 后优先采用，不改动个人校准。
-    if (input.kg_entity_id && input.secid && /^(?:[01]\.\d{6}|116\.\d{5})$/.test(input.secid)) {
-      writeMarketProfile(db, row.id, input.kg_entity_id, input.secid, input.canonical_name,
+    if (input.kg_entity_id && input.secid && VALID_SECID_PATTERN.test(input.secid)) {
+      writeMarketProfile(db, row.id, input.kg_entity_id, input.secid, input.marketName ?? input.canonical_name,
         input.profileOrder ?? nextProfileOrder(db), now);
     } else if (existing && input.canonical_name && existing.canonical_name !== input.canonical_name) {
       db.run("UPDATE entities SET market_secid=NULL, market_symbol=NULL, market_name=NULL, market_bound_at=NULL, market_match_state=NULL WHERE id=? AND market_authoritative=0", row.id);
     }
 
-    const known = new Set(
-      db.all<{ normalized_alias: string }>("SELECT normalized_alias FROM entity_aliases WHERE entity_id = ?", row.id)
-        .map((r) => r.normalized_alias),
-    );
-    const aliases = new Set<string>([row.canonical_name, ...(input.aliases ?? [])].filter(Boolean));
-    let aliasesAdded = false;
-    for (const alias of aliases) {
-      const normalized = normalizeName(alias);
-      if (!normalized) continue;
-      db.run(
-        "INSERT INTO entity_aliases (entity_id, alias, normalized_alias) VALUES (?, ?, ?) ON CONFLICT(entity_id, normalized_alias) DO UPDATE SET alias = excluded.alias",
-        row.id, alias, normalized,
-      );
-      if (!known.has(normalized)) aliasesAdded = true;
-    }
-
-    // 实体新建或别名扩充后，把此前无法归属的事件参与方重新归属（事件可能先于实体入库）
-    if (!existing || aliasesAdded) relinkEventParticipants(db, row.id);
+    syncAliasesAndRelink(db, row, input.aliases ?? [], !existing);
 
     return toEntityRecord(db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.id)!);
+  });
+}
+
+/** Sync 主数据中的上市三元组；字段缺失或类型不符时为 null */
+export interface SyncMarketTriple {
+  is_listed: boolean;
+  secid: string | null;
+  symbol: string | null;
+  market: number | null;
+}
+
+/** 上市且自洽：is_listed=true、market ∈ {0,1,116}、secid 严格等于 market + "." + symbol、且通过 validSecid */
+export function isSupportedListedTriple(triple: SyncMarketTriple): triple is SyncMarketTriple & { secid: string; symbol: string; market: number } {
+  const { is_listed, secid, symbol, market } = triple;
+  return is_listed === true
+    && typeof market === "number" && Number.isInteger(market) && SUPPORTED_MARKETS.has(market)
+    && typeof secid === "string" && typeof symbol === "string"
+    && secid === `${market}.${symbol}`
+    && VALID_SECID_PATTERN.test(secid);
+}
+
+/** 上游明确不提供支持的代码：is_listed=false 且三字段均为 null，或自洽的非 0/1/116 三元组 */
+export function isExplicitNoMappingTriple(triple: SyncMarketTriple): boolean {
+  if (triple.is_listed !== false) return false;
+  const { secid, symbol, market } = triple;
+  if (secid === null && symbol === null && market === null) return true;
+  return typeof secid === "string" && typeof symbol === "string"
+    && typeof market === "number" && Number.isInteger(market) && !SUPPORTED_MARKETS.has(market)
+    && secid === `${market}.${symbol}`;
+}
+
+export interface SyncMasterInput {
+  kgEntityId: string;
+  /** 发起 Sync 搜索前取得的请求号（nextProfileOrder），同时作为 market_profile_order 比较值 */
+  requestOrder: number;
+  canonicalName: string;
+  shortName: string | null;
+  aliases: string[];
+  entity_type: string | null;
+  triple: SyncMarketTriple;
+}
+
+export interface SyncMasterResult {
+  entity: EntityRecord;
+  /** true 表示同一 KG ID 已有更新的主数据，本次旧回复被跳过（entity 为数据库当前状态） */
+  skipped: boolean;
+  /** 数据库当前有效绑定的三元组；没有或非 A/H 股为 null */
+  binding: { secid: string; symbol: string; market: number } | null;
+}
+
+/**
+ * 把 Sync /entities/search 返回的主体主数据写入本地（单次短事务，按 KG ID ensureEntity 防止同名合并）：
+ * - 同一 KG ID 的旧回复（master_search_order >= 本次请求号）跳过主体与主数据写入，只读取数据库当前状态；
+ * - 上市自洽三元组：走 writeMarketProfile（market_profile_order 比较）写全局绑定，名称用短名，master_no_market=0；
+ * - 明确无映射：master_no_market=1，只清非权威旧猜测并标 unsupported，保留权威绑定与个人校准；
+ * - 其余（缺失 / 类型错误 / 矛盾）：不动行情绑定，也不解锁已有 no_market 标记。
+ * 别名只写真实短名 / aliases，不把 ticker 或 display_name 当作自然语言别名
+ */
+export function applySyncMasterData(db: IntelligenceDatabase, input: SyncMasterInput, now = Date.now()): SyncMasterResult {
+  return db.transaction(() => {
+    const readRow = (id: string): EntityRow => {
+      const row = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", id);
+      if (!row) throw new Error("实体写入失败");
+      return row;
+    };
+    const bindingOf = (row: EntityRow): SyncMasterResult["binding"] => {
+      if (!isValidMarketSecid(row.market_secid) || !row.market_symbol) return null;
+      return { secid: row.market_secid, symbol: row.market_symbol, market: Number(row.market_secid.split(".")[0]) };
+    };
+
+    const existing = db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", input.kgEntityId);
+    if (existing && existing.master_search_order >= input.requestOrder) {
+      return { entity: toEntityRecord(existing), skipped: true, binding: bindingOf(existing) };
+    }
+
+    const iso = nowIso(now);
+    let row: EntityRow;
+    if (existing) {
+      db.run(
+        `UPDATE entities SET canonical_name = ?, entity_type = COALESCE(?, entity_type), resolution_status = 'verified',
+            master_search_order = ?, master_short_name = ?, updated_at = ?
+          WHERE id = ?`,
+        input.canonicalName, input.entity_type ?? null, input.requestOrder, input.shortName, iso, existing.id,
+      );
+      row = readRow(existing.id);
+    } else {
+      const id = `ent_${randomUUID()}`;
+      db.run(
+        `INSERT INTO entities (id, kg_entity_id, canonical_name, entity_type, resolution_status, created_at, updated_at,
+            master_short_name, master_search_order)
+         VALUES (?, ?, ?, ?, 'verified', ?, ?, ?, ?)`,
+        id, input.kgEntityId, input.canonicalName, input.entity_type ?? null, iso, iso, input.shortName, input.requestOrder,
+      );
+      row = readRow(id);
+    }
+
+    if (isSupportedListedTriple(input.triple)) {
+      writeMarketProfile(db, row.id, input.kgEntityId, input.triple.secid, input.shortName ?? input.canonicalName, input.requestOrder, now);
+      db.run("UPDATE entities SET master_no_market = 0 WHERE id = ?", row.id);
+    } else if (isExplicitNoMappingTriple(input.triple)) {
+      // 仅清非权威旧猜测；晚到的已被接受的较新权威值与个人校准（watchlists）不动
+      db.run(
+        `UPDATE entities SET master_no_market = 1,
+            market_secid = CASE WHEN market_authoritative = 1 THEN market_secid ELSE NULL END,
+            market_symbol = CASE WHEN market_authoritative = 1 THEN market_symbol ELSE NULL END,
+            market_name = CASE WHEN market_authoritative = 1 THEN market_name ELSE NULL END,
+            market_bound_at = CASE WHEN market_authoritative = 1 THEN market_bound_at ELSE NULL END,
+            market_match_state = CASE WHEN market_authoritative = 1 THEN market_match_state ELSE 'unsupported' END
+          WHERE id = ?`,
+        row.id,
+      );
+    }
+
+    // 自然语言别名只来自真实短名与上游 aliases；ticker / display_name 不自动当作别名
+    syncAliasesAndRelink(db, row, [input.shortName ?? "", ...input.aliases], !existing);
+    row = readRow(row.id);
+    return { entity: toEntityRecord(row), skipped: false, binding: bindingOf(row) };
   });
 }
 
@@ -724,6 +890,41 @@ export function getEvent(db: IntelligenceDatabase, kuId: string): EventRecord | 
   if (!row) return null;
   const participants = db.all<EventEntityRow>("SELECT * FROM event_entities WHERE ku_id = ?", kuId);
   return toEventRecord(row, participants);
+}
+
+/** 事件当前的参与方权威快照时间；没有写过权威快照为 null */
+export function getParticipantSnapshotAt(db: IntelligenceDatabase, kuId: string): number | null {
+  const row = db.get<{ participant_snapshot_at: number | null }>(
+    "SELECT participant_snapshot_at FROM events WHERE ku_id = ?", kuId,
+  );
+  return row?.participant_snapshot_at ?? null;
+}
+
+export function setParticipantSnapshotAt(db: IntelligenceDatabase, kuId: string, snapshotAt: number): void {
+  db.run("UPDATE events SET participant_snapshot_at = ? WHERE ku_id = ?", snapshotAt, kuId);
+}
+
+/** 事件全部原始参与方行（含多角色行），供快照沿用已解析本地 ID 与精确信号判定 */
+export function listEventEntities(db: IntelligenceDatabase, kuId: string): EventEntityRow[] {
+  return db.all<EventEntityRow>("SELECT * FROM event_entities WHERE ku_id = ? ORDER BY rowid", kuId);
+}
+
+export function listEventEntitiesByKuIds(db: IntelligenceDatabase, kuIds: readonly string[]): Map<string, EventEntityRow[]> {
+  const map = new Map<string, EventEntityRow[]>();
+  const uniq = [...new Set(kuIds.filter(Boolean))];
+  if (uniq.length === 0) return map;
+  const placeholders = uniq.map(() => "?").join(",");
+  for (const row of db.all<EventEntityRow>(`SELECT * FROM event_entities WHERE ku_id IN (${placeholders})`, ...uniq)) {
+    const list = map.get(row.ku_id) ?? [];
+    list.push(row);
+    map.set(row.ku_id, list);
+  }
+  return map;
+}
+
+/** 删除某事件的全部参与方行（整份快照替换前调用） */
+export function deleteEventParticipants(db: IntelligenceDatabase, kuId: string): void {
+  db.run("DELETE FROM event_entities WHERE ku_id = ?", kuId);
 }
 
 export function getEventsByKuIds(db: IntelligenceDatabase, kuIds: string[]): EventRecord[] {

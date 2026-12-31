@@ -4,7 +4,8 @@
 import { strict as assert } from "node:assert";
 import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import {
-  ensureEntity, getSyncCursor, getSyncState, listEventsForEntity,
+  ensureEntity, getItemRow, getParticipantSnapshotAt, getSyncCursor, getSyncState, insertWatch, listEventEntities,
+  listEventsForEntity, upsertIntelligenceItem,
 } from "../../src/intelligence/db/repositories.js";
 import { deriveSyncApiBaseUrl, resolveIntelligenceConfig } from "../../src/intelligence/config.js";
 import {
@@ -12,7 +13,8 @@ import {
   type SyncEntityEventsResponse, type SyncEventsFeedResponse, type SyncEntityRelationsResponse,
 } from "../../src/intelligence/kg/sync-client.js";
 import type { KgGatewayLike } from "../../src/intelligence/kg/gateway.js";
-import { syncDirectEntity, syncWatchedBatchViaFeed } from "../../src/intelligence/services/event-sync.js";
+import { normalizeSyncEventItem, type NormalizedUnit } from "../../src/intelligence/kg/normalize.js";
+import { persistUnits, syncDirectEntity, syncWatchedBatchViaFeed } from "../../src/intelligence/services/event-sync.js";
 
 const failures: string[] = [];
 let passed = 0;
@@ -312,6 +314,246 @@ await test("401 不重试；429/503 尊重 Retry-After 退避重试最多 2 次"
   assert.deepEqual(delays, [2000, 2000]);
 });
 
+// 6b. #72 实体搜索：URLSearchParams 编码、limit / offset 钳制、market=0 与 null 保留、单次请求与 800ms 预算、响应规范化
+await test("searchEntities：查询串编码与钳制、单次请求 ≤800ms 且 redirect:error、去重与 match_reason 白名单、空结果与无效响应", async () => {
+  const captured: Array<{ url: string; init: RequestInit }> = [];
+  const item = (overrides: Record<string, unknown>) => ({
+    entity_id: "kg_x", canonical_name: "X", short_name: null, display_name: "", secid: null, symbol: null, market: null,
+    entity_type: "Company", aliases: [], identifiers: {}, is_listed: false, ku_count: 0, match_reason: "canonical_exact", score: 1, ...overrides,
+  });
+  const client = new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1/", apiKey: "k", timeoutMs: 15_000, sleep: async () => {},
+    fetchFn: async (input, init) => {
+      captured.push({ url: String(input), init: init ?? {} });
+      return makeJsonResponse(200, {
+        query: "宁德时代", count: 4, total: 4, limit: 50, offset: 500, has_more: false, corpus_version: 7,
+        items: [
+          item({ entity_id: "kg_a", canonical_name: "宁德时代新能源科技股份有限公司", short_name: "宁德时代", secid: "0.000725", symbol: "000725", market: 0, is_listed: true, match_reason: "secid_exact", aliases: [" CATL", "", 3], identifiers: { ticker: "300750", n: 1 } }),
+          item({ entity_id: "kg_a", canonical_name: "重复项应被去重" }),
+          item({ entity_id: "kg_b", canonical_name: "特斯拉", match_reason: "made_up_reason", market: "0" }),
+          item({ entity_id: "", canonical_name: "无 ID 项剔除" }),
+          item({ entity_id: "kg_c", canonical_name: "" }),
+        ],
+      });
+    },
+  });
+
+  const res = await client.searchEntities({ q: "  宁德时代 & 特斯拉=1#2 ", limit: 80, offset: 900, listed_only: false });
+  assert.equal(captured.length, 1, "搜索为单次请求");
+  const url = new URL(captured[0].url);
+  assert.equal(url.origin + url.pathname, "https://kg.test.local/api/sync/v1/entities/search");
+  assert.equal(url.searchParams.get("q"), "宁德时代 & 特斯拉=1#2", "去首尾空白并按 URLSearchParams 编码");
+  assert.equal(url.searchParams.get("limit"), "50", "limit 钳制到契约上限 50");
+  assert.equal(url.searchParams.get("offset"), "500", "offset 钳制到契约上限 500");
+  assert.equal(url.searchParams.get("listed_only"), "false");
+  assert.equal(url.searchParams.has("entity_type"), false, "未指定类型不传参数");
+  assert.equal(captured[0].init.method, "GET");
+  assert.equal(captured[0].init.redirect, "error", "搜索禁止跟随重定向");
+  assert.ok(captured[0].init.signal instanceof AbortSignal);
+  assert.equal((captured[0].init.headers as Record<string, string>).Authorization, "Bearer k");
+  assert.deepEqual(res.items.map((i) => i.entity_id), ["kg_a", "kg_b"], "按 entity_id 去重保留首项，剔除无 ID / 无名称项");
+  assert.equal(res.items[0]?.market, 0, "market=0 是有效值不得当作缺失");
+  assert.equal(res.items[0]?.secid, "0.000725");
+  assert.equal(res.items[0]?.symbol, "000725");
+  assert.equal(res.items[0]?.is_listed, true);
+  assert.deepEqual(res.items[0]?.aliases, ["CATL"]);
+  assert.deepEqual(res.items[0]?.identifiers, { ticker: "300750" }, "identifiers 只保留字符串值");
+  assert.equal(res.items[1]?.match_reason, null, "白名单外的 match_reason 置 null");
+  assert.equal(res.items[1]?.market, null, "非整数 market 置 null");
+  assert.equal(res.limit, 50);
+  assert.equal(res.offset, 500);
+  assert.equal(res.corpus_version, 7);
+
+  // 空结果有效；items 缺失 / 全部不可识别 → INVALID_RESPONSE
+  const empty = new IntelligenceSyncClient({ enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", fetchFn: async () => makeJsonResponse(200, { items: [], count: 0 }) });
+  assert.deepEqual((await empty.searchEntities({ q: "x" })).items, []);
+  const noItems = new IntelligenceSyncClient({ enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", fetchFn: async () => makeJsonResponse(200, { count: 0 }) });
+  await assert.rejects(() => noItems.searchEntities({ q: "x" }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_RESPONSE" && !err.retryable);
+  const allBad = new IntelligenceSyncClient({ enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", fetchFn: async () => makeJsonResponse(200, { items: [{ entity_id: "" }] }) });
+  await assert.rejects(() => allBad.searchEntities({ q: "x" }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_RESPONSE");
+
+  // 本地校验不发请求：空 / 过长 q、非法 entity_type
+  let localCalls = 0;
+  const local = new IntelligenceSyncClient({ enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", fetchFn: async () => { localCalls += 1; return makeJsonResponse(200, { items: [] }); } });
+  await assert.rejects(() => local.searchEntities({ q: "   " }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_QUERY");
+  await assert.rejects(() => local.searchEntities({ q: "字".repeat(101) }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_QUERY");
+  await assert.rejects(() => local.searchEntities({ q: "ok", entity_type: "Index" as never }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_ENTITY_TYPE");
+  assert.equal(localCalls, 0);
+
+  // 超时：fetch 挂起直到 AbortSignal 触发 → NETWORK_ERROR，且只发一次请求（不套用 1s/3s 重试）
+  // AbortSignal.timeout 的定时器不维持事件循环，用一个保活定时器保证测试进程不提前退出
+  const keepAlive = setTimeout(() => {}, 5_000);
+  const t0 = Date.now();
+  let hangCalls = 0;
+  try {
+    const hanging = new IntelligenceSyncClient({
+      enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", timeoutMs: 30, sleep: async () => { throw new Error("搜索不得进入重试退避"); },
+      fetchFn: (_input, init) => new Promise<Response>((_, reject) => {
+        hangCalls += 1;
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "TimeoutError")));
+      }),
+    });
+    await assert.rejects(() => hanging.searchEntities({ q: "hang" }), (err: unknown) => err instanceof SyncClientError && err.code === "NETWORK_ERROR" && err.status === 0);
+    assert.equal(hangCalls, 1);
+    assert.ok(Date.now() - t0 < 2_000, "超时由 AbortSignal 控制，不进入重试等待");
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
+// 6c. #72 反馈：POST JSON 与 201 回执校验、幂等回放、非 201 / 回执不一致记 INVALID_RESPONSE 且不自动重试、本地校验
+await test("submitFeedback：POST 体与请求头、201 与 deduplicated 回放、回执校验、无自动重试、本地校验", async () => {
+  const captured: Array<{ url: string; init: RequestInit; body: unknown }> = [];
+  let next: () => Response = () => makeJsonResponse(201, { feedback_id: "fb_1", ku_id: "ku_9", label: "useful", status: "pending", deduplicated: false, created_at: "2026-01-01T00:00:00Z" }, { Location: "/api/sync/v1/feedback/fb_1" });
+  const client = new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", apiKey: "k", timeoutMs: 15_000, sleep: async () => { throw new Error("反馈不得自动重试"); },
+    fetchFn: async (input, init) => { captured.push({ url: String(input), init: init ?? {}, body: JSON.parse(String(init?.body)) }); return next(); },
+  });
+  const payload = { ku_id: "ku_9", label: "useful" as const, external_id: "ft:v1:u:abc", entity_id: "kg_direct", submitted_at: "2026-01-01T00:00:00.000Z", source_context: { client: "fin-trace", kind: "direct" } };
+  const first = await client.submitFeedback(payload);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].url, "https://kg.test.local/api/sync/v1/feedback");
+  assert.equal(captured[0].init.method, "POST");
+  assert.equal(captured[0].init.redirect, "error");
+  assert.equal(captured[0].init.body, JSON.stringify(payload), "请求体严格为服务端组装的 JSON");
+  assert.deepEqual(captured[0].body, payload);
+  const headers = captured[0].init.headers as Record<string, string>;
+  assert.equal(headers["Content-Type"], "application/json");
+  assert.equal(headers.Authorization, "Bearer k");
+  assert.equal(headers["X-Caller-Id"], "fin-trace-intelligence");
+  assert.deepEqual(first, { feedback_id: "fb_1", ku_id: "ku_9", entity_id: null, cluster_id: null, label: "useful", status: "pending", deduplicated: false, created_at: "2026-01-01T00:00:00Z" });
+
+  // 幂等回放：201 + deduplicated:true
+  next = () => makeJsonResponse(201, { feedback_id: "fb_1", ku_id: "ku_9", label: "useful", status: "reviewed", deduplicated: true, created_at: "2026-01-01T00:00:00Z" });
+  const replay = await client.submitFeedback(payload);
+  assert.equal(replay.deduplicated, true);
+  assert.equal(replay.feedback_id, "fb_1");
+
+  // 200 而非 201 → INVALID_RESPONSE（可重试标记），且不自动重试
+  next = () => makeJsonResponse(200, { feedback_id: "fb_1", ku_id: "ku_9", label: "useful" });
+  await assert.rejects(() => client.submitFeedback(payload), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_RESPONSE" && err.retryable);
+  // 回执 ku_id / label 与请求不一致 → 不假装成功
+  next = () => makeJsonResponse(201, { feedback_id: "fb_2", ku_id: "ku_other", label: "useful" });
+  await assert.rejects(() => client.submitFeedback(payload), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_RESPONSE");
+  next = () => makeJsonResponse(201, { feedback_id: "fb_3", ku_id: "ku_9", label: "noise" });
+  await assert.rejects(() => client.submitFeedback(payload), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_RESPONSE");
+  next = () => makeJsonResponse(201, { ku_id: "ku_9", label: "useful" });
+  await assert.rejects(() => client.submitFeedback(payload), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_RESPONSE");
+  // 500 → 不可重试业务错误（无自动重试）；422 带 envelope code 原样透出
+  next = () => makeJsonResponse(500, { detail: "boom" });
+  await assert.rejects(() => client.submitFeedback(payload), (err: unknown) => err instanceof SyncClientError && err.status === 500 && !err.retryable && err.code === "HTTP_500");
+  next = () => makeJsonResponse(422, { detail: { code: "INVALID_FEEDBACK", message: "external_id 冲突" } });
+  await assert.rejects(() => client.submitFeedback(payload), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_FEEDBACK" && err.message === "external_id 冲突" && err.status === 422);
+  assert.equal(captured.length, 8, "每次调用只发一次请求（首提、回放、200、三处回执不一致、500、422）");
+
+  // 本地校验：缺 ku_id / external_id、非法 label、entity_id 过长
+  await assert.rejects(() => client.submitFeedback({ ...payload, ku_id: "" }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_FEEDBACK");
+  await assert.rejects(() => client.submitFeedback({ ...payload, external_id: "" }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_FEEDBACK");
+  await assert.rejects(() => client.submitFeedback({ ...payload, label: "great" as never }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_FEEDBACK_LABEL");
+  await assert.rejects(() => client.submitFeedback({ ...payload, entity_id: "x".repeat(65) }), (err: unknown) => err instanceof SyncClientError && err.code === "INVALID_FEEDBACK");
+  assert.equal(captured.length, 8, "本地校验不发请求");
+});
+
+// 6d. #72 冷却分组隔离：search / feedback / 旧 GET 组互不污染；路由缺失（无业务码 404 / 405 / 501）与业务 404 分流
+await test("冷却分组隔离：搜索 404 只冷却搜索组，反馈 404 KU_NOT_FOUND 为业务错误不冷却；405/501 冷却对应组；到期半开恢复", async () => {
+  let clock = 1_700_000_000_000;
+  const make = (respond: () => Response) => new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", fallbackCooldownMs: 600_000, now: () => clock, sleep: async () => {},
+    fetchFn: async () => respond(),
+  });
+  const legacyOk = () => makeJsonResponse(200, { items: [], count: 0, has_more: false, next_cursor: null, sync_cursor: "c" });
+
+  // 搜索 404（无业务码）→ 搜索组冷却；旧 GET 与反馈不受影响
+  let mode: "search404" | "feedback404" | "ok" = "search404";
+  const client = make(() => {
+    if (mode === "search404") return makeJsonResponse(404, { detail: "Not Found" });
+    if (mode === "feedback404") return makeJsonResponse(404, { detail: { code: "KU_NOT_FOUND", message: "ku 不存在" } });
+    return legacyOk();
+  });
+  await assert.rejects(() => client.searchEntities({ q: "x" }), (err: unknown) => err instanceof SyncClientError && err.isRouteMissing === true && err.code === "HTTP_404");
+  assert.equal(client.isEntitySearchAvailable(clock), false, "搜索 404 冷却搜索组");
+  assert.equal(client.getEntitySearchFallbackUntil(), clock + 600_000);
+  assert.equal(client.isAvailable(clock), true, "旧 GET 组不受搜索冷却影响");
+  assert.equal(client.isFeedbackSubmitAvailable(clock), true, "反馈组不受搜索冷却影响");
+  // 冷却中不再发请求（由上层判定），到期后半开恢复
+  assert.equal(client.isEntitySearchAvailable(clock + 600_000), true);
+  clock += 600_000;
+
+  // 反馈 404 带业务码 KU_NOT_FOUND → 业务错误，不冷却任何组
+  mode = "feedback404";
+  await assert.rejects(() => client.submitFeedback({ ku_id: "ku_x", label: "noise", external_id: "ft:v1:u:x" }), (err: unknown) => err instanceof SyncClientError && err.code === "KU_NOT_FOUND" && err.isRouteMissing === false && err.message === "ku 不存在");
+  assert.equal(client.isFeedbackSubmitAvailable(clock), true, "业务 404 不冷却反馈组");
+  assert.equal(client.isEntitySearchAvailable(clock), true);
+
+  // 反馈 404 无业务码 → 仅反馈组冷却
+  const feedbackRouteMissing = make(() => makeJsonResponse(404, { detail: "Not Found" }));
+  await assert.rejects(() => feedbackRouteMissing.submitFeedback({ ku_id: "ku_x", label: "noise", external_id: "ft:v1:u:x" }), (err: unknown) => err instanceof SyncClientError && err.isRouteMissing === true);
+  assert.equal(feedbackRouteMissing.isFeedbackSubmitAvailable(clock), false);
+  assert.equal(feedbackRouteMissing.getFeedbackSubmitFallbackUntil(), clock + 600_000);
+  assert.equal(feedbackRouteMissing.isAvailable(clock), true);
+  assert.equal(feedbackRouteMissing.isEntitySearchAvailable(clock), true);
+  assert.equal(feedbackRouteMissing.isFeedbackSubmitAvailable(clock + 600_001), true);
+
+  // 405 / 501：对应组冷却
+  for (const status of [405, 501]) {
+    const c405 = make(() => makeJsonResponse(status, { detail: "Method Not Allowed" }));
+    await assert.rejects(() => c405.searchEntities({ q: "x" }), (err: unknown) => err instanceof SyncClientError && err.isRouteMissing === true && err.status === status);
+    assert.equal(c405.isEntitySearchAvailable(clock), false, String(status));
+    assert.equal(c405.isAvailable(clock), true);
+  }
+  const c501 = make(() => new Response("Not Implemented", { status: 501 }));
+  await assert.rejects(() => c501.submitFeedback({ ku_id: "ku_x", label: "noise", external_id: "ft:v1:u:x" }), (err: unknown) => err instanceof SyncClientError && err.isRouteMissing === true && err.status === 501 && err.code === "HTTP_501");
+  assert.equal(c501.isFeedbackSubmitAvailable(clock), false);
+
+  // 旧 GET 组 404 无业务码 → 旧组冷却（#69 语义保留），搜索 / 反馈不受影响
+  const legacyMissing = make(() => makeJsonResponse(404, { detail: "Not Found" }));
+  await assert.rejects(() => legacyMissing.getEntityEvents("kg_1"), (err: unknown) => err instanceof SyncClientError && err.isRouteMissing === true);
+  assert.equal(legacyMissing.isAvailable(clock), false);
+  assert.equal(legacyMissing.isEntitySearchAvailable(clock), true);
+  assert.equal(legacyMissing.isFeedbackSubmitAvailable(clock), true);
+  // 旧 GET 组 ENTITY_NOT_FOUND 仍不冷却
+  const notFound = make(() => makeJsonResponse(404, { code: "ENTITY_NOT_FOUND", message: "missing" }));
+  await assert.rejects(() => notFound.getEntityEvents("kg_1"), (err: unknown) => err instanceof SyncClientError && err.code === "ENTITY_NOT_FOUND" && !err.isRouteMissing);
+  assert.equal(notFound.isAvailable(clock), true);
+
+  // 429：Retry-After 头优先于 body retry_after（秒），搜索不重试但透出 retryAfterMs
+  const limited = make(() => makeJsonResponse(429, { code: "RATE_LIMITED", message: "slow down", retry_after: 100 }, { "Retry-After": "2" }));
+  await assert.rejects(() => limited.searchEntities({ q: "x" }), (err: unknown) => err instanceof SyncClientError && err.code === "RATE_LIMITED" && err.retryAfterMs === 2_000);
+  const limitedBody = make(() => makeJsonResponse(429, { detail: "slow down", retry_after: 2.5 }));
+  await assert.rejects(() => limitedBody.searchEntities({ q: "x" }), (err: unknown) => err instanceof SyncClientError && err.code === "HTTP_429" && err.message === "slow down" && err.retryAfterMs === 2_500);
+  assert.equal(limited.isEntitySearchAvailable(clock), true, "429 不进入路由缺失冷却");
+});
+
+// 6e. 请求飞行期间同组其他请求新设的冷却窗口，不被本次成功清除
+await test("飞行中的成功不清除新设冷却：搜索 A 挂起 → 搜索 B 404 设冷却 → A 返回 200 后搜索组仍冷却；到期后成功解封", async () => {
+  let clock = 1_700_000_000_000;
+  let release!: (res: Response) => void;
+  let started!: () => void;
+  const startedP = new Promise<void>((r) => { started = r; });
+  let calls = 0;
+  const client = new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", fallbackCooldownMs: 600_000, now: () => clock,
+    fetchFn: async () => {
+      calls += 1;
+      if (calls === 1) { started(); return new Promise<Response>((r) => { release = r; }); }
+      if (calls === 2) return makeJsonResponse(404, { detail: "Not Found" });
+      return makeJsonResponse(200, { items: [], count: 0 });
+    },
+  });
+  const inflight = client.searchEntities({ q: "a" });
+  await startedP;
+  await assert.rejects(() => client.searchEntities({ q: "b" }), (err: unknown) => err instanceof SyncClientError && err.isRouteMissing === true);
+  assert.equal(client.isEntitySearchAvailable(clock), false);
+  release(makeJsonResponse(200, { items: [], count: 0 }));
+  assert.deepEqual((await inflight).items, []);
+  assert.equal(client.isEntitySearchAvailable(clock), false, "飞行期间新设的冷却不被更早发出的成功清除");
+  // 到期后的探测成功解封
+  clock += 600_001;
+  assert.equal(client.isEntitySearchAvailable(clock), true);
+  await client.searchEntities({ q: "c" });
+  assert.equal(client.getEntitySearchFallbackUntil(), 0, "到期后成功解封");
+});
+
 // 7. /events/feed 批量拉取精确归属与 unknown_entity_ids 处理
 await test("syncWatchedBatchViaFeed 批量拉取精确分发多实体并汇报 unknown_entity_ids", async () => {
   const db = await openIntelligenceDatabase(":memory:");
@@ -449,6 +691,89 @@ await test("P1-1: 中间页中断持久化 next_cursor 而非尾部 sync_cursor�
   assert.equal(stuckCalls, 1, "next_cursor 与当前 cursor 相同时应立即终止，不得重复请求 maxPages 次");
   assert.equal(stuckOut.status, "partial");
   assert.ok(stuckOut.limitations.some((l) => l.includes("游标未推进")));
+  db.close();
+});
+
+// 9. #72 参与方权威快照：新快照整份替换并重算 signal；旧快照 / MCP 增量不覆盖角色；重放不重复 KU 与实体
+await test("参与方权威快照：actor → mentioned_only 的新快照替换并降级；旧快照与 MCP 增量不覆盖角色；重放不重复；快照时间解析边界", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const now = Date.parse("2026-12-30T10:00:00Z");
+  const boe = ensureEntity(db, { kg_entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", aliases: ["京东方A"], entity_type: "Company" }, now);
+  insertWatch(db, "u_snap", boe.id, { notify_direct: true, notify_indirect: true }, now);
+  const base = {
+    ku_id: "ku_snap", unit_type: "debt_default", summary: "债务违约", description: "债务违约",
+    ingested_at: "2026-12-29T01:00:00Z",
+    time: { event_time: "2026-12-29T00:00:00Z", event_time_resolution: "exact", time_grain: "day" },
+  };
+  const crowd = () => [1, 2, 3, 4].map((i) => ({ mention: `陪跑${i}`, entity_id: `kg_p${i}`, entity_type: "Company", role: "unknown" }));
+
+  // 快照时间解析：取 updated_at（否则 ingested_at）；字符串列表 / 缺 role / 非闭集角色 → null（走旧增量）
+  const v1 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T02:00:00Z", entities: [{ mention: "京东方A", entity_id: "kg_boe", entity_type: "Company", role: "actor" }, ...crowd()] })!;
+  assert.equal(v1.participant_snapshot_at, Date.parse("2026-12-29T02:00:00Z"));
+  assert.equal(v1.participants[0]?.role, "actor");
+  const ingestedOnly = normalizeSyncEventItem({ ...base, entities: [{ mention: "京东方A", entity_id: "kg_boe", role: null }] })!;
+  assert.equal(ingestedOnly.participant_snapshot_at, Date.parse("2026-12-29T01:00:00Z"), "无 updated_at 时取 ingested_at；role=null 视为合法闭集空值");
+  assert.equal(ingestedOnly.participants[0]?.role, "unknown");
+  assert.equal(normalizeSyncEventItem({ ...base, entities: ["京东方A"] })?.participant_snapshot_at, null, "字符串列表不是权威快照");
+  assert.equal(normalizeSyncEventItem({ ...base, entities: [{ mention: "京东方A" }] })?.participant_snapshot_at, null, "缺 role 不算完整闭集");
+  assert.equal(normalizeSyncEventItem({ ...base, entities: [{ mention: "京东方A", role: "subject" }] })?.participant_snapshot_at, null, "非闭集角色（旧 MCP 写法）不算权威快照");
+  assert.equal(normalizeSyncEventItem({ ...base, entities: [] })?.participant_snapshot_at, null, "空列表不算权威快照");
+
+  // v1 落库：5 个参与方，目标 actor → 条目 high
+  assert.equal(persistUnits(db, [v1], now), 1);
+  assert.equal(getParticipantSnapshotAt(db, "ku_snap"), v1.participant_snapshot_at ?? null);
+  const item = upsertIntelligenceItem(db, { target_entity_id: boe.id, event_id: "ku_snap", kind: "direct", title: "违约", summary: "违约", relevance_reason: "直连" }, now);
+  assert.equal(getItemRow(db, item.id)?.signal_level, "high");
+  assert.equal(listEventEntities(db, "ku_snap").length, 5);
+
+  // v2（更新）快照：目标角色改为 mentioned_only → 整份替换、条目重算为 low
+  const v2 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T03:00:00Z", entities: [
+    { mention: "京东方A", entity_id: "kg_boe", entity_type: "Company", role: "mentioned_only" }, ...crowd(),
+    { mention: "京东方A", entity_id: "kg_boe", entity_type: "Company", role: "mentioned_only" }, // 确切重复折叠
+  ] })!;
+  assert.equal(persistUnits(db, [v2], now + 1_000), 0, "已有 KU 不计新事件");
+  assert.equal(getParticipantSnapshotAt(db, "ku_snap"), v2.participant_snapshot_at ?? null);
+  const afterV2 = listEventEntities(db, "ku_snap");
+  assert.equal(afterV2.length, 5, "重复项折叠，不产生多余行");
+  assert.equal(afterV2.find((r) => r.mention === "京东方A")?.role, "mentioned_only");
+  assert.equal(getItemRow(db, item.id)?.signal_level, "low", "替换后自动重算 signal");
+
+  // 重放 v2：无变化、无重复
+  persistUnits(db, [v2], now + 2_000);
+  assert.equal(listEventEntities(db, "ku_snap").length, 5);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM events WHERE ku_id = ?", "ku_snap")?.n, 1);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM intelligence_items WHERE event_id = ?", "ku_snap")?.n, 1);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM entities WHERE kg_entity_id = ?", "kg_boe")?.n, 1, "同一 KG ID 不重复建实体");
+
+  // 更旧快照（v0）带着 actor 回来：不得覆盖当前角色
+  const v0 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T01:30:00Z", entities: [{ mention: "京东方A", entity_id: "kg_boe", role: "actor" }, ...crowd()] })!;
+  persistUnits(db, [v0], now + 3_000);
+  assert.equal(listEventEntities(db, "ku_snap").find((r) => r.mention === "京东方A")?.role, "mentioned_only", "旧快照不覆盖角色");
+  assert.equal(getParticipantSnapshotAt(db, "ku_snap"), v2.participant_snapshot_at ?? null);
+  assert.equal(getItemRow(db, item.id)?.signal_level, "low");
+
+  // 旧 MCP 增量（无快照）：已知 mention 的角色不动，只补充新 mention
+  const mcp: NormalizedUnit = {
+    ...v2, participant_snapshot_at: null, participants: [
+      { mention: "京东方A", entity_id: "kg_boe", entity_type: "Company", role: "主体" },
+      { mention: "新提及公司", entity_id: "kg_new", entity_type: "Company", role: "合作方" },
+    ],
+  };
+  persistUnits(db, [mcp], now + 4_000);
+  const afterMcp = listEventEntities(db, "ku_snap");
+  assert.equal(afterMcp.find((r) => r.mention === "京东方A")?.role, "mentioned_only", "MCP 增量不覆盖权威角色");
+  assert.equal(afterMcp.find((r) => r.mention === "新提及公司")?.role, "合作方");
+  assert.equal(afterMcp.length, 6);
+  assert.equal(getParticipantSnapshotAt(db, "ku_snap"), v2.participant_snapshot_at ?? null, "增量不改快照时间");
+
+  // 同 PK（mention + role）指向两个不同 KG id：不适合快照替换，退回增量兼容
+  const conflicting = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T05:00:00Z", entities: [
+    { mention: "京东方A", entity_id: "kg_other", role: "target" }, { mention: "京东方A", entity_id: "kg_boe", role: "target" },
+  ] })!;
+  assert.equal(conflicting.participant_snapshot_at, Date.parse("2026-12-29T05:00:00Z"));
+  persistUnits(db, [conflicting], now + 5_000);
+  assert.equal(getParticipantSnapshotAt(db, "ku_snap"), v2.participant_snapshot_at ?? null, "冲突快照不替换");
+  assert.equal(listEventEntities(db, "ku_snap").find((r) => r.mention === "京东方A" && r.role === "mentioned_only")?.role, "mentioned_only");
   db.close();
 });
 

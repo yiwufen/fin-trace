@@ -1,0 +1,631 @@
+// fin-trace#72 情报反馈回流 — 用户隔离、幂等 external_id、单次上游尝试、429 / 路由缺失降级与公开投影单测
+// 运行: npx tsx tests/unit/intelligence-feedback.test.ts
+
+import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Readable } from "node:stream";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { openIntelligenceDatabase, type IntelligenceDatabase } from "../../src/intelligence/db/database.js";
+import {
+  claimFeedback, completeFeedback, countRecentFeedbackAttempts, FEEDBACK_LABELS, FEEDBACK_LEASE_MS, FEEDBACK_RATE_MAX_ATTEMPTS,
+  FEEDBACK_RATE_WINDOW_MS, getFeedback, getFeedbackUpstreamRetryUntil, isFeedbackLabel, listFeedbackForKus,
+  releaseFeedbackLease, setFeedbackUpstreamRetryUntil, toPublicFeedbackState,
+} from "../../src/intelligence/db/feedback-repository.js";
+import {
+  attachPath, ensureEntity, insertWatch, upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertRelation,
+} from "../../src/intelligence/db/repositories.js";
+import { removeWatch } from "../../src/intelligence/services/watchlist.js";
+import { DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
+import { feedbackForKus, submitFeedback } from "../../src/intelligence/services/feedback.js";
+import { getEvidence, getFeed, getSaved, setSaved } from "../../src/intelligence/services/feed.js";
+import {
+  IntelligenceSyncClient, SyncClientError, type SyncFeedbackSubmitPayload, type SyncFeedbackSubmitResponse,
+} from "../../src/intelligence/kg/sync-client.js";
+import type { IntelligenceModule } from "../../src/intelligence/index.js";
+import { handleIntelligenceRequest } from "../../src/intelligence/handler.js";
+
+const failures: string[] = [];
+let passed = 0;
+
+async function test(name: string, fn: () => void | Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed += 1;
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+  }
+}
+
+const now = Date.UTC(2026, 11, 30, 8, 0, 0);
+const externalIdOf = (userId: string, kuId: string, label: string) =>
+  `ft:v1:${userId}:${createHash("sha256").update(JSON.stringify([kuId, label])).digest("hex")}`;
+
+interface Scenario {
+  db: IntelligenceDatabase;
+  boe: ReturnType<typeof ensureEntity>;
+  actor: ReturnType<typeof ensureEntity>;
+  itemDirect: string;
+  /** 同一事件的间接条目：与直连条目共享 ku_id */
+  itemIndirect: string;
+  /** 同主体的另一事件 */
+  itemSibling: string;
+}
+
+async function scenario(): Promise<Scenario> {
+  const db = await openIntelligenceDatabase(":memory:");
+  const boe = ensureEntity(db, { kg_entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", entity_type: "Company", aliases: ["京东方A"] }, now);
+  const actor = ensureEntity(db, { kg_entity_id: "kg_actor", canonical_name: "出事方公司", entity_type: "Company" }, now);
+  for (const user of ["alice", "bob"]) insertWatch(db, user, boe.id, { notify_direct: true, notify_indirect: true }, now);
+  upsertEvent(db, {
+    ku_id: "ku_dir", event_type: "debt_default", summary: "债券违约", description: "京东方A 债券违约",
+    event_time: "2026-12-29T00:00:00Z", published_at: null, cluster_id: null, source_name: "财联社", source_url: "https://example.com/a", payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_dir", { mention: "京东方A", entity_id: boe.id, role: "actor", resolved: true });
+  upsertEventParticipant(db, "ku_dir", { mention: "出事方公司", entity_id: actor.id, role: "counterparty", resolved: true });
+  upsertEvent(db, {
+    ku_id: "ku_sib", event_type: "regulatory_action", summary: "监管问询", description: "问询函",
+    event_time: "2026-12-28T00:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_sib", { mention: "京东方A", entity_id: boe.id, role: "target", resolved: true });
+  const itemDirect = upsertIntelligenceItem(db, { target_entity_id: boe.id, event_id: "ku_dir", kind: "direct", title: "债券违约", summary: "违约", relevance_reason: "直连" }, now).id;
+  // 间接条目：关联方（出事方公司）出事，经 supplier 关系传导到被关注的京东方；与直连条目共享 ku_id
+  const relationId = upsertRelation(db, { from_id: actor.id, to_id: boe.id, type: "supplier", verification_status: "explicit", relation_category: "supplier" } as never, now);
+  const itemIndirect = upsertIntelligenceItem(db, {
+    target_entity_id: boe.id, event_id: "ku_dir", kind: "indirect", title: "间接", summary: "间接", relevance_reason: "供应商", actor_entity_id: actor.id,
+  }, now).id;
+  attachPath(db, itemIndirect, relationId, 0);
+  const itemSibling = upsertIntelligenceItem(db, { target_entity_id: boe.id, event_id: "ku_sib", kind: "direct", title: "监管问询", summary: "问询", relevance_reason: "直连" }, now).id;
+  return { db, boe, actor, itemDirect, itemIndirect, itemSibling };
+}
+
+type Responder = (payload: SyncFeedbackSubmitPayload, call: number) => Response | Promise<Response>;
+
+const ok201 = (deduplicated = false): Response => new Response(JSON.stringify({
+  feedback_id: "fb_upstream_1", ku_id: "ku_dir", label: "useful", status: "pending", deduplicated, created_at: "2026-12-30T08:00:00Z",
+}), { status: 201, headers: { "Content-Type": "application/json" } });
+
+/** 只实现反馈能力的 Sync 桩：按响应或抛出的 SyncClientError 模拟上游，并记录请求体 */
+function stub(options: { respond?: Responder; error?: (payload: SyncFeedbackSubmitPayload, call: number) => SyncClientError; coolingUntil?: number } = {}) {
+  const s = {
+    calls: [] as SyncFeedbackSubmitPayload[],
+    coolingUntil: options.coolingUntil ?? 0,
+    client: {
+      isConfigured: () => true,
+      isFeedbackSubmitAvailable: (t = now) => t >= s.coolingUntil,
+      getFeedbackSubmitFallbackUntil: () => s.coolingUntil,
+      async submitFeedback(payload: SyncFeedbackSubmitPayload): Promise<SyncFeedbackSubmitResponse> {
+        s.calls.push(payload);
+        const call = s.calls.length;
+        if (options.error) throw options.error(payload, call);
+        const res = options.respond ? await options.respond(payload, call) : ok201();
+        const data = await res.json() as Record<string, unknown>;
+        if (res.status !== 201 || typeof data.feedback_id !== "string") {
+          throw new SyncClientError("bad", { status: res.status, code: `HTTP_${res.status}`, retryable: false });
+        }
+        return {
+          feedback_id: data.feedback_id, ku_id: payload.ku_id, entity_id: null, cluster_id: null, label: payload.label,
+          status: "pending", deduplicated: data.deduplicated === true, created_at: "2026-12-30T08:00:00Z",
+        };
+      },
+    },
+  };
+  return s;
+}
+
+const err = (status: number, code: string, extra: Partial<{ retryable: boolean; isRouteMissing: boolean; retryAfterMs: number | null; message: string }> = {}) =>
+  new SyncClientError(extra.message ?? code, { status, code, retryable: extra.retryable ?? false, isRouteMissing: extra.isRouteMissing, retryAfterMs: extra.retryAfterMs ?? null });
+
+// ─── 1. 正常路径：payload、external_id、落库与响应投影 ───
+
+await test("首次提交：201，payload 只含 ku_id / label / external_id / 直连 entity_id / submitted_at / source_context；external_id = ft:v1:<userId>:<sha256([ku,label])>", async () => {
+  const { db, itemDirect, itemIndirect } = await scenario();
+  const s = stub();
+  const result = await submitFeedback({ db, syncClient: s.client, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(result.status, 201);
+  if (result.status !== 201) return;
+  assert.deepEqual(result.body, { feedback: { label: "useful", status: "sent", retry_at: null, code: null } });
+  assert.equal(result.retryAfterSec, null);
+  assert.equal(s.calls.length, 1);
+  const payload = s.calls[0];
+  const expectedExternal = externalIdOf("alice", "ku_dir", "useful");
+  assert.equal(payload.external_id, expectedExternal);
+  assert.ok(payload.external_id.length <= 128, "external_id 不超过上游 128 字符上限");
+  assert.deepEqual(Object.keys(payload).sort(), ["entity_id", "external_id", "ku_id", "label", "source_context", "submitted_at"]);
+  assert.equal(payload.ku_id, "ku_dir");
+  assert.equal(payload.label, "useful");
+  assert.equal(payload.entity_id, "kg_boe", "直连条目附带目标 KG ID");
+  assert.equal(payload.submitted_at, new Date(now).toISOString());
+  assert.deepEqual(payload.source_context, { client: "fin-trace", kind: "direct" });
+  const row = getFeedback(db, "alice", "ku_dir", "useful");
+  assert.ok(row);
+  assert.equal(row.state, "sent");
+  assert.equal(row.external_id, expectedExternal);
+  assert.equal(row.upstream_feedback_id, "fb_upstream_1");
+  assert.equal(row.lease_token, null);
+  // 不同用户 / 不同标签的 external_id 互不相同
+  assert.notEqual(externalIdOf("bob", "ku_dir", "useful"), expectedExternal);
+  assert.notEqual(externalIdOf("alice", "ku_dir", "noise"), expectedExternal);
+  assert.equal(externalIdOf("alice", "ku_dir", "useful"), expectedExternal, "确定性");
+  // 其他用户独立提交：间接条目不带 entity_id，source_context.kind 为 indirect
+  const s2 = stub();
+  const bobRes = await submitFeedback({ db, syncClient: s2.client, now: () => now }, "bob", itemDirect, "useful");
+  assert.equal(bobRes.status, 201);
+  assert.equal(s2.calls[0]?.entity_id, "kg_boe");
+  assert.equal(s2.calls[0]?.external_id, externalIdOf("bob", "ku_dir", "useful"));
+  const indirectRes = await submitFeedback({ db, syncClient: s2.client, now: () => now }, "alice", itemIndirect, "noise");
+  assert.equal(indirectRes.status, 201);
+  assert.equal(s2.calls[1] && "entity_id" in s2.calls[1], false, "间接条目不带 entity_id");
+  assert.deepEqual(s2.calls[1]?.source_context, { client: "fin-trace", kind: "indirect" });
+  assert.equal(getFeedback(db, "bob", "ku_dir", "useful")?.state, "sent", "他人记录独立落库");
+  db.close();
+});
+
+await test("三个标签各自独立记录；同一事件的不同条目共享 ku_id，同标签只产生一条记录且上游只调用一次（回放 200）", async () => {
+  const { db, itemDirect, itemIndirect } = await scenario();
+  const s = stub();
+  const deps = { db, syncClient: s.client, now: () => now };
+  for (const label of FEEDBACK_LABELS) {
+    const r = await submitFeedback(deps, "alice", itemDirect, label);
+    assert.equal(r.status, 201, label);
+  }
+  assert.equal(s.calls.length, 3);
+  assert.deepEqual(new Set(s.calls.map((p) => p.external_id)).size, 3);
+  // 同一事件的另一条目（间接）再提交同标签 → 回放 200，状态一致，不再访问上游
+  const replay = await submitFeedback(deps, "alice", itemIndirect, "useful");
+  assert.equal(replay.status, 200);
+  assert.deepEqual(replay.body, { feedback: { label: "useful", status: "sent", retry_at: null, code: null } });
+  assert.equal(s.calls.length, 3, "幂等回放不访问上游");
+  const rows = listFeedbackForKus(db, "alice", ["ku_dir"]);
+  assert.equal(rows.length, 3, "同一 KU 每标签只有一条记录");
+  // 回显：按 KU 聚合三标签
+  const echo = feedbackForKus(db, "alice", ["ku_dir"]);
+  assert.deepEqual(echo.get("ku_dir")?.map((f) => [f.label, f.status]).sort(), [["noise", "sent"], ["useful", "sent"], ["wrong_attribution", "sent"]]);
+  assert.equal(feedbackForKus(db, "bob", ["ku_dir"]).size, 0, "反馈严格按用户隔离");
+  db.close();
+});
+
+await test("可见性：未关注且未收藏的用户一律 404 且不访问上游；取消关注后已收藏的条目仍可反馈；他人看到的回显为空", async () => {
+  const { db, boe, itemSibling } = await scenario();
+  const s = stub();
+  const deps = { db, syncClient: s.client, now: () => now };
+  const stranger = await submitFeedback(deps, "carol", itemSibling, "useful");
+  assert.equal(stranger.status, 404);
+  assert.deepEqual(stranger.body, { error: "情报不存在或无权查看", code: "not_found", retry_at: null });
+  assert.equal(s.calls.length, 0);
+  assert.equal(getFeedback(db, "carol", "ku_sib", "useful"), null);
+  // alice 收藏后取消关注 → 仍可反馈
+  setSaved(db, "alice", itemSibling, true, now);
+  removeWatch(db, "alice", boe.id);
+  const afterUnwatch = await submitFeedback(deps, "alice", itemSibling, "noise");
+  assert.equal(afterUnwatch.status, 201);
+  assert.equal(s.calls.length, 1);
+  // 收藏页回显
+  const saved = getSaved(db, "alice", null, 10);
+  assert.ok(!("error" in saved));
+  assert.deepEqual(("items" in saved ? saved.items : []).find((i) => i.id === itemSibling)?.feedback?.map((f) => f.label), ["noise"]);
+  db.close();
+});
+
+// ─── 2. 并发、租约与 CAS ───
+
+await test("双击只发一次上游请求：并发第二次得到 409 feedback_sending（带 retry_at = 租约截止）", async () => {
+  const { db, itemDirect } = await scenario();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const s = stub({ respond: async () => { await gate; return ok201(); } });
+  const deps = { db, syncClient: s.client, now: () => now };
+  const first = submitFeedback(deps, "alice", itemDirect, "useful");
+  // 让首个请求完成占位后再发第二个
+  await new Promise((r) => setImmediate(r));
+  const second = await submitFeedback(deps, "alice", itemDirect, "useful");
+  assert.equal(second.status, 409);
+  if (second.status === 409) {
+    assert.equal(second.body.code, "feedback_sending");
+    assert.equal(second.body.retry_at, now + FEEDBACK_LEASE_MS);
+    assert.equal(second.retryAfterSec, 10);
+    assert.deepEqual(second.body.feedback, { label: "useful", status: "sending", retry_at: now + FEEDBACK_LEASE_MS, code: null });
+  }
+  assert.equal(s.calls.length, 1, "第二次点击不得再访问上游");
+  release();
+  const done = await first;
+  assert.equal(done.status, 201);
+  assert.equal(getFeedback(db, "alice", "ku_dir", "useful")?.state, "sent");
+  db.close();
+});
+
+await test("租约过期的 sending 可被重新占用并以同一 external_id 重试；CAS：旧租约的晚到完成不得覆盖新持有者", async () => {
+  const { db, itemDirect } = await scenario();
+  const s = stub();
+  let clock = now;
+  const deps = { db, syncClient: s.client, now: () => clock };
+  // 首次尝试在飞行中卡住：占位后模拟进程崩溃（行停留在 sending，租约随后过期）
+  const claim = claimFeedback(db, { userId: "alice", kuId: "ku_dir", label: "useful", externalId: externalIdOf("alice", "ku_dir", "useful"), payload: JSON.stringify({ ku_id: "ku_dir", label: "useful", external_id: externalIdOf("alice", "ku_dir", "useful") }) }, clock);
+  assert.equal(claim.kind, "claimed");
+  clock += FEEDBACK_LEASE_MS + 1;
+  // 过期后公开投影读作 retryable；再次提交可重新占用并成功
+  const stale = getFeedback(db, "alice", "ku_dir", "useful")!;
+  assert.equal(toPublicFeedbackState(stale, clock, null).status, "retryable");
+  const retried = await submitFeedback(deps, "alice", itemDirect, "useful");
+  assert.equal(retried.status, 201);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.calls[0]?.external_id, stale.external_id, "重试沿用首次登记的 external_id");
+  assert.equal(getFeedback(db, "alice", "ku_dir", "useful")?.state, "sent");
+  // 旧租约持有者晚到完成：CAS 未命中，不覆盖 sent 记录
+  if (claim.kind !== "claimed") throw new Error("unreachable");
+  const late = completeFeedback(db, { userId: "alice", kuId: "ku_dir", label: "useful", leaseToken: claim.row.lease_token ?? "" }, { kind: "retryable", code: "feedback_unavailable", nextAttemptAt: clock + 1 }, clock);
+  assert.equal(late, false);
+  const row = getFeedback(db, "alice", "ku_dir", "useful")!;
+  assert.equal(row.state, "sent");
+  assert.equal(row.last_code, null);
+  assert.equal(releaseFeedbackLease(db, { userId: "alice", kuId: "ku_dir", label: "useful", leaseToken: claim.row.lease_token ?? "" }, clock), false);
+  db.close();
+});
+
+// ─── 3. 上游错误分类 ───
+
+await test("上游 404 KU_NOT_FOUND / ENTITY_NOT_FOUND → 404 永久拒绝，再点回放不再访问上游；400 / 422 → 422 feedback_rejected", async () => {
+  const { db, itemDirect } = await scenario();
+  const kuMissing = stub({ error: () => err(404, "KU_NOT_FOUND") });
+  const r1 = await submitFeedback({ db, syncClient: kuMissing.client, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(r1.status, 404);
+  if (r1.status === 404) {
+    assert.equal(r1.body.code, "feedback_ku_not_found");
+    assert.equal(r1.body.retry_at, null);
+    assert.equal(r1.body.feedback?.status, "rejected");
+  }
+  assert.equal(getFeedback(db, "alice", "ku_dir", "useful")?.state, "rejected");
+  const replay = await submitFeedback({ db, syncClient: kuMissing.client, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(replay.status, 404);
+  if (replay.status === 404) assert.equal(replay.body.code, "feedback_ku_not_found");
+  assert.equal(kuMissing.calls.length, 1, "永久拒绝后回放不访问上游");
+
+  const entityMissing = stub({ error: () => err(404, "ENTITY_NOT_FOUND") });
+  const r2 = await submitFeedback({ db, syncClient: entityMissing.client, now: () => now }, "bob", itemDirect, "noise");
+  assert.equal(r2.status, 404);
+  if (r2.status === 404) assert.equal(r2.body.code, "feedback_entity_not_found");
+
+  for (const e of [err(400, "INVALID_FEEDBACK"), err(422, "INVALID_FEEDBACK", { message: "external_id 冲突" }), err(400, "INVALID_FEEDBACK_LABEL"), err(422, "INVALID_ENTITY_ROLE")]) {
+    const s = stub({ error: () => e });
+    const r = await submitFeedback({ db, syncClient: s.client, now: () => now }, "alice", itemDirect, "noise");
+    assert.equal(r.status, 422, e.code);
+    if (r.status === 422) {
+      assert.equal(r.body.code, "feedback_rejected");
+      assert.equal(r.body.retry_at, null);
+      // 上游原始错误文案不透出
+      assert.equal(r.body.error, "上游未接受该反馈");
+    }
+  }
+  assert.equal(getFeedback(db, "alice", "ku_dir", "noise")?.state, "rejected");
+  db.close();
+});
+
+await test("429：Retry-After 头 / body retry_after / HTTP-date / 缺省 10s 决定 retry_at，服务级共享退避让其他用户不再访问上游，MAX 合并不缩短窗口", async () => {
+  const { db, itemDirect, itemSibling } = await scenario();
+  let clock = now;
+  const cases: Array<{ headers: (t: number) => Record<string, string>; body: unknown; expectedMs: (t: number) => number }> = [
+    { headers: () => ({ "Retry-After": "3" }), body: { code: "RATE_LIMITED" }, expectedMs: () => 3_000 },
+    { headers: () => ({}), body: { detail: "slow", retry_after: 7 }, expectedMs: () => 7_000 },
+    { headers: (t) => ({ "Retry-After": new Date(t + 20_000).toUTCString() }), body: {}, expectedMs: (t) => Date.parse(new Date(t + 20_000).toUTCString()) - t },
+    { headers: () => ({}), body: { detail: "slow" }, expectedMs: () => 10_000 },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const client = new IntelligenceSyncClient({
+      enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", apiKey: "secret-token", now: () => clock,
+      fetchFn: async () => new Response(JSON.stringify(c.body), { status: 429, headers: { "Content-Type": "application/json", ...c.headers(clock) } }),
+    });
+    const r = await submitFeedback({ db, syncClient: client, now: () => clock }, "alice", i % 2 === 0 ? itemDirect : itemSibling, i < 2 ? "useful" : "noise");
+    assert.equal(r.status, 429, `case ${i}`);
+    if (r.status !== 429) continue;
+    assert.equal(r.body.code, "feedback_upstream_limited");
+    assert.equal(r.body.retry_at, clock + c.expectedMs(clock), `case ${i}`);
+    assert.equal(r.retryAfterSec, Math.max(1, Math.ceil((r.body.retry_at! - clock) / 1000)));
+    assert.equal(getFeedbackUpstreamRetryUntil(db), r.body.retry_at);
+    // 同一窗口内：其他用户、其他 KU 的反馈直接 429，不访问上游
+    const bypass = stub();
+    const other = await submitFeedback({ db, syncClient: bypass.client, now: () => clock + 1 }, "bob", itemSibling, "wrong_attribution");
+    assert.equal(other.status, 429);
+    if (other.status === 429) {
+      assert.equal(other.body.code, "feedback_upstream_limited");
+      assert.equal(other.body.retry_at, r.body.retry_at);
+    }
+    assert.equal(bypass.calls.length, 0, "共享退避期内不访问上游");
+    // MAX 合并：更短的截止不缩短窗口
+    setFeedbackUpstreamRetryUntil(db, clock + 1_000);
+    assert.equal(getFeedbackUpstreamRetryUntil(db), r.body.retry_at);
+    // 窗口过后恢复
+    clock = r.body.retry_at! + 1;
+    assert.equal(getFeedbackUpstreamRetryUntil(db)! <= clock, true);
+  }
+  const recovered = stub();
+  const ok = await submitFeedback({ db, syncClient: recovered.client, now: () => clock }, "bob", itemSibling, "wrong_attribution");
+  assert.equal(ok.status, 201);
+  assert.equal(recovered.calls.length, 1);
+  db.close();
+});
+
+await test("401 / 503 / 超时 / 无效 201 回执 → 503 feedback_unavailable（可重试），到期后重试沿用同一 external_id；路由缺失 → 503 retry_at = 冷却截止且不影响实体搜索", async () => {
+  const { db, itemDirect } = await scenario();
+  let clock = now;
+  const transient: Array<[string, SyncClientError]> = [
+    ["401", err(401, "UNAUTHORIZED")],
+    ["503", err(503, "GRAPH_UNAVAILABLE", { retryable: true })],
+    ["timeout", new SyncClientError("Sync API 网络异常: timeout", { status: 0, code: "NETWORK_ERROR", retryable: true })],
+    ["invalid_201", new SyncClientError("Sync API 反馈响应无效", { status: 201, code: "INVALID_RESPONSE", retryable: true })],
+  ];
+  for (const [name, e] of transient) {
+    const s = stub({ error: () => e });
+    const r = await submitFeedback({ db, syncClient: s.client, now: () => clock }, "alice", itemDirect, "useful");
+    assert.equal(r.status, 503, name);
+    if (r.status === 503) {
+      assert.equal(r.body.code, "feedback_unavailable", name);
+      assert.equal(r.body.retry_at, clock + 2_000, `${name}: 默认 2s 后可重试`);
+      assert.equal(r.body.feedback?.status, "retryable");
+    }
+    const row = getFeedback(db, "alice", "ku_dir", "useful")!;
+    assert.equal(row.state, "retryable", name);
+    assert.equal(row.lease_token, null, "租约已释放");
+    // 未到期 → 503 回放且不访问上游
+    const early = await submitFeedback({ db, syncClient: s.client, now: () => clock + 500 }, "alice", itemDirect, "useful");
+    assert.equal(early.status, 503, name);
+    assert.equal(s.calls.length, 1, `${name}: 未到期不访问上游`);
+    // 到期后重试成功，external_id 不变
+    const recovered = stub();
+    clock += 2_001;
+    const ok = await submitFeedback({ db, syncClient: recovered.client, now: () => clock }, "alice", itemDirect, "useful");
+    assert.equal(ok.status, 201, name);
+    assert.equal(recovered.calls[0]?.external_id, row.external_id, `${name}: 重试沿用同一 external_id`);
+    // 为下一个用例清理：删除记录并重置时钟
+    db.run("DELETE FROM user_item_feedback WHERE user_id = ?", "alice");
+    db.run("DELETE FROM feedback_attempts WHERE user_id = ?", "alice");
+    clock = now;
+  }
+  // 路由缺失：Sync 反馈组冷却，retry_at = 冷却截止；实体搜索组不受影响
+  const coolingUntil = now + 600_000;
+  const routeMissing = new IntelligenceSyncClient({
+    enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", now: () => now, fallbackCooldownMs: 600_000,
+    fetchFn: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/feedback")) return new Response(JSON.stringify({ detail: "Not Found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ query: "q", items: [], count: 0, total: 0, limit: 8, offset: 0, has_more: false, corpus_version: 1 }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  const r = await submitFeedback({ db, syncClient: routeMissing, now: () => now }, "alice", itemDirect, "noise");
+  assert.equal(r.status, 503);
+  if (r.status === 503) {
+    assert.equal(r.body.code, "feedback_unavailable");
+    assert.equal(r.body.retry_at, coolingUntil);
+  }
+  assert.equal(routeMissing.isFeedbackSubmitAvailable(now), false);
+  assert.equal(routeMissing.isEntitySearchAvailable(now), true, "反馈路由缺失不影响实体搜索");
+  await routeMissing.searchEntities({ q: "京东方" });
+  assert.equal(routeMissing.isEntitySearchAvailable(now), true);
+  // 冷却中再次提交：直接 503 且 retry_at 为冷却截止，不访问上游
+  const again = await submitFeedback({ db, syncClient: routeMissing, now: () => now + 1 }, "alice", itemDirect, "noise");
+  assert.equal(again.status, 503);
+  if (again.status === 503) assert.equal(again.body.retry_at, coolingUntil);
+  db.close();
+});
+
+await test("非 Sync 错误（意外异常）→ 503 且租约释放为 retryable，不泄露细节", async () => {
+  const { db, itemDirect } = await scenario();
+  const s = stub();
+  s.client.submitFeedback = async () => { throw new Error("ECONNRESET secret-internal-host"); };
+  const r = await submitFeedback({ db, syncClient: s.client, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(r.status, 503);
+  if (r.status === 503) {
+    assert.equal(r.body.code, "feedback_unavailable");
+    assert.equal(r.body.retry_at, now + 2_000);
+    assert.ok(!JSON.stringify(r.body).includes("secret-internal-host"));
+  }
+  const row = getFeedback(db, "alice", "ku_dir", "useful")!;
+  assert.equal(row.state, "retryable");
+  assert.equal(row.lease_token, null);
+  db.close();
+});
+
+// ─── 4. 防刷与存储 ───
+
+await test("防刷：每用户任意 60 秒内最多 10 次真实上游尝试，第 11 次 429 feedback_rate_limited 且 retry_at = 最早一次 + 60s；他人不受影响；窗口滑动后恢复", async () => {
+  const { db, boe, itemDirect, itemSibling } = await scenario();
+  let clock = now;
+  // 第三个可见 KU，供服务层触发第 11 次
+  upsertEvent(db, {
+    ku_id: "ku_third", event_type: "investment", summary: "对外投资", description: "投资",
+    event_time: "2026-12-27T00:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_third", { mention: "京东方A", entity_id: boe.id, role: "actor", resolved: true });
+  const itemThird = upsertIntelligenceItem(db, { target_entity_id: boe.id, event_id: "ku_third", kind: "direct", title: "投资", summary: "投资", relevance_reason: "直连" }, now).id;
+  const s = stub();
+  const deps = { db, syncClient: s.client, now: () => clock };
+  // 服务层 7 次（ku_dir / ku_sib 各 3 标签 + ku_third/noise），仓储层 3 次 → 共 10 次
+  for (const itemId of [itemDirect, itemSibling]) {
+    for (const label of FEEDBACK_LABELS) {
+      const r = await submitFeedback(deps, "alice", itemId, label);
+      assert.equal(r.status, 201, `${itemId}/${label}`);
+      clock += 1_000;
+    }
+  }
+  assert.equal((await submitFeedback(deps, "alice", itemThird, "noise")).status, 201);
+  clock += 1_000;
+  // 其余尝试直接经仓储占位（ku_id 外键要求事件存在）
+  for (const ku of ["ku_x1", "ku_x2", "ku_x3", "ku_x9"]) {
+    upsertEvent(db, {
+      ku_id: ku, event_type: "investment", summary: "占位事件", description: "占位",
+      event_time: "2026-12-26T00:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+    }, now);
+  }
+  for (const ku of ["ku_x1", "ku_x2", "ku_x3"]) {
+    const c = claimFeedback(db, { userId: "alice", kuId: ku, label: "useful", externalId: externalIdOf("alice", ku, "useful"), payload: "{}" }, clock);
+    assert.equal(c.kind, "claimed");
+    clock += 1_000;
+  }
+  assert.equal(countRecentFeedbackAttempts(db, "alice", clock).count, FEEDBACK_RATE_MAX_ATTEMPTS);
+  const upstreamCalls = s.calls.length;
+  // 第 11 次：服务层 429 feedback_rate_limited，retry_at = 最早一次 + 60s，不访问上游、不占位
+  const eleventh = await submitFeedback(deps, "alice", itemThird, "useful");
+  assert.equal(eleventh.status, 429);
+  if (eleventh.status === 429) {
+    assert.equal(eleventh.body.code, "feedback_rate_limited");
+    assert.equal(eleventh.body.retry_at, now + FEEDBACK_RATE_WINDOW_MS);
+    assert.equal(eleventh.retryAfterSec, Math.ceil((now + FEEDBACK_RATE_WINDOW_MS - clock) / 1000));
+  }
+  assert.equal(s.calls.length, upstreamCalls, "限流不访问上游");
+  assert.equal(getFeedback(db, "alice", "ku_third", "useful"), null, "限流不占位");
+  // 已成功记录按回放返回，不受限流影响
+  const replay = await submitFeedback(deps, "alice", itemDirect, "useful");
+  assert.equal(replay.status, 200);
+  // 其他用户不受影响
+  const bobOk = await submitFeedback(deps, "bob", itemDirect, "useful");
+  assert.equal(bobOk.status, 201);
+  // 最早几次滑出窗口后恢复（此时窗口内只剩 9 次，可再占一次）
+  clock = now + FEEDBACK_RATE_WINDOW_MS + 1;
+  assert.equal(countRecentFeedbackAttempts(db, "alice", clock).count, FEEDBACK_RATE_MAX_ATTEMPTS - 1);
+  const afterWindow = claimFeedback(db, { userId: "alice", kuId: "ku_x9", label: "noise", externalId: externalIdOf("alice", "ku_x9", "noise"), payload: "{}" }, clock);
+  assert.equal(afterWindow.kind, "claimed");
+  db.close();
+});
+
+await test("存储异常 → 503 feedback_storage_error；用户标识格式异常 → 503 不访问上游；未配置 Sync → 503 feedback_unavailable", async () => {
+  const { db, boe, itemDirect } = await scenario();
+  const s = stub();
+  // 可见性通过（有关注记录），但会话用户 ID 不符合安全格式 → 本地拒绝，不访问上游、不占位
+  const weirdId = "bad user id with spaces and 中文";
+  insertWatch(db, weirdId, boe.id, { notify_direct: true, notify_indirect: true }, now);
+  const weird = await submitFeedback({ db, syncClient: s.client, now: () => now }, weirdId, itemDirect, "useful");
+  assert.equal(weird.status, 503);
+  if (weird.status === 503) assert.equal(weird.body.code, "feedback_unavailable");
+  assert.equal(s.calls.length, 0);
+  assert.equal(getFeedback(db, weirdId, "ku_dir", "useful"), null, "身份格式异常不占位");
+  const unconfigured = await submitFeedback({ db, syncClient: null, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(unconfigured.status, 503);
+  if (unconfigured.status === 503) {
+    assert.equal(unconfigured.body.code, "feedback_unavailable");
+    assert.equal(unconfigured.body.retry_at, null);
+  }
+  const disabled = await submitFeedback({ db, syncClient: { isConfigured: () => false }, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(disabled.status, 503);
+  assert.equal(getFeedback(db, "alice", "ku_dir", "useful"), null, "未配置时不占位");
+  // 数据库不可用 → storage_error
+  db.close();
+  const broken = await submitFeedback({ db, syncClient: s.client, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(broken.status, 503);
+  if (broken.status === 503) assert.equal(broken.body.code, "feedback_storage_error");
+  assert.equal(feedbackForKus(db, "alice", ["ku_dir"]).size, 0, "回显读失败按无记录处理");
+});
+
+// ─── 5. 回显与 HTTP 契约 ───
+
+await test("情报流 / 证据回显当前用户反馈；他人不可见；无效标签判定", async () => {
+  const { db, itemDirect } = await scenario();
+  const s = stub();
+  await submitFeedback({ db, syncClient: s.client, now: () => now }, "alice", itemDirect, "wrong_attribution");
+  const feed = getFeed(db, "alice", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in feed);
+  assert.deepEqual(feed.response.items.find((i) => i.id === itemDirect)?.feedback, [{ label: "wrong_attribution", status: "sent", retry_at: null, code: null }]);
+  const bobFeed = getFeed(db, "bob", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in bobFeed);
+  assert.deepEqual(bobFeed.response.items.find((i) => i.id === itemDirect)?.feedback, []);
+  const evidence = getEvidence(db, "alice", itemDirect, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in evidence);
+  assert.deepEqual(evidence.evidence.item.feedback?.map((f) => f.label), ["wrong_attribution"]);
+  assert.deepEqual(isFeedbackLabel("useful"), true);
+  assert.deepEqual(isFeedbackLabel("great"), false);
+  assert.deepEqual(isFeedbackLabel(null), false);
+  db.close();
+});
+
+function mockReq(method: string, url: string, body?: string | Buffer, contentType = "application/json"): IncomingMessage {
+  const stream = Readable.from(body ? [Buffer.isBuffer(body) ? body : Buffer.from(body)] : []);
+  return Object.assign(stream, { method, url, headers: contentType ? { "content-type": contentType } : {} }) as unknown as IncomingMessage;
+}
+
+function mockRes() {
+  let code = 0;
+  let body = "";
+  let headers: Record<string, string> = {};
+  const res = {
+    writeHead(s: number, h?: Record<string, string>) { code = s; headers = h ?? {}; return this; },
+    end(chunk?: string | Buffer) { if (chunk) body += String(chunk); },
+  } as unknown as ServerResponse;
+  return { res, status: () => code, json: () => JSON.parse(body || "{}") as Record<string, unknown>, headers: () => headers, text: () => body };
+}
+
+await test("HTTP：POST /api/account/feed/:id/feedback — 415 / 413 / 400 校验、Retry-After 头、成功 201 与回放 200、无计费字段", async () => {
+  const { db, itemDirect } = await scenario();
+  const s = stub();
+  const mod: IntelligenceModule = {
+    enabled: true, available: true, config: DEFAULT_INTELLIGENCE_CONFIG, db, gateway: null, scheduler: null, message: "",
+    syncClient: s.client as unknown as IntelligenceModule["syncClient"],
+  };
+  const call = async (method: string, url: string, body?: string | Buffer, contentType?: string, userId = "alice") => {
+    const r = mockRes();
+    const handled = await handleIntelligenceRequest(mockReq(method, url, body, contentType), r.res, userId, mod);
+    return { handled, status: r.status(), json: r.json(), headers: r.headers(), text: r.text() };
+  };
+  const url = `/api/account/feed/${encodeURIComponent(itemDirect)}/feedback`;
+  // 校验：不访问上游
+  assert.deepEqual([(await call("POST", url, JSON.stringify({ label: "useful" }), "text/plain")).status, s.calls.length], [415, 0]);
+  assert.equal((await call("POST", url, JSON.stringify({ label: "useful", pad: "x".repeat(300) }))).status, 413);
+  for (const bad of ["", "{}", "[]", "null", "{bad json", JSON.stringify({ label: "great" }), JSON.stringify({ label: "useful", extra: 1 }), JSON.stringify({ label: 7 }), JSON.stringify({ other: "useful" })]) {
+    const r = await call("POST", url, bad);
+    assert.equal(r.status, 400, JSON.stringify(bad));
+    assert.equal(r.json.code, "invalid_label");
+  }
+  assert.equal((await call("POST", "/api/account/feed/%E0%A4%A/feedback", JSON.stringify({ label: "useful" }))).status, 400, "无效 ID 编码");
+  assert.equal((await call("POST", "/api/account/feed/%E0%A4%A/feedback", JSON.stringify({ label: "useful" }))).json.code, "invalid_item_id");
+  assert.equal((await call("GET", url)).handled, false, "只接受 POST（其他方法不由 intelligence 路由处理）");
+  assert.equal(s.calls.length, 0, "校验阶段不访问上游");
+  // 他人：404
+  const stranger = await call("POST", url, JSON.stringify({ label: "useful" }), undefined, "carol");
+  assert.equal(stranger.status, 404);
+  assert.equal(stranger.json.code, "not_found");
+  // 成功 201：无 Retry-After；响应不含 external_id / 上游 ID / 凭据
+  const ok = await call("POST", url, JSON.stringify({ label: "useful" }));
+  assert.equal(ok.status, 201);
+  assert.equal(ok.headers["Retry-After"], undefined);
+  assert.deepEqual(ok.json, { feedback: { label: "useful", status: "sent", retry_at: null, code: null } });
+  for (const secret of ["external_id", "ft:v1:", "fb_upstream_1", "Bearer", "secret"]) assert.ok(!ok.text.includes(secret), `响应不得包含 ${secret}`);
+  // 回放 200
+  const replay = await call("POST", url, JSON.stringify({ label: "useful" }));
+  assert.equal(replay.status, 200);
+  assert.equal(s.calls.length, 1);
+  // 503 带 Retry-After 头（上游瞬态失败）
+  const failing = stub({ error: () => err(503, "GRAPH_UNAVAILABLE", { retryable: true }) });
+  mod.syncClient = failing.client as unknown as IntelligenceModule["syncClient"];
+  const transient = await call("POST", url, JSON.stringify({ label: "noise" }));
+  assert.equal(transient.status, 503);
+  assert.equal(transient.headers["Retry-After"], "2");
+  assert.equal(transient.json.code, "feedback_unavailable");
+  // handler 路径使用真实时钟：retry_at 为未来约 2 秒，Retry-After 头与其一致
+  assert.equal(typeof transient.json.retry_at, "number");
+  assert.ok((transient.json.retry_at as number) > Date.now() + 1_000);
+  // 同一记录未到期：其他标签 / 重放均 503 并带 Retry-After 头
+  const limited = await call("POST", url, JSON.stringify({ label: "wrong_attribution" }));
+  assert.equal(limited.status, 503);
+  assert.equal(limited.headers["Retry-After"], "2");
+  // 无计费字段
+  for (const r of [ok, replay, transient, limited]) {
+    for (const key of ["quota", "credits", "usage", "remaining", "billed"]) assert.ok(!(key in r.json), `不得出现 ${key}`);
+  }
+  db.close();
+});
+
+await test("源码契约：日志不记 external_id / payload / 凭据；响应体只含公开投影", () => {
+  const src = readFileSync(new URL("../../src/intelligence/services/feedback.ts", import.meta.url), "utf8");
+  const logCalls = src.match(/log\.(?:warn|info|error)\(\{[^}]*\}/g) ?? [];
+  assert.ok(logCalls.length >= 3);
+  for (const call of logCalls) {
+    assert.ok(!/external_id|payload|lease_token|apiKey|api_key|Authorization/.test(call), `日志参数不得包含敏感字段: ${call}`);
+  }
+  const handler = readFileSync(new URL("../../src/intelligence/handler.ts", import.meta.url), "utf8");
+  assert.ok(handler.includes("FEEDBACK_BODY_MAX_BYTES = 256"));
+  assert.ok(!/feedback[^\n]*quota|quota[^\n]*feedback/i.test(handler), "反馈路由不得触及计费");
+});
+
+if (failures.length > 0) {
+  console.error(`\n✗ ${failures.length} 个测试失败:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`✓ 全部 ${passed} 个测试通过`);

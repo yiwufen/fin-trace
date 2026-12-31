@@ -1,13 +1,21 @@
 // 情报模块前端纯函数测试 — 时间展示与调查草稿（验收清单 T04、T14、T17），不依赖浏览器
+// #72 追加：原文链接白名单 / Sync 候选展示 / 角色标签 / 反馈文案与 API 客户端 / 四处来源链接的源码契约
 // 运行: npx tsx tests/unit/intelligence-web.test.ts
 
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   buildCompanyDraft, buildEventDraft, buildResearchDraft, coverageLine, eventTimeLabel, feedCompaniesLabel, feedHeadline,
   formatDateTime, formatEventRelative, limitsWithoutStatusLine, relatedSummary, sameText, syncBadgePresentation, titleIsSummaryPrefix, watchLabel,
+  candidateCodeLabel, candidateFullName, candidateTitle, feedbackStateText, FEEDBACK_LABEL_TEXT, FEEDBACK_OPTIONS, isListedSyncCandidate,
+  NO_SOURCE_URL_TEXT, participantLabel, participantRoleLabel, rankSyncCandidates, safeSourceUrl,
 } from "../../web/src/intelligence/format.ts";
-import type { EventParticipant, EventRecord, FeedCoverage, FeedItem, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
+import { IntelligenceApiError, intelligenceApi } from "../../web/src/intelligence/api.ts";
+import type { EntityCandidate, EventParticipant, EventRecord, FeedCoverage, FeedItem, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
+import { FeedCard } from "../../web/src/intelligence/components/FeedCard.tsx";
+import { SourceLink } from "../../web/src/intelligence/components/SourceLink.tsx";
 
 const failures: string[] = [];
 let passed = 0;
@@ -271,6 +279,253 @@ await test("标题与摘要的重复判断忽略空白与句末标点", () => {
   assert.equal(sameText("隆基绿能多名高管辞职", "隆基绿能副总裁辞职"), false);
   assert.equal(sameText("", ""), false, "两段都为空不算同一内容");
   assert.equal(sameText(null, ""), false);
+});
+
+// ─── #72：原文链接白名单、Sync 候选展示、角色标签、反馈文案与 API 客户端 ───
+(globalThis as typeof globalThis & { React: typeof React }).React = React;
+
+await test("safeSourceUrl：只放行 http / https 绝对地址，拒绝脚本协议、协议相对、相对路径、反斜杠、控制字符、凭据与畸形地址", () => {
+  assert.equal(safeSourceUrl("https://example.com/a?b=1#c"), "https://example.com/a?b=1#c");
+  assert.equal(safeSourceUrl("  http://example.com/x  "), "http://example.com/x", "去首尾空白");
+  assert.equal(safeSourceUrl("HTTPS://EXAMPLE.COM/Path"), "HTTPS://EXAMPLE.COM/Path", "协议头忽略大小写");
+  assert.equal(safeSourceUrl("https://example.com/中文/路径"), "https://example.com/中文/路径");
+  assert.equal(safeSourceUrl("https://example.com:8443/p"), "https://example.com:8443/p");
+  for (const bad of [
+    "javascript:alert(1)", "JAVASCRIPT:alert(1)", "data:text/html;base64,PHNjcmlwdD4=", "vbscript:msgbox(1)",
+    "//example.com/x", "/relative/path", "example.com/no-scheme", "ftp://example.com/f", "file:///etc/passwd",
+    "java\tscript:alert(1)", "https://exa mple.com", "https://example.com/\\x", "https://user:pw@example.com/",
+    "https://@example.com/", "http://", "https://", "https://?", "\u0000https://example.com/", "https://example.com/\u0000", "https://example.com/\u007f",
+    "", "   ", null, undefined, 42,
+  ]) {
+    assert.equal(safeSourceUrl(bad), null, `应拒绝: ${String(bad)}`);
+  }
+});
+
+await test("SourceLink：有效地址生成新标签页链接并带 noopener noreferrer；无效地址仍显示来源文字且不生成 href", () => {
+  const ok = renderToStaticMarkup(React.createElement(SourceLink, { url: "https://example.com/news/1", name: "财联社" }));
+  assert.match(ok, /^<a [^>]*href="https:\/\/example\.com\/news\/1"/);
+  assert.match(ok, /target="_blank"/);
+  assert.match(ok, /rel="noopener noreferrer"/);
+  assert.match(ok, />财联社<\/a>/, "有来源名时锚文本为来源名");
+  // 无效地址：没有 <a>，显示来源名与统一提示
+  for (const bad of ["javascript:alert(1)", "//evil.example/x", "/relative", "", null]) {
+    const html = renderToStaticMarkup(React.createElement(SourceLink, { url: bad, name: "财联社" }));
+    assert.doesNotMatch(html, /<a\b/, String(bad));
+    assert.match(html, /财联社/);
+    assert.match(html, new RegExp(NO_SOURCE_URL_TEXT));
+  }
+  const unnamed = renderToStaticMarkup(React.createElement(SourceLink, { url: null }));
+  assert.match(unnamed, /上游未提供/);
+  assert.match(unnamed, /无可用原文链接/);
+  const custom = renderToStaticMarkup(React.createElement(SourceLink, { url: "data:x", name: "公告", missingText: "无可用原文链接，仅能核对图谱记录" }));
+  assert.match(custom, /无可用原文链接，仅能核对图谱记录/);
+  assert.doesNotMatch(custom, /<a\b/);
+  const noName = renderToStaticMarkup(React.createElement(SourceLink, { url: "https://example.com/" }));
+  assert.match(noName, /href="https:\/\/example\.com\/"/);
+  assert.match(noName, />查看原文<\/a>/, "无来源名时锚文本为查看原文");
+  const customText = renderToStaticMarkup(React.createElement(SourceLink, { url: "https://example.com/", linkText: "原文" }));
+  assert.match(customText, />原文<\/a>/);
+});
+
+await test("FeedCard：来源行走 SourceLink（坏地址不出 href），操作栏带反馈入口并按回显显示已反馈标签", () => {
+  const base = feedItem({}, { source_name: "财联社" });
+  const linked = renderToStaticMarkup(React.createElement(FeedCard, { item: { ...base, event: { ...base.event, source_url: "https://example.com/n/1" } }, onOpen: () => {}, onResearch: () => {}, onToggleSave: () => {} }));
+  assert.match(linked, /<a [^>]*href="https:\/\/example\.com\/n\/1"[^>]*rel="noopener noreferrer"/);
+  assert.match(linked, /data-testid="feedback-actions-item_draft_1"/);
+  assert.match(linked, /aria-expanded="false"/);
+  assert.match(linked, />反馈</);
+  assert.doesNotMatch(linked, /data-testid="feedback-useful-item_draft_1"/, "未展开时不渲染标签按钮");
+  const evil = renderToStaticMarkup(React.createElement(FeedCard, { item: { ...base, event: { ...base.event, source_url: "javascript:alert(1)" } }, onOpen: () => {}, onResearch: () => {}, onToggleSave: () => {} }));
+  assert.doesNotMatch(evil, /javascript:/, "脚本协议不得进入 DOM");
+  assert.doesNotMatch(evil, /<a [^>]*href="(?!https?:)/);
+  assert.match(evil, /财联社/);
+  assert.match(evil, /无可用原文链接/);
+  const none = renderToStaticMarkup(React.createElement(FeedCard, { item: { ...base, event: { ...base.event, source_url: null, source_name: null } }, onOpen: () => {}, onResearch: () => {}, onToggleSave: () => {} }));
+  assert.match(none, /上游未提供/);
+  assert.match(none, /无可用原文链接/);
+  // 回显：已反馈 useful → 入口按钮显示"已反馈·有用"
+  const sent = renderToStaticMarkup(React.createElement(FeedCard, {
+    item: { ...base, feedback: [{ label: "useful", status: "sent", retry_at: null, code: null }] },
+    onOpen: () => {}, onResearch: () => {}, onToggleSave: () => {},
+  }));
+  assert.match(sent, /已反馈·有用/);
+  assert.match(sent, /aria-live="polite"/);
+  // 可重试未到期：入口仍是"反馈"（无成功记录）
+  const retryable = renderToStaticMarkup(React.createElement(FeedCard, {
+    item: { ...base, feedback: [{ label: "noise", status: "retryable", retry_at: Date.now() + 60_000, code: "feedback_unavailable" }] },
+    onOpen: () => {}, onResearch: () => {}, onToggleSave: () => {},
+  }));
+  assert.match(retryable, />反馈</);
+  assert.doesNotMatch(retryable, /已反馈/);
+});
+
+await test("participantRoleLabel：闭集角色映射中文，mentioned_only 显示仅提及，未知哨兵隐藏，旧自定义角色原样显示", () => {
+  assert.equal(participantRoleLabel("mentioned_only"), "仅提及");
+  assert.equal(participantRoleLabel("MENTIONED-ONLY"), "仅提及");
+  assert.equal(participantRoleLabel("actor"), "主体");
+  assert.equal(participantRoleLabel("Target"), "标的方");
+  assert.equal(participantRoleLabel("counterparty"), "交易对手");
+  assert.equal(participantRoleLabel("regulator"), "监管方");
+  assert.equal(participantRoleLabel("insider"), "内部相关方");
+  assert.equal(participantRoleLabel("unknown"), "");
+  assert.equal(participantRoleLabel("N/A"), "");
+  assert.equal(participantRoleLabel("未标注"), "");
+  assert.equal(participantRoleLabel(""), "");
+  assert.equal(participantRoleLabel(null), "");
+  assert.equal(participantRoleLabel(undefined), "");
+  assert.equal(participantRoleLabel("债务人"), "债务人");
+  assert.equal(participantRoleLabel("被处罚方"), "被处罚方");
+  assert.equal(participantLabel({ mention: "京东方A", role: "mentioned_only" }), "京东方A（仅提及）");
+  assert.equal(participantLabel({ mention: "京东方A", role: "unknown" }), "京东方A");
+});
+
+function syncCandidate(overrides: Partial<EntityCandidate>): EntityCandidate {
+  return {
+    id: "ent_x", name: "X", entity_type: "Company", aliases: [], resolution_status: "verified", kg_entity_id: "kg_x", subscribable: true, ...overrides,
+  };
+}
+
+await test("rankSyncCandidates：保持上游顺序、可关注优先、上市标识只看已校验三元组；is_listed=false 不打标", () => {
+  const person = syncCandidate({ id: "p", name: "陈吉宁", entity_type: "Person", subscribable: false, blocked_reason: "人物不能关注" });
+  const boe = syncCandidate({ id: "boe", name: "京东方科技集团股份有限公司", short_name: "京东方A", secid: "0.000725", symbol: "000725", market: 0, is_listed: true, match_reason: "short_name_exact" });
+  const org = syncCandidate({ id: "org", name: "京东方基金会", entity_type: "Organization", match_reason: "prefix_match" });
+  const tesla = syncCandidate({ id: "tsla", name: "Tesla, Inc.", short_name: "Tesla", secid: "105.TSLA", symbol: "TSLA", market: 105, is_listed: false, match_reason: "alias_exact" });
+  const badTriple = syncCandidate({ id: "bad", name: "矛盾三元组", secid: "1.600519", symbol: "600519", market: 0, is_listed: true });
+  const ranked = rankSyncCandidates([person, boe, org, tesla, badTriple]);
+  assert.deepEqual(ranked.map((r) => r.candidate.id), ["boe", "org", "tsla", "bad", "p"], "可关注项保持上游相对顺序，不可关注沉底");
+  assert.deepEqual(ranked.map((r) => r.listedHighlight), [true, false, false, false, false]);
+  assert.equal(ranked[0]?.exactMatch, true);
+  assert.equal(ranked[1]?.exactMatch, false);
+  // 不可关注但三元组有效的候选不标上市主体
+  assert.equal(rankSyncCandidates([{ ...boe, subscribable: false }])[0]?.listedHighlight, false);
+  assert.equal(isListedSyncCandidate(boe), true);
+  assert.equal(isListedSyncCandidate({ ...boe, market: 1 }), false, "secid 与 market 矛盾");
+  assert.equal(isListedSyncCandidate({ ...boe, secid: "0.725" }), false, "丢前导零");
+  assert.equal(isListedSyncCandidate({ ...boe, is_listed: false }), false);
+  assert.equal(isListedSyncCandidate({ ...boe, secid: undefined }), false);
+});
+
+await test("candidateTitle / candidateFullName / candidateCodeLabel：短名优先、全称核对、已校验代码标签", () => {
+  const boe = syncCandidate({ name: "京东方科技集团股份有限公司", short_name: "京东方A", display_name: "京东方A", secid: "0.000725", symbol: "000725", market: 0, is_listed: true });
+  assert.equal(candidateTitle(boe), "京东方A");
+  assert.equal(candidateFullName(boe), "京东方科技集团股份有限公司");
+  assert.equal(candidateCodeLabel(boe), "0.000725 · 000725");
+  assert.equal(candidateTitle({ ...boe, short_name: null, display_name: "京东方" }), "京东方");
+  assert.equal(candidateTitle({ ...boe, short_name: null, display_name: null }), "京东方科技集团股份有限公司");
+  assert.equal(candidateFullName({ ...boe, short_name: null, display_name: null }), null, "标题与档案名相同时不重复显示全称");
+  assert.equal(candidateCodeLabel({ ...boe, is_listed: false }), null);
+  assert.equal(candidateCodeLabel({ name: "旧候选" }), null, "旧 local / kg 候选没有三元组");
+  assert.equal(candidateTitle({ name: "旧候选" }), "旧候选");
+});
+
+await test("反馈文案：三标签、稳定状态文案（不含时间）", () => {
+  assert.deepEqual(FEEDBACK_OPTIONS.map((o) => [o.label, o.text]), [["useful", "有用"], ["noise", "噪音"], ["wrong_attribution", "归因错误"]]);
+  assert.equal(FEEDBACK_LABEL_TEXT.wrong_attribution, "归因错误");
+  assert.equal(feedbackStateText({ label: "useful", status: "sent", retry_at: null, code: null }), "已反馈");
+  assert.equal(feedbackStateText({ label: "useful", status: "sending", retry_at: 1, code: null }), "发送中");
+  assert.equal(feedbackStateText({ label: "useful", status: "rejected", retry_at: null, code: "feedback_ku_not_found" }), "记录已不在知识库中，无法反馈");
+  assert.equal(feedbackStateText({ label: "useful", status: "rejected", retry_at: null, code: "feedback_rejected" }), "上游未接受该反馈");
+  assert.equal(feedbackStateText({ label: "useful", status: "retryable", retry_at: 1, code: "feedback_unavailable" }), "暂未送达，可重试");
+  for (const state of ["已反馈", "发送中", "暂未送达，可重试"]) assert.ok(!/\d{2}:\d{2}|秒|分钟/.test(state));
+});
+
+await test("API 客户端：submitFeedback 只发 {label} 到 /feed/:id/feedback；错误带 code / retry_at / feedback 投影", async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  let respond: () => Response = () => new Response(JSON.stringify({ feedback: { label: "useful", status: "sent", retry_at: null, code: null } }), { status: 201, headers: { "Content-Type": "application/json" } });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return respond();
+  }) as typeof fetch;
+  try {
+    const ok = await intelligenceApi.submitFeedback("item/with space", "useful");
+    assert.equal(calls[0]?.url, "/api/account/feed/item%2Fwith%20space/feedback");
+    assert.equal(calls[0]?.init.method, "POST");
+    assert.equal(calls[0]?.init.body, JSON.stringify({ label: "useful" }), "请求体严格为 {label}");
+    assert.deepEqual(ok, { feedback: { label: "useful", status: "sent", retry_at: null, code: null } });
+    // 429：错误对象带 code、retryAt 与 feedback 投影
+    const state = { label: "noise", status: "retryable", retry_at: 1_797_000_000_000, code: "feedback_upstream_limited" };
+    respond = () => new Response(JSON.stringify({ error: "反馈服务限流，请稍后再试", code: "feedback_upstream_limited", retry_at: 1_797_000_000_000, feedback: state }), { status: 429, headers: { "Content-Type": "application/json" } });
+    await assert.rejects(() => intelligenceApi.submitFeedback("item_1", "noise"), (err: unknown) => {
+      assert.ok(err instanceof IntelligenceApiError);
+      assert.equal(err.status, 429);
+      assert.equal(err.code, "feedback_upstream_limited");
+      assert.equal(err.message, "反馈服务限流，请稍后再试");
+      assert.equal(err.retryAt, 1_797_000_000_000);
+      assert.deepEqual(err.feedback, state);
+      return true;
+    });
+    // 404 永久拒绝：retryAt 为 null
+    respond = () => new Response(JSON.stringify({ error: "该记录已不在知识库中，无法反馈", code: "feedback_ku_not_found", retry_at: null }), { status: 404, headers: { "Content-Type": "application/json" } });
+    await assert.rejects(() => intelligenceApi.submitFeedback("item_1", "useful"), (err: unknown) => err instanceof IntelligenceApiError && err.status === 404 && err.code === "feedback_ku_not_found" && err.retryAt === null && err.feedback === undefined);
+    // 非 JSON 错误体也能产出带状态码的错误
+    respond = () => new Response("Bad Gateway", { status: 502 });
+    await assert.rejects(() => intelligenceApi.submitFeedback("item_1", "useful"), (err: unknown) => err instanceof IntelligenceApiError && err.status === 502 && /HTTP 502/.test(err.message));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await test("四处来源链接都走 SourceLink：情报卡 / 证据页 / 公司档案 / 今日速览（按钮与锚点为独立兄弟节点）；不残留原始 source_url 的 <a href>", () => {
+  const read = (path: string) => readFileSync(new URL(`../../web/src/${path}`, import.meta.url), "utf8");
+  const sourceLink = read("intelligence/components/SourceLink.tsx");
+  assert.match(sourceLink, /safeSourceUrl\(/);
+  assert.match(sourceLink, /target="_blank"/);
+  assert.match(sourceLink, /rel="noopener noreferrer"/);
+  assert.match(sourceLink, /const href = safeSourceUrl\(url\)[\s\S]*?if \(href\) \{[\s\S]*?<a\s+href=\{href\}/, "只有白名单通过才渲染 <a>");
+
+  const feedCard = read("intelligence/components/FeedCard.tsx");
+  assert.match(feedCard, /<SourceLink url=\{item\.event\.source_url\}/);
+  assert.match(feedCard, /<FeedbackActions itemId=\{item\.id\} feedback=\{feedback\} onStateChange=\{setFeedback\} compact \/>/);
+
+  const itemPage = read("intelligence/pages/ItemPage.tsx");
+  assert.match(itemPage, /<SourceLink url=\{event\.source_url\} name=\{event\.source_name\} missingText="无可用原文链接，仅能核对图谱记录" \/>/);
+  assert.match(itemPage, /<FeedbackActions itemId=\{itemId\} feedback=\{item\.feedback\}/);
+  assert.doesNotMatch(itemPage, /function EventLink|<a href=\{url\}/);
+
+  const companyPage = read("intelligence/pages/CompanyPage.tsx");
+  assert.match(companyPage, /<SourceLink url=\{event\.source_url\} name=\{event\.source_name\} missingText="无可用原文链接，仅能核对图谱记录" \/>/);
+  assert.doesNotMatch(companyPage, /<a href=\{event\.source_url\}/);
+
+  const digest = read("intelligence/components/TodayDigestCard.tsx");
+  // 外层非交互容器 + 内层按钮 + 锚点为按钮的兄弟节点（不在 <button> 内嵌 <a>）
+  assert.match(digest, /<div\s+className=\{`w-full text-left rounded-lg border border-gray-100 border-l-4/);
+  assert.match(digest, /<button\s+type="button"\s+onClick=\{\(\) => onOpenItem\(entry\.item_id\)\}\s+className="w-full text-left cursor-pointer"\s+data-testid="digest-entry-open"\s*>/);
+  assert.match(digest, /<\/button>\s*\{\/\* 原文锚点[\s\S]*?<div className="mt-1 text-\[11px\] text-gray-400">\s*<SourceLink url=\{entry\.source_url\} name=\{entry\.source_name\} \/>\s*<\/div>\s*<\/div>\s*\);/);
+  // 打开详情的按钮内部不得出现锚点（按钮与锚点是独立兄弟节点）
+  const openButton = digest.match(/<button\s+type="button"\s+onClick=\{\(\) => onOpenItem\(entry\.item_id\)\}[\s\S]*?<\/button>/);
+  assert.ok(openButton, "应存在打开详情的按钮");
+  assert.doesNotMatch(openButton[0], /<SourceLink|<a\b/);
+
+  // 任何页面都不得直接把 source_url 渲染成 href
+  for (const path of ["intelligence/components/FeedCard.tsx", "intelligence/pages/ItemPage.tsx", "intelligence/pages/CompanyPage.tsx", "intelligence/components/TodayDigestCard.tsx"]) {
+    assert.doesNotMatch(read(path), /href=\{[^}]*source_url/, path);
+  }
+  // 新标签页链接一律带 noopener
+  for (const path of ["intelligence/components/SourceLink.tsx", "intelligence/components/FeedCard.tsx", "intelligence/pages/ItemPage.tsx", "intelligence/pages/CompanyPage.tsx", "intelligence/components/TodayDigestCard.tsx"]) {
+    assert.doesNotMatch(read(path), /target="_blank"(?![^>]*noopener)/, path);
+  }
+});
+
+await test("关注页与批量导入：Sync 结果用 rankSyncCandidates 与短名 / 全称 / 代码展示，旧结果保留 rankEntityCandidates", () => {
+  const read = (path: string) => readFileSync(new URL(`../../web/src/${path}`, import.meta.url), "utf8");
+  const watchlist = read("intelligence/pages/WatchlistPage.tsx");
+  assert.match(watchlist, /search\?\.source === "sync"\s*\?\s*rankSyncCandidates\(search\.candidates\)\s*:\s*rankEntityCandidates\(search\?\.candidates \?\? \[\], search\?\.query \?\? ""\)/);
+  assert.match(watchlist, /candidateTitle\(candidate\)/);
+  assert.match(watchlist, /candidateFullName\(candidate\)/);
+  assert.match(watchlist, /candidateCodeLabel\(candidate\)/);
+  assert.match(watchlist, /\{listedHighlight && <Badge tone="violet">上市主体<\/Badge>\}/);
+  const batch = read("intelligence/components/BatchImportModal.tsx");
+  assert.match(batch, /candidateTitle\(ent\)/);
+  assert.match(batch, /candidateFullName\(ent\)/);
+  assert.match(batch, /candidateCodeLabel\(ent\)/);
+  assert.match(batch, /candidateTitle\(cand\)/);
+  // FeedbackActions：409 / 429 / 503 的 retryAt 决定重试提示；提交体只含 label
+  const actions = read("intelligence/components/FeedbackActions.tsx");
+  assert.match(actions, /apiError\?\.feedback\) onStateChange\?\.\(mergeStates/);
+  assert.match(actions, /retryAt: apiError\?\.retryAt \?\? null/);
+  assert.match(actions, /labelBlockedReason/);
+  assert.match(actions, /aria-live="polite"/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

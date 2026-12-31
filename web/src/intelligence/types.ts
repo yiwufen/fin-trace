@@ -22,13 +22,25 @@ export interface EntityCandidate {
   subscribable: boolean;
   /** 不能关注时的用户可读原因；可关注时省略 */
   blocked_reason?: string;
+  /** 以下为 Sync 主数据候选的可选字段（旧 local / kg 候选缺省）；name 仍为 canonical_name */
+  short_name?: string | null;
+  display_name?: string | null;
+  /** 已校验的证券代码（东财 secid，如 0.000725）；三元组不自洽时为 null */
+  secid?: string | null;
+  /** 上游 ticker，保留前导零，只作身份辨识 */
+  symbol?: string | null;
+  market?: number | null;
+  is_listed?: boolean | null;
+  match_reason?: string | null;
+  identifiers?: Record<string, string>;
 }
 
 export interface EntitySearchResponse {
   query: string;
   candidates: EntityCandidate[];
   ambiguous: boolean;
-  source: "local" | "kg";
+  /** sync：上游主数据搜索；local / kg：旧链路 */
+  source: "local" | "kg" | "sync";
   degraded: boolean;
   message: string;
 }
@@ -179,12 +191,33 @@ export interface FeedItem {
   is_unwatched: boolean;
   /** 间接关联预警三段式结构化元数据 */
   alert_meta?: IndirectAlertMeta | null;
+  /** 当前用户对这条情报 KU 的各标签反馈状态（服务端回显；没有记录为空数组，旧响应可缺省） */
+  feedback?: FeedbackPublicState[];
   paths: IntelligencePathRecord[];
   event: EventRecord;
   /** 这张卡片涉及的全部关注公司（含代表条目的公司）；只有一家时省略 */
   target_entity_names?: string[];
   /** 同一事件的其余记录；没有时省略 */
   related?: FeedRelatedItem[];
+}
+
+// ─── #72 用户反馈（KU 级、按用户隔离、幂等） ───
+
+export type FeedbackLabel = "useful" | "noise" | "wrong_attribution";
+export type FeedbackState = "sending" | "sent" | "retryable" | "rejected";
+
+/** 浏览器可见的公开投影：不含 external_id、上游反馈 ID、凭据或上游原始错误 */
+export interface FeedbackPublicState {
+  label: FeedbackLabel;
+  status: FeedbackState;
+  /** 重试最早可发起的时间（epoch ms）；sent / rejected 为 null */
+  retry_at: number | null;
+  /** 上次失败的本地错误码；成功为 null */
+  code: string | null;
+}
+
+export interface FeedbackSubmitResponse {
+  feedback: FeedbackPublicState;
 }
 
 /** 同一事件被上游收录成多条记录，或涉及多家关注公司时，卡片合并展示，其余记录放在这里 */

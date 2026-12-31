@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { DigestEntry, DigestQuoteSnapshot, DigestResult } from "../types";
 import { eventTypeLabel, formatRelative } from "../format";
+import { SourceLink } from "./SourceLink";
 import { Badge, Spinner } from "./ui";
 
 const STORAGE_KEY = "fin-trace:digest-collapsed";
@@ -83,12 +84,17 @@ function DigestEntryRow({
     ? entry.target_entity_names.join(" / ")
     : entry.target_entity_name;
 
+  // 外层为非交互容器：打开详情的按钮与原文锚点是相互独立的兄弟节点，避免 <button> 内嵌 <a>
   return (
-    <button
-      type="button"
-      onClick={() => onOpenItem(entry.item_id)}
-      className={`w-full text-left rounded-lg border border-gray-100 border-l-4 ${borderClass} bg-gray-50/60 hover:bg-gray-50 px-3 py-2.5 transition-colors cursor-pointer`}
+    <div
+      className={`w-full text-left rounded-lg border border-gray-100 border-l-4 ${borderClass} bg-gray-50/60 hover:bg-gray-50 px-3 py-2.5 transition-colors`}
     >
+      <button
+        type="button"
+        onClick={() => onOpenItem(entry.item_id)}
+        className="w-full text-left cursor-pointer"
+        data-testid="digest-entry-open"
+      >
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
         <span className="font-semibold text-gray-900">{companies}</span>
         {entry.quote && entry.quote.change_pct !== null && (
@@ -124,10 +130,14 @@ function DigestEntryRow({
             ? `${entry.event_time.slice(0, 16).replace("T", " ")}${entry.time_resolution && entry.time_resolution !== "exact" ? "（推断）" : ""}`
             : formatRelative(entry.sort_at)}
         </span>
-        {entry.source_name && <span>· {entry.source_name}</span>}
         {entry.related_count > 0 && <span>· 已合并 {entry.related_count + 1} 条报道</span>}
       </div>
-    </button>
+      </button>
+      {/* 原文锚点：与打开详情的按钮互为兄弟；只有 http/https 绝对地址才生成 href */}
+      <div className="mt-1 text-[11px] text-gray-400">
+        <SourceLink url={entry.source_url} name={entry.source_name} />
+      </div>
+    </div>
   );
 }
 

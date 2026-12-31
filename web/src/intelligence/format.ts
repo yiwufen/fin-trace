@@ -1,7 +1,7 @@
 // 展示用格式化与标签 — 不生成任何后端未提供的事实
 import type {
   DismissReason, EntityCandidate, EvidenceResponse, EventRecord, FeedCoverage, FeedItem, FeedTopic,
-  ImpactStatus, IntelligenceKind, RelationCategory, RelationRecord, RelationVerification, SignalLevel, SyncStatus, SyncStatusKind,
+  FeedbackLabel, FeedbackPublicState, ImpactStatus, IntelligenceKind, RelationCategory, RelationRecord, RelationVerification, SignalLevel, SyncStatus, SyncStatusKind,
 } from "./types";
 
 export type Tone = "green" | "blue" | "gray" | "amber" | "red" | "violet";
@@ -364,6 +364,71 @@ export function rankEntityCandidates(candidates: readonly EntityCandidate[], que
   }));
 }
 
+// ─── Sync 主数据候选（#72）：保持上游顺序与已校验字段，不再做名称启发式排序 ───
+
+/** 上游 match_reason 前六种为精确语义 */
+const SYNC_EXACT_REASONS: ReadonlySet<string> = new Set([
+  "secid_exact", "identifier_exact", "short_name_exact", "canonical_exact", "cross_lingual_exact", "alias_exact",
+]);
+/** 与服务端 validSecid 同一规则：沪深六位、港股五位 */
+const VALID_SECID = /^(?:[01]\.\d{6}|116\.\d{5})$/;
+
+/** 候选携带的 A/H 证券三元组是否自洽且通过校验（is_listed=true、secid = market.symbol） */
+export function isListedSyncCandidate(
+  candidate: Pick<EntityCandidate, "is_listed" | "secid" | "symbol" | "market">,
+): boolean {
+  if (candidate.is_listed !== true) return false;
+  const { secid, symbol, market } = candidate;
+  return typeof secid === "string" && VALID_SECID.test(secid)
+    && typeof symbol === "string" && symbol.length > 0
+    && typeof market === "number" && Number.isInteger(market)
+    && secid === `${market}.${symbol}`;
+}
+
+/** 候选标题：Sync 候选优先上游短名（如"京东方A"），其次 display_name；旧 local / kg 候选沿用档案名 */
+export function candidateTitle(candidate: Pick<EntityCandidate, "name" | "short_name" | "display_name">): string {
+  const shortName = candidate.short_name?.trim();
+  if (shortName) return shortName;
+  const display = candidate.display_name?.trim();
+  if (display) return display;
+  return candidate.name;
+}
+
+/** 标题与档案名不同时的全称，供用户核对身份；相同时返回 null */
+export function candidateFullName(candidate: Pick<EntityCandidate, "name" | "short_name" | "display_name">): string | null {
+  return candidateTitle(candidate) === candidate.name ? null : candidate.name;
+}
+
+/** 已校验证券代码与上游 ticker（只作身份辨识），如"0.000725 · 000725"；三元组无效时返回 null */
+export function candidateCodeLabel(
+  candidate: Pick<EntityCandidate, "is_listed" | "secid" | "symbol" | "market">,
+): string | null {
+  if (!isListedSyncCandidate(candidate)) return null;
+  return `${candidate.secid} · ${candidate.symbol}`;
+}
+
+/**
+ * Sync 候选排序：保持上游相对顺序，可关注项优先于不可关注项；不再按名称启发式重排。
+ * listedHighlight 仅依据 is_listed=true + 有效 A/H 三元组；is_listed=false 不显示"未上市"
+ */
+export function rankSyncCandidates(candidates: readonly EntityCandidate[]): RankedCandidate[] {
+  const rows = candidates.map((candidate, index) => ({
+    candidate,
+    index,
+    exactMatch: !!candidate.match_reason && SYNC_EXACT_REASONS.has(candidate.match_reason),
+    listedScore: isListedSyncCandidate(candidate) ? LISTED_HIGHLIGHT_MIN_SCORE : 0,
+  }));
+  const ranked = [...rows].sort((a, b) =>
+    Number(b.candidate.subscribable) - Number(a.candidate.subscribable) || a.index - b.index,
+  );
+  return ranked.map((row) => ({
+    candidate: row.candidate,
+    exactMatch: row.exactMatch,
+    listedScore: row.listedScore,
+    listedHighlight: isListedSyncCandidate(row.candidate) && row.candidate.subscribable,
+  }));
+}
+
 const RELATION_LABELS: Record<string, string> = {
   supplier: "供应商", customer: "客户", supply: "供应", supplies: "供应",
   investment: "投资", invests_in: "投资", investor: "投资方", investee: "被投资方",
@@ -508,16 +573,85 @@ export function coverageLine(coverage: FeedCoverage): string {
   return parts.join(" · ");
 }
 
-/** 参与方角色：上游用 unknown/空值表示"未标注"，不向用户展示 */
+/** 参与方角色：上游七值闭集按中文标签显示；旧 unknown 哨兵（unknown/none/null/n/a/未标注/未知/空值）不向用户展示，其他实质角色原样显示 */
+const ROLE_LABELS: Record<string, string> = {
+  actor: "主体",
+  target: "标的方",
+  counterparty: "交易对手",
+  regulator: "监管方",
+  insider: "内部相关方",
+  mentioned_only: "仅提及",
+};
+
 export function participantRoleLabel(role: string | null | undefined): string {
-  const key = (role ?? "").trim();
-  if (!key || /^(unknown|none|null|n\/a|未标注|未知)$/i.test(key)) return "";
-  return key;
+  const raw = (role ?? "").trim();
+  if (!raw) return "";
+  const key = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  if (ROLE_LABELS[key]) return ROLE_LABELS[key];
+  if (/^(unknown|none|null|n\/a|未标注|未知)$/.test(key)) return "";
+  return raw;
 }
 
 export function participantLabel(p: { mention: string; role?: string | null }): string {
   const role = participantRoleLabel(p.role);
   return role ? `${p.mention}（${role}）` : p.mention;
+}
+
+// ─── 原文链接：渲染端协议白名单（只放行 http / https 绝对地址） ───
+
+/**
+ * 只接受 http: / https: 绝对 URL（协议头忽略大小写）；拒绝 javascript: / data: / 协议相对 // / 相对路径 /
+ * 反斜杠 / 控制字符 / 带 userinfo 凭据 / 无主机 / 无法解析的畸形地址。通过后返回原字符串，供 <a href> 新标签页打开
+ */
+export function safeSourceUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || /[\s\\\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  // authority 中出现 @（含空 userinfo）一律拒绝，避免 user@host 混淆
+  if (/^https?:\/\/[^/?#]*@/i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+/** 没有可用原文链接时的统一提示 */
+export const NO_SOURCE_URL_TEXT = "无可用原文链接";
+
+// ─── #72 反馈文案 ───
+
+export const FEEDBACK_OPTIONS: readonly { label: FeedbackLabel; text: string }[] = [
+  { label: "useful", text: "有用" },
+  { label: "noise", text: "噪音" },
+  { label: "wrong_attribution", text: "归因错误" },
+];
+
+export const FEEDBACK_LABEL_TEXT: Record<FeedbackLabel, string> = {
+  useful: "有用",
+  noise: "噪音",
+  wrong_attribution: "归因错误",
+};
+
+/** 反馈状态的稳定文案（不含时间）；retryable 时由界面按 retry_at 决定是否启用重试 */
+export function feedbackStateText(state: FeedbackPublicState): string {
+  switch (state.status) {
+    case "sent":
+      return "已反馈";
+    case "sending":
+      return "发送中";
+    case "rejected":
+      return state.code === "feedback_ku_not_found" || state.code === "feedback_entity_not_found"
+        ? "记录已不在知识库中，无法反馈"
+        : "上游未接受该反馈";
+    default:
+      return "暂未送达，可重试";
+  }
 }
 
 function participantLine(item: FeedItem): string {

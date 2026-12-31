@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request as httpRequest } from "node:http";
 import { EventEmitter, once } from "node:events";
+import { pathToFileURL } from "node:url";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ChatInput, shouldSubmitEnter } from "../../web/src/components/ChatInput.tsx";
@@ -222,8 +223,16 @@ test("legacy SSE 未返回 endpoint 时 abort 仍能结算", { timeout: 3000 }, 
   assert.ok(performance.now() - start < 2000);
 });
 
-test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号", { timeout: 15000 }, async (t) => {
+// 预算放宽到 30s：本用例的实际耗时主要来自 tsx 惰性加载 src/api.js 的整张导入图（Windows 下可达 6s 以上），而非场景本身。
+test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号", { timeout: 30000 }, async (t) => {
   const cwd = process.cwd();
+  // tsx 只在首次遇到未缓存的转译时才启动 esbuild 子进程；若那发生在下面的 chdir 之后，
+  // esbuild 会以临时目录为 cwd，Windows 下 rmSync 会因目录被占用而失败（EPERM）。
+  // 先导入一个内容唯一的临时 .ts 文件，确保 esbuild 在 chdir 之前已经启动。
+  const warmupPath = join(tmpdir(), `fin-trace-49-warmup-${process.pid}-${Date.now()}.ts`);
+  writeFileSync(warmupPath, `export const warm = ${Date.now()};\n`);
+  await import(pathToFileURL(warmupPath).href);
+  rmSync(warmupPath, { force: true });
   const dir = mkdtempSync(join(tmpdir(), "fin-trace-49-"));
   process.chdir(dir);
   t.after(() => { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); });

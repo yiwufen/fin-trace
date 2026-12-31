@@ -13,7 +13,8 @@ import {
 } from "../../src/intelligence/db/repositories.js";
 import {
   classifySignal, countDistinctParticipants, HIGH_IMPACT_EVENT_TYPES, highestSignalLevel,
-  isRealtimePushAllowed, LOW_NOISE_EVENT_TYPES,
+  isPanMentionRole, isRealtimePushAllowed, isTargetRoleUnknown, isUnknownRole, LOW_NOISE_EVENT_TYPES,
+  recomputeSignalLevelForItem,
 } from "../../src/intelligence/services/signal.js";
 import {
   dismiss, getEntityEvents, getEvidence, getFeed, getSaved, getUnreadBreakdown, getUnreadCount,
@@ -64,6 +65,36 @@ await test("classifySignal: 全部 12 类高影响事件在 role=unknown 且参�
     }
     assert.equal(classifySignal({ eventType, participantCount: 5, targetRoles: [] }), "low");
   }
+});
+
+await test("classifySignal（#72）: mentioned_only 及其别名与旧 unknown 哨兵同视泛提及；5 vs 4 边界；任一实质角色（闭集或旧 MCP 自定义文字）不降级", () => {
+  const mentionAliases = ["mentioned_only", "Mentioned_Only", "MENTIONED ONLY", "mentioned", "mention", "reference", "background", "context", "提及", "仅提及", "顺带提及", "背景提及", "对比提及"];
+  for (const eventType of HIGH_IMPACT_EVENT_TYPES) {
+    for (const role of mentionAliases) {
+      assert.equal(classifySignal({ eventType, participantCount: 5, targetRoles: [role] }), "low", `${eventType} role=${role} 5参与方应为 low`);
+      assert.equal(classifySignal({ eventType, participantCount: 4, targetRoles: [role] }), "high", `${eventType} role=${role} 4参与方未达阈值应为 high`);
+      assert.equal(classifySignal({ eventType, participantCount: 50, targetRoles: [role] }), "low");
+    }
+    // 新旧混用：目标同时带 mentioned_only 与旧 unknown 哨兵 → 仍为泛提及
+    assert.equal(classifySignal({ eventType, participantCount: 5, targetRoles: ["mentioned_only", "unknown", "未标注", ""] }), "low");
+    assert.equal(classifySignal({ eventType, participantCount: 5, targetRoles: ["mentioned_only", null] }), "low");
+    // 任一实质角色 → 不降级：核心闭集与旧 MCP 自定义角色文字都算实质角色
+    for (const substantive of ["actor", "target", "counterparty", "regulator", "insider", "Target", "ACTOR", "Counter-Party", "债务人", "主体", "发行人", "被处罚方", "担保方", "合作方"]) {
+      assert.equal(classifySignal({ eventType, participantCount: 9, targetRoles: [substantive] }), "high", `${substantive} 应为实质角色`);
+      assert.equal(classifySignal({ eventType, participantCount: 9, targetRoles: [substantive, "mentioned_only", "unknown"] }), "high", `${substantive} 混用泛提及仍为 high`);
+    }
+    // 常规类型在实质角色下保持 normal（不被泛提及分支吞掉）
+    assert.equal(classifySignal({ eventType: "strategic_cooperation", participantCount: 9, targetRoles: ["target", "mentioned_only"] }), "normal");
+    assert.equal(classifySignal({ eventType: "strategic_cooperation", participantCount: 9, targetRoles: ["mentioned_only"] }), "low");
+  }
+  // mentioned_only 不是"未知"：isUnknownRole 哨兵集合不扩张，但 isPanMentionRole 覆盖两者
+  assert.equal(isUnknownRole("mentioned_only"), false);
+  assert.equal(isPanMentionRole("mentioned_only"), true);
+  assert.equal(isPanMentionRole("unknown"), true);
+  assert.equal(isPanMentionRole("债务人"), false);
+  assert.equal(isTargetRoleUnknown(["mentioned_only", "unknown"]), true);
+  assert.equal(isTargetRoleUnknown(["mentioned_only", "actor"]), false);
+  assert.equal(isTargetRoleUnknown([]), true);
 });
 
 await test("classifySignal: 常规类型、unknown 与未识别类型分级", () => {
@@ -471,6 +502,85 @@ await test("单条标已读/标未读（含基线前历史条目）、忽略/撤
   db.close();
 });
 
+// ─── 3b. #72 mentioned_only 目标的条目分级、默认隐藏与证据页角色 ───
+
+await test("#72 mentioned_only 目标：直连与间接条目均按泛提及降为 low 并默认隐藏；同事件核心角色主体仍为 high；证据页保留参与方角色", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const userId = "u_mention";
+  const mentioned = ensureEntity(db, { kg_entity_id: "kg_m_target", canonical_name: "被顺带提及公司" }, now);
+  const core = ensureEntity(db, { kg_entity_id: "kg_m_core", canonical_name: "核心主体公司" }, now);
+  const actor = ensureEntity(db, { kg_entity_id: "kg_m_actor", canonical_name: "出事方公司" }, now);
+  insertWatch(db, userId, mentioned.id, { notify_direct: true, notify_indirect: true }, now);
+  insertWatch(db, userId, core.id, { notify_direct: true, notify_indirect: true }, now);
+  upsertEvent(db, {
+    ku_id: "ku_m_1", event_type: "debt_default", summary: "某盘点：十家公司债务情况", description: "盘点",
+    event_time: "2026-12-29T00:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  // 目标 A 为 mentioned_only、目标 B 为 target（核心角色）、出事方为 actor，再加 3 个 unknown 陪跑 → 独立参与方 6 个
+  upsertEventParticipant(db, "ku_m_1", { mention: "被顺带提及公司", entity_id: mentioned.id, role: "mentioned_only", resolved: true });
+  upsertEventParticipant(db, "ku_m_1", { mention: "核心主体公司", entity_id: core.id, role: "target", resolved: true });
+  upsertEventParticipant(db, "ku_m_1", { mention: "出事方公司", entity_id: actor.id, role: "actor", resolved: true });
+  for (let i = 1; i <= 3; i += 1) upsertEventParticipant(db, "ku_m_1", { mention: `陪跑${i}`, role: "unknown" });
+
+  const directMentioned = upsertIntelligenceItem(db, { target_entity_id: mentioned.id, event_id: "ku_m_1", kind: "direct", title: "t", summary: "s", relevance_reason: "r" }, now);
+  const directCore = upsertIntelligenceItem(db, { target_entity_id: core.id, event_id: "ku_m_1", kind: "direct", title: "t", summary: "s", relevance_reason: "r" }, now);
+  assert.equal(getItemRow(db, directMentioned.id)?.signal_level, "low", "mentioned_only 目标 + >=5 参与方 → low");
+  assert.equal(getItemRow(db, directCore.id)?.signal_level, "high", "同事件核心角色主体不降级");
+
+  // 间接条目：关联方（actor）出事 → 按关联方角色分级，仍为 high
+  const relationId = upsertRelation(db, { from_id: actor.id, to_id: mentioned.id, type: "supplier", verification_status: "explicit" } as never, now);
+  const indirect = upsertIntelligenceItem(db, {
+    target_entity_id: mentioned.id, event_id: "ku_m_1", kind: "indirect", title: "i", summary: "s", relevance_reason: "r", actor_entity_id: actor.id,
+  }, now);
+  attachPath(db, indirect.id, relationId, 0);
+  assert.equal(getItemRow(db, indirect.id)?.signal_level, "high", "间接条目按关联方角色（actor）分级");
+
+  // 默认隐藏 low：核心主体的 1 条 high 仍呈现；同事件已有 high / direct 条目，按既有规则不重复计入 hidden_low_count，间接条目被 direct 压制
+  const def = getFeed(db, userId, DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in def);
+  assert.deepEqual(def.response.items.map((x) => x.id), [directCore.id]);
+  assert.equal(def.response.hidden_low_count, 0, "同事件一高一低不重复计入隐藏弱提及");
+  assert.ok(!def.response.items.some((x) => x.id === directMentioned.id));
+  assert.ok(!def.response.items.some((x) => x.id === indirect.id));
+  const expanded = getFeed(db, userId, DEFAULT_INTELLIGENCE_CONFIG, { kind: null, hideLow: false, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in expanded);
+  // 展开后同一事件仍是一张卡：卡片等级取组内最高（high），low 条目本身在库中保持 low
+  assert.equal(expanded.response.items.length, 1);
+  assert.equal(expanded.response.items[0]?.signal_level, "high");
+  assert.equal(getItemRow(db, directMentioned.id)?.signal_level, "low");
+
+  // 纯泛提及事件（只有 mentioned_only 目标 + 4 个 unknown = 5 个参与方）→ low 且计入 hidden_low_count
+  upsertEvent(db, {
+    ku_id: "ku_m_2", event_type: "debt_default", summary: "行业债务盘点", description: "盘点",
+    event_time: "2026-12-28T00:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now);
+  upsertEventParticipant(db, "ku_m_2", { mention: "被顺带提及公司", entity_id: mentioned.id, role: "mentioned_only", resolved: true });
+  for (let i = 1; i <= 4; i += 1) upsertEventParticipant(db, "ku_m_2", { mention: `盘点${i}`, role: "unknown" });
+  const pureLow = upsertIntelligenceItem(db, { target_entity_id: mentioned.id, event_id: "ku_m_2", kind: "direct", title: "t2", summary: "s2", relevance_reason: "r" }, now);
+  assert.equal(getItemRow(db, pureLow.id)?.signal_level, "low");
+  const def2 = getFeed(db, userId, DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  assert.ok("response" in def2);
+  assert.equal(def2.response.hidden_low_count, 1);
+  assert.ok(!def2.response.items.some((x) => x.id === pureLow.id));
+  // 4 个参与方（去掉一个 unknown）未达阈值 → 恢复 high
+  db.run("DELETE FROM event_entities WHERE ku_id = ? AND mention = ?", "ku_m_2", "盘点4");
+  assert.equal(recomputeSignalLevelForItem(db, pureLow.id), "high");
+
+  // 证据页参与方保留上游角色文字（mentioned_only 原样返回，由前端映射为"仅提及"）
+  const evidence = getEvidence(db, userId, directMentioned.id, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in evidence);
+  const roles = evidence.evidence.event.participants.map((p) => `${p.mention}:${p.role ?? ""}`);
+  assert.ok(roles.includes("被顺带提及公司:mentioned_only"));
+  assert.ok(roles.includes("出事方公司:actor"));
+  assert.deepEqual(evidence.evidence.item.feedback, [], "未提交反馈时回显空数组");
+  // 同一主体多个角色去重后只保留首个位置（展示折叠）
+  upsertEventParticipant(db, "ku_m_1", { mention: "出事方公司（重复）", entity_id: actor.id, role: "mentioned_only", resolved: true });
+  const collapsed = getEvidence(db, userId, directMentioned.id, DEFAULT_INTELLIGENCE_CONFIG);
+  assert.ok("evidence" in collapsed);
+  assert.equal(collapsed.evidence.event.participants.filter((p) => p.mention.includes("出事方公司")).length, 1, "同一实体重复参与方折叠为一条");
+  db.close();
+});
+
 // ─── 4. 公司档案事件游标分页与类型/主题筛选 ───
 
 await test("getEntityEvents: 35 条事件突破 30 条上限、同事件双角色去重、类型与主题筛选", async () => {
@@ -596,6 +706,17 @@ await test("HTTP 路由: /feed 参数校验、DELETE /read、POST/DELETE /dismis
   assert.equal((await call("GET", "/api/account/feed?hide_low=maybe")).status, 400);
   assert.equal((await call("GET", `/api/account/feed?q=${"a".repeat(101)}`)).status, 400);
   assert.equal((await call("GET", "/api/account/feed?cursor=broken")).status, 400);
+
+  // #72 搜索：过长（> 100 码点）/ 过短查询返回 400 与明确错误码，不发请求
+  const tooLong = await call("GET", `/api/account/entities/search?q=${encodeURIComponent("a".repeat(101))}`);
+  assert.equal(tooLong.status, 400);
+  assert.equal(tooLong.json.code, "query_too_long");
+  const tooShort = await call("GET", "/api/account/entities/search?q=%20%E5%AE%81%20");
+  assert.equal(tooShort.status, 400);
+  assert.equal(tooShort.json.code, "query_too_short");
+  // 恰好 100 码点通过校验（无 Sync / 无图谱 → 空结果 200）
+  const boundary = await call("GET", `/api/account/entities/search?q=${encodeURIComponent("a".repeat(100))}`);
+  assert.equal(boundary.status, 200);
 
   const unread0 = await call("GET", "/api/account/feed/unread-count");
   assert.equal(unread0.status, 200);

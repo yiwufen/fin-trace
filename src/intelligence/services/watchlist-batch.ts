@@ -1,14 +1,16 @@
 // 批量粘贴导入自选股服务 — 输入解析、并发限流（4）实体解析预览与部分成功批量关注
+// Sprint 4A：名称与代码走同一个 searchEntities（Sync 主数据优先）；旧"股票代码 → 行情名称 → KG"逻辑只在 Sync 不可用的 legacy 分支生效
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import type { IntelligenceConfig } from "../config.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
 import {
-  countWatches, findEntitiesByMarketCode, getEntityAliases, listWatches,
+  countWatches, findEntitiesByMarketCode, getEntityAliases, isValidMarketSecid, listWatches,
 } from "../db/repositories.js";
 import {
-  isOrganizationType, nameKey, searchEntities, type EntitySearchContext,
+  isOrganizationType, nameKey, searchEntities, type EntitySearchContext, type EntitySearchResult, type SyncSearchClientLike,
 } from "../kg/entity-resolver.js";
+import { SYNC_ENTITY_SEARCH_EXACT_REASONS } from "../kg/sync-client.js";
 import type {
   BatchAddFailure, BatchAddResponse, BatchResolveItem, BatchResolveResponse,
   EntityCandidate, EntityRecord, WatchlistEntry,
@@ -20,15 +22,21 @@ export const BATCH_MAX_TEXT_BYTES = 10 * 1024;
 export const BATCH_RESOLVE_CONCURRENCY = 4;
 
 const ENGLISH_COMPANY_SUFFIX = /\b(?:ltd|inc|corp|co|llc|plc|group|holdings|limited)\.?(?=\s|$)/i;
-// 列表序号前缀：1. / 01. （点后须有空白，避免误伤 600519.SH）、1、 / 1) / 1） / - / •
+// 列表序号前缀：1. / 01. （点后须有空白，避免误伤 600519.SH 与东财 secid 0.000725）、1、 / 1) / 1） / - / •
 const LEADING_LIST_PREFIX = /^\s*(?:\d{1,3}\s*[、)）]\s*|\d{1,3}\.\s+|[-•*·]\s*)/;
 
-// 股票代码格式：600519 / 600519.SH / SH600519 / 000001.SZ / SZ000001 / 00700 / 00700.HK / HK00700
+// 股票代码格式：600519 / 600519.SH / SH600519 / 000001.SZ / SZ000001 / 00700 / 00700.HK / HK00700 / 显式 BJ 格式
 const STOCK_CODE_PATTERN = /^(?:(SH|SZ|BJ|HK)[.\s-]?(\d{5,6})|(\d{5,6})(?:[.\s-]?(SH|SZ|BJ|HK))?)$/i;
+// 东财 secid 格式：0.000725（深）/ 1.600519（沪）/ 116.00710（港）
+const EASTMONEY_SECID_PATTERN = /^(0|1|116)\.(\d{5,6})$/;
 
 export interface ParsedBatchToken {
   raw: string;
   normalizedCode: string | null;
+  /** 显式交易所（含东财 secid 前缀推断出的市场）；裸代码为 null */
+  exchange: "SH" | "SZ" | "HK" | "BJ" | null;
+  /** 由显式交易所或东财格式推出的完整 secid（保留前导零）；裸代码与显式 BJ 格式为 null */
+  secid: string | null;
 }
 
 export interface ParseBatchResult {
@@ -38,17 +46,33 @@ export interface ParseBatchResult {
   invalid_inputs: string[];
 }
 
+/** 解析单条股票代码为归一数字串（兼容旧调用）；非代码格式返回 null */
 export function extractStockCode(raw: string): string | null {
-  const normalized = raw.normalize("NFKC").trim();
+  return extractStockIdentity(raw)?.code ?? null;
+}
+
+/** 解析代码身份：数字串、显式交易所与完整东财 secid（SH→1.xxxxxx / SZ→0.xxxxxx / HK→116.xxxxx；BJ 仍走旧链路，不生成 secid） */
+export function extractStockIdentity(raw: string): { code: string; exchange: ParsedBatchToken["exchange"]; secid: string | null } | null {
+  const normalized = raw.normalize("NFKC").trim().toUpperCase();
+  const eastmoney = normalized.match(EASTMONEY_SECID_PATTERN);
+  if (eastmoney) {
+    const digits = eastmoney[2];
+    const market = eastmoney[1];
+    if (market === "116" ? digits.length !== 5 : digits.length !== 6) return null;
+    return { code: digits, exchange: market === "116" ? "HK" : market === "1" ? "SH" : "SZ", secid: `${market}.${digits}` };
+  }
   const match = normalized.match(STOCK_CODE_PATTERN);
   if (!match) return null;
   const digits = match[2] ?? match[3];
   if (!digits) return null;
-  const market = (match[1] ?? match[4] ?? "").toUpperCase();
+  let market = (match[1] ?? match[4] ?? "").toUpperCase();
   if (market === "HK" && digits.length !== 5) return null;
   if ((market === "SH" || market === "SZ" || market === "BJ") && digits.length !== 6) return null;
   if (!market && digits.length !== 5 && digits.length !== 6) return null;
-  return digits;
+  // 5 位裸代码按港股、6 位裸代码无法区分沪深：都保留原始数字交给 Sync 按 symbol 严格匹配
+  const exchange = (market || null) as ParsedBatchToken["exchange"];
+  const secid = exchange === "SH" ? `1.${digits}` : exchange === "SZ" ? `0.${digits}` : exchange === "HK" ? `116.${digits}` : null;
+  return { code: digits, exchange, secid };
 }
 
 /** 解析用户粘贴的自选股清单：支持换行、中英文逗号、顿号、分号、Tab、空格与序号前缀 */
@@ -80,7 +104,8 @@ export function parseBatchWatchInput(rawText: string): ParseBatchResult {
   let duplicateCount = 0;
 
   for (const token of rawTokens) {
-    const code = extractStockCode(token);
+    const identity = extractStockIdentity(token);
+    const code = identity?.code ?? null;
     if (!code && (token.length < 2 || token.length > 80)) {
       invalidInputs.push(token);
       continue;
@@ -95,7 +120,7 @@ export function parseBatchWatchInput(rawText: string): ParseBatchResult {
       continue;
     }
     seen.add(dedupKey);
-    valid.push({ raw: token, normalizedCode: code });
+    valid.push({ raw: token, normalizedCode: code, exchange: identity?.exchange ?? null, secid: identity?.secid ?? null });
   }
 
   const truncatedCount = Math.max(0, valid.length - BATCH_MAX_ITEMS);
@@ -118,6 +143,8 @@ export interface BatchResolveDeps {
   gateway: KgGatewayLike | null;
   config: IntelligenceConfig;
   market?: MarketSearchLike | null;
+  /** Sync 主数据搜索客户端；缺省或未配置时代码走旧"行情名称 → KG"链路 */
+  syncClient?: SyncSearchClientLike | null;
   now?: () => number;
   concurrency?: number;
 }
@@ -140,10 +167,99 @@ function entityToCandidate(db: IntelligenceDatabase, entity: EntityRecord): Enti
 function isExactCandidate(c: EntityCandidate, query: string): boolean {
   const key = nameKey(query);
   if (!key) return false;
-  return nameKey(c.name) === key || c.aliases.some((a) => nameKey(a) === key);
+  return nameKey(c.name) === key || (!!c.short_name && nameKey(c.short_name) === key) || c.aliases.some((a) => nameKey(a) === key);
 }
 
-async function resolveOneToken(
+function syncSearchUsable(searchCtx: EntitySearchContext, now: number): boolean {
+  const client = searchCtx.syncClient;
+  return !!client && typeof client.searchEntities === "function"
+    && (typeof client.isConfigured !== "function" || client.isConfigured())
+    && (typeof client.isEntitySearchAvailable !== "function" || client.isEntitySearchAvailable(now));
+}
+
+/** 以 Sync 结果解析股票代码：只在唯一候选的有效 secid 与显式完整码一致（或裸码与有效 symbol 一致）且 reason 为 secid_exact / identifier_exact 时自动命中 */
+function resolveSyncCode(token: ParsedBatchToken, result: EntitySearchResult, watchedIds: Set<string>): BatchResolveItem {
+  const base = { raw: token.raw, normalized_code: token.normalizedCode };
+  const subscribable = result.candidates.filter((c) => c.subscribable);
+  const asHit = (hit: EntityCandidate): BatchResolveItem => ({
+    ...base, status: watchedIds.has(hit.id) ? "already_watched" : "matched", matched_entity: hit,
+  });
+  if (subscribable.length === 0) {
+    const blocked = result.candidates.find((c) => !c.subscribable);
+    return { ...base, status: "not_found", reason: blocked?.blocked_reason ?? "未找到该代码对应的公司" };
+  }
+  // 有效候选：secid 通过校验且与 market / symbol 自洽
+  const valid = subscribable.filter((c) => isValidMarketSecid(c.secid) && c.market !== null && c.market !== undefined
+    && c.symbol !== null && c.symbol !== undefined && c.secid === `${c.market}.${c.symbol}`);
+  const strictReason = (c: EntityCandidate): boolean => c.match_reason === "secid_exact" || c.match_reason === "identifier_exact";
+  const strict = valid.filter((c) => strictReason(c) && (token.secid ? c.secid === token.secid : c.symbol === token.normalizedCode));
+  if (strict.length === 1) return asHit(strict[0]);
+  if (valid.length > 1) {
+    return { ...base, status: "ambiguous", candidates: valid.slice(0, 5), reason: "代码命中多个主体，请手动确认" };
+  }
+  // 无严格命中：允许手选近似候选，不自动代选
+  return { ...base, status: "ambiguous", candidates: subscribable.slice(0, 5), reason: "未找到严格匹配该代码的上市主体，请手动确认" };
+}
+
+/** 以 Sync 结果解析名称：只自动命中唯一精确且无歧义的可关注主体（精确 = 上游精确 match_reason 或名称 / 短名 / 别名完全一致），其余给手选 */
+function resolveSyncName(token: ParsedBatchToken, result: EntitySearchResult, watchedIds: Set<string>): BatchResolveItem {
+  const base = { raw: token.raw, normalized_code: token.normalizedCode };
+  const subscribable = result.candidates.filter((c) => c.subscribable);
+  if (subscribable.length === 0) {
+    const blocked = result.candidates.find((c) => !c.subscribable);
+    return { ...base, status: "not_found", reason: blocked?.blocked_reason ?? "未找到可关注的公司或机构" };
+  }
+  const exactMatches = subscribable.filter((c) =>
+    (!!c.match_reason && SYNC_ENTITY_SEARCH_EXACT_REASONS.has(c.match_reason)) || isExactCandidate(c, token.raw));
+  if (exactMatches.length === 1 && !result.ambiguous) {
+    return { ...base, status: watchedIds.has(exactMatches[0].id) ? "already_watched" : "matched", matched_entity: exactMatches[0] };
+  }
+  return {
+    ...base,
+    status: "ambiguous",
+    candidates: subscribable.slice(0, 5),
+    reason: exactMatches.length >= 2 || result.ambiguous
+      ? "存在多个同名公司，请选择具体主体"
+      : exactMatches.length === 0 ? "未找到完全同名的公司，请从相近候选中手动确认" : "存在多个相近候选，请手动确认",
+  };
+}
+
+/** 旧链路名称结果的分类（与 #69 行为一致）：唯一精确 → 唯一可订阅 → 歧义手选 → 未找到 */
+function classifyLegacyNameResult(
+  token: ParsedBatchToken, result: EntitySearchResult, queryForKg: string, watchedIds: Set<string>,
+): BatchResolveItem {
+  const base = { raw: token.raw, normalized_code: token.normalizedCode };
+  const subscribable = result.candidates.filter((c) => c.subscribable);
+  if (subscribable.length === 0) {
+    const blocked = result.candidates.find((c) => !c.subscribable);
+    return {
+      ...base,
+      status: "not_found",
+      reason: blocked?.blocked_reason ?? (result.degraded ? "图谱搜索暂时不可用" : "未找到可关注的公司或机构"),
+    };
+  }
+
+  const exactMatches = subscribable.filter((c) => isExactCandidate(c, queryForKg) || isExactCandidate(c, token.raw));
+  if (exactMatches.length === 1) {
+    const hit = exactMatches[0];
+    return { ...base, status: watchedIds.has(hit.id) ? "already_watched" : "matched", matched_entity: hit };
+  }
+
+  if (subscribable.length === 1 && !result.ambiguous) {
+    const hit = subscribable[0];
+    return { ...base, status: watchedIds.has(hit.id) ? "already_watched" : "matched", matched_entity: hit };
+  }
+
+  return {
+    ...base,
+    status: "ambiguous",
+    candidates: subscribable.slice(0, 5),
+    reason: exactMatches.length >= 2 ? "存在多个同名公司，请选择具体主体" : "存在多个相近候选，请手动确认",
+  };
+}
+
+/** legacy 分支：A/H 股代码先查本地 market_symbol/market_secid，未命中时经行情搜索换取股票简称再查 KG */
+async function legacyResolveOneToken(
   token: ParsedBatchToken,
   searchCtx: EntitySearchContext,
   watchedIds: Set<string>,
@@ -188,47 +304,31 @@ async function resolveOneToken(
     }
   }
 
-  // 2. 通过实体搜索解析
-  const result = await searchEntities(searchCtx, queryForKg, now);
-  const subscribable = result.candidates.filter((c) => c.subscribable);
-  if (subscribable.length === 0) {
-    const blocked = result.candidates.find((c) => !c.subscribable);
-    return {
-      raw: token.raw,
-      normalized_code: token.normalizedCode,
-      status: "not_found",
-      reason: blocked?.blocked_reason ?? (result.degraded ? "图谱搜索暂时不可用" : "未找到可关注的公司或机构"),
-    };
-  }
+  // 2. 通过实体搜索解析（显式 BJ 代码上游不覆盖，强制走旧链路，不探测 Sync）
+  const result = await searchEntities(searchCtx, queryForKg, now, { legacyOnly: token.exchange === "BJ" });
+  return classifyLegacyNameResult(token, result, queryForKg, watchedIds);
+}
 
-  const exactMatches = subscribable.filter((c) => isExactCandidate(c, queryForKg) || isExactCandidate(c, token.raw));
-  if (exactMatches.length === 1) {
-    const hit = exactMatches[0];
-    return {
-      raw: token.raw,
-      normalized_code: token.normalizedCode,
-      status: watchedIds.has(hit.id) ? "already_watched" : "matched",
-      matched_entity: hit,
-    };
+async function resolveOneToken(
+  token: ParsedBatchToken,
+  searchCtx: EntitySearchContext,
+  watchedIds: Set<string>,
+  market: MarketSearchLike | null | undefined,
+  now: number,
+): Promise<BatchResolveItem> {
+  // 名称词条：同一个 searchEntities；Sync 结果按主数据规则，回落旧链时按旧分类
+  if (!token.normalizedCode) {
+    const result = await searchEntities(searchCtx, token.raw, now);
+    return result.source === "sync" ? resolveSyncName(token, result, watchedIds) : classifyLegacyNameResult(token, result, token.raw, watchedIds);
   }
-
-  if (subscribable.length === 1 && !result.ambiguous) {
-    const hit = subscribable[0];
-    return {
-      raw: token.raw,
-      normalized_code: token.normalizedCode,
-      status: watchedIds.has(hit.id) ? "already_watched" : "matched",
-      matched_entity: hit,
-    };
+  // 显式 BJ 格式仍走旧链路（上游不覆盖北交所）
+  if (token.exchange === "BJ" || !syncSearchUsable(searchCtx, now)) {
+    return legacyResolveOneToken(token, searchCtx, watchedIds, market, now);
   }
-
-  return {
-    raw: token.raw,
-    normalized_code: token.normalizedCode,
-    status: "ambiguous",
-    candidates: subscribable.slice(0, 5),
-    reason: exactMatches.length >= 2 ? "存在多个同名公司，请选择具体主体" : "存在多个相近候选，请手动确认",
-  };
+  // 有交易所的代码先按交易所生成完整 secid（保留前导零），裸代码传原始数字
+  const result = await searchEntities(searchCtx, token.secid ?? token.normalizedCode, now);
+  if (result.source === "sync") return resolveSyncCode(token, result, watchedIds);
+  return legacyResolveOneToken(token, searchCtx, watchedIds, market, now);
 }
 
 /** 固定并发上限（4）批量解析自选股文本 */
@@ -250,6 +350,7 @@ export async function resolveBatchWatchlist(
     maxCandidates: deps.config.search.max_candidates,
     minQueryLength: deps.config.search.min_query_length,
     cacheTtlMs: deps.config.search.cache_ttl_ms,
+    syncClient: deps.syncClient ?? null,
   };
 
   const concurrency = Math.max(1, Math.min(deps.concurrency ?? BATCH_RESOLVE_CONCURRENCY, 8));

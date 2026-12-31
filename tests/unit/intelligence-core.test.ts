@@ -8,12 +8,16 @@ import type { EntityRecord } from "../../src/intelligence/types.js";
 import {
   ensureEntity, getEntity, getEntityAliases, listWatches, upsertEvent, upsertEventParticipant,
   upsertIntelligenceItem, lowerWatchBaselinesToSyncStart, upsertSyncState, getSyncState,
-  listEventsForEntity,
+  listEventsForEntity, applySyncMasterData,
 } from "../../src/intelligence/db/repositories.js";
-import { addWatch, listWatchlist, pickDisplayName, removeWatch } from "../../src/intelligence/services/watchlist.js";
+import { addWatch, displayNameForNewWatch, listWatchlist, pickDisplayName, removeWatch } from "../../src/intelligence/services/watchlist.js";
 import { getFeed, getUnreadCount, markAllRead, markRead, setSaved, getSaved, getEvidence, reasonForUser } from "../../src/intelligence/services/feed.js";
 import { DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
-import { clearEntitySearchCache, searchEntities } from "../../src/intelligence/kg/entity-resolver.js";
+import { clearEntitySearchCache, isOrganizationType, normalizeSearchQuery, searchEntities } from "../../src/intelligence/kg/entity-resolver.js";
+import {
+  SyncClientError, type SyncEntitySearchClientLike, type SyncEntitySearchParams, type SyncEntitySearchResponse,
+  type SyncEntitySearchItem,
+} from "../../src/intelligence/kg/sync-client.js";
 import type { KgGatewayLike, KgCallOutcome } from "../../src/intelligence/kg/gateway.js";
 import type { McpToolName, ToolResult } from "../../src/agent/state.js";
 import type { ToolInput } from "../../src/agent/tools.js";
@@ -52,17 +56,26 @@ const db = await openIntelligenceDatabase(":memory:");
 const now = Date.UTC(2026, 11, 24, 8, 0, 0);
 const iso = new Date(now).toISOString();
 
-await test("迁移版本与表结构", () => {
+await test("迁移版本与表结构（V14：主数据列 / 参与方快照列 / 反馈表）", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 13);
+  assert.equal(row?.user_version, 14);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
-  for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at"]) {
+  for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at", "participant_snapshot_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
   }
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
-  for (const table of ["entities", "entity_aliases", "watchlists", "sync_jobs", "sync_states", "sync_cursors", "events", "event_entities", "intelligence_items", "relations", "relation_evidence", "intelligence_paths", "user_item_states", "user_relation_watches", "user_notification_settings", "notification_deliveries", "digest_cursors"]) {
+  for (const table of ["entities", "entity_aliases", "watchlists", "sync_jobs", "sync_states", "sync_cursors", "events", "event_entities", "intelligence_items", "relations", "relation_evidence", "intelligence_paths", "user_item_states", "user_relation_watches", "user_notification_settings", "notification_deliveries", "digest_cursors", "user_item_feedback", "feedback_attempts"]) {
     assert.ok(tables.includes(table), `缺少表 ${table}`);
   }
+  const entityCols = db.all<{ name: string }>("PRAGMA table_info(entities)").map((c) => c.name);
+  for (const col of ["master_short_name", "master_search_order", "master_no_market"]) {
+    assert.ok(entityCols.includes(col), `entities 应含列 ${col}`);
+  }
+  const feedbackCols = db.all<{ name: string }>("PRAGMA table_info(user_item_feedback)").map((c) => c.name);
+  for (const col of ["user_id", "ku_id", "label", "external_id", "payload", "state", "upstream_feedback_id", "last_code", "created_at", "updated_at", "next_attempt_at", "lease_token", "lease_until"]) {
+    assert.ok(feedbackCols.includes(col), `user_item_feedback 应含列 ${col}`);
+  }
+  // 存量实体新列默认值在下方 V13 → V14 升级用例中验证（此处数据库尚无实体）
   const cols = db.all<{ name: string }>("PRAGMA table_info(relations)").map((c) => c.name);
   assert.ok(cols.includes("last_sync_at"), "relations 应含 last_sync_at");
   const watchCols = db.all<{ name: string }>("PRAGMA table_info(watchlists)").map((c) => c.name);
@@ -75,6 +88,54 @@ await test("迁移版本与表结构", () => {
   for (const col of ["dismissed_at", "dismiss_reason", "manual_unread"]) {
     assert.ok(stateCols.includes(col), `user_item_states 应含列 ${col}`);
   }
+});
+
+await test("V13 → V14 升级：存量库按新角色口径回填 signal，重复执行迁移幂等", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { IntelligenceDatabase } = await import("../../src/intelligence/db/database.js");
+  const { MIGRATIONS, runMigrations } = await import("../../src/intelligence/db/migrations.js");
+  const raw = new IntelligenceDatabase(new DatabaseSync(":memory:"));
+  // 只跑到 V13（与 runMigrations 相同：先建 schema_meta，再逐版执行 sql 与 backfill），
+  // 手工写入一条按旧口径为 high 的存量记录：目标 role=mentioned_only、5 个参与方
+  raw.exec("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  for (const m of MIGRATIONS.filter((m) => m.version <= 13)) {
+    raw.transaction(() => { raw.exec(m.sql); m.backfill?.(raw); });
+  }
+  raw.exec("PRAGMA user_version=13");
+  assert.equal(raw.get<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='user_item_feedback'")?.n, 0, "V13 尚无反馈表");
+  const legacyNow = Date.UTC(2026, 11, 30);
+  const legacyEntity = ensureEntity(raw, { kg_entity_id: "kg_legacy_v13", canonical_name: "存量公司", entity_type: "Company" });
+  upsertEvent(raw, {
+    ku_id: "ku_v13_legacy", event_type: "debt_default", summary: "存量违约", description: "存量违约",
+    event_time: "2026-12-29T00:00:00Z", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, legacyNow);
+  upsertEventParticipant(raw, "ku_v13_legacy", { mention: "存量公司", entity_id: legacyEntity.id, role: "mentioned_only", resolved: true });
+  for (let i = 1; i <= 4; i += 1) upsertEventParticipant(raw, "ku_v13_legacy", { mention: `陪跑${i}`, entity_id: null, role: "unknown", resolved: false });
+  const legacyItem = upsertIntelligenceItem(raw, {
+    target_entity_id: legacyEntity.id, event_id: "ku_v13_legacy", kind: "direct",
+    title: "存量违约", summary: "存量违约", relevance_reason: "存量",
+  }, legacyNow);
+  // 模拟旧二进制（不认识 mentioned_only）写入的等级：high
+  raw.run("UPDATE intelligence_items SET signal_level = 'high' WHERE id = ?", legacyItem.id);
+  assert.equal(raw.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id = ?", legacyItem.id)?.signal_level, "high");
+  // 升级到 V14：backfillSignalLevels 把 mentioned_only 视同泛提及 → low
+  runMigrations(raw);
+  assert.equal(raw.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 14);
+  assert.equal(raw.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id = ?", legacyItem.id)?.signal_level, "low");
+  // 存量实体新列默认值：未走过 Sync 的实体 requestOrder=0、无 no_market 标记、无短名
+  const upgradedDefaults = raw.get<{ master_search_order: number; master_no_market: number; master_short_name: string | null }>(
+    "SELECT master_search_order, master_no_market, master_short_name FROM entities WHERE id = ?", legacyEntity.id,
+  );
+  assert.deepEqual(
+    { master_search_order: upgradedDefaults?.master_search_order, master_no_market: upgradedDefaults?.master_no_market, master_short_name: upgradedDefaults?.master_short_name },
+    { master_search_order: 0, master_no_market: 0, master_short_name: null },
+  );
+  assert.equal(raw.get<{ participant_snapshot_at: number | null }>("SELECT participant_snapshot_at FROM events WHERE ku_id = ?", "ku_v13_legacy")?.participant_snapshot_at, null);
+  // 重复执行幂等，且存量记录保持
+  runMigrations(raw);
+  assert.equal(raw.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id = ?", legacyItem.id)?.signal_level, "low");
+  assert.equal(raw.get<{ n: number }>("SELECT COUNT(*) AS n FROM intelligence_items")?.n, 1);
+  raw.close();
 });
 
 await test("config.example.json 的 intelligence 节与代码默认值逐键一致：照示例配置得到的就是实测过的参数", () => {
@@ -518,6 +579,266 @@ await test("搜索：没有精确匹配时给出相近提示", async () => {
   const result = await searchEntities(searchCtx(new LookupGateway([company("ent_catl", "宁德时代", ["CATL"])])), "宁德", now);
   assert.equal(result.ambiguous, false);
   assert.ok(result.message.includes("相近"), "无精确匹配应提示用户确认");
+});
+
+// ─── #72 Sync 主数据搜索：配置可用时优先 /entities/search，结果按上游 ID 与顺序返回并写主数据 ───
+
+function searchItem(overrides: Partial<SyncEntitySearchItem> & { entity_id: string; canonical_name: string }): SyncEntitySearchItem {
+  return {
+    short_name: null, display_name: "", secid: null, symbol: null, market: null, entity_type: "Company", aliases: [],
+    identifiers: {}, is_listed: false, ku_count: 1, match_reason: "canonical_exact", score: 100, ...overrides,
+  };
+}
+
+interface StubOptions {
+  configured?: boolean;
+  available?: boolean;
+  items?: SyncEntitySearchItem[] | ((params: SyncEntitySearchParams) => SyncEntitySearchItem[]);
+  error?: SyncClientError;
+}
+
+/** 只实现实体搜索能力的 Sync 桩；记录每次请求参数 */
+function syncSearchStub(options: StubOptions = {}) {
+  const stub = {
+    calls: 0,
+    params: [] as SyncEntitySearchParams[],
+    configured: options.configured ?? true,
+    available: options.available ?? true,
+    async searchEntities(params: SyncEntitySearchParams): Promise<SyncEntitySearchResponse> {
+      stub.calls += 1;
+      stub.params.push(params);
+      if (options.error) throw options.error;
+      const items = typeof options.items === "function" ? options.items(params) : (options.items ?? []);
+      return { query: params.q, items, count: items.length, total: items.length, limit: params.limit ?? null, offset: 0, has_more: false, corpus_version: 1 };
+    },
+    isConfigured: () => stub.configured,
+    isEntitySearchAvailable: () => stub.available,
+  };
+  return stub;
+}
+
+const syncCtx = (gateway: KgGatewayLike | null, syncClient: unknown) => ({
+  ...searchCtx(gateway), syncClient: syncClient as SyncEntitySearchClientLike,
+});
+
+const BOE_LISTED = searchItem({
+  entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", short_name: "京东方A", display_name: "京东方A",
+  secid: "0.000725", symbol: "000725", market: 0, is_listed: true, match_reason: "short_name_exact", aliases: ["BOE"],
+});
+
+await test("Sync 搜索：本地同名精确命中不能提前截断；按上游 ID 与顺序返回并写主数据，不调 MCP", async () => {
+  clearEntitySearchCache();
+  // 本地已有一条同名且可订阅的实体（KG ID 不同），旧链路会本地短路；Sync 可用时仍须发请求
+  const localSame = ensureEntity(db, { kg_entity_id: "kg_local_old", canonical_name: "京东方A", entity_type: "Company" });
+  const gateway = new LookupGateway([company("ent_mcp", "不应被调用", [])]);
+  const stub = syncSearchStub({
+    items: [
+      searchItem({ entity_id: "kg_person", canonical_name: "陈吉宁", entity_type: "Person", match_reason: "contains_match" }),
+      BOE_LISTED,
+      searchItem({ entity_id: "kg_org", canonical_name: "京东方基金会", entity_type: "Organization", match_reason: "prefix_match" }),
+    ],
+  });
+  const result = await searchEntities(syncCtx(gateway, stub), "京东方A", now);
+  assert.equal(stub.calls, 1);
+  assert.deepEqual({ q: stub.params[0].q, listed_only: stub.params[0].listed_only, offset: stub.params[0].offset, limit: stub.params[0].limit, entity_type: stub.params[0].entity_type },
+    { q: "京东方A", listed_only: false, offset: 0, limit: 8, entity_type: undefined });
+  assert.equal(result.source, "sync");
+  assert.equal(result.degraded, false);
+  assert.equal(result.ambiguous, false, "唯一精确候选不是歧义");
+  assert.equal(gateway.calls, 0, "Sync 命中时不调用 MCP lookup");
+  // 可关注项优先于不可关注项，其余保持上游相对顺序
+  assert.deepEqual(result.candidates.map((c) => c.name), ["京东方科技集团股份有限公司", "京东方基金会", "陈吉宁"]);
+  const boe = result.candidates[0];
+  assert.equal(boe?.kg_entity_id, "kg_boe");
+  assert.equal(boe?.short_name, "京东方A");
+  assert.equal(boe?.subscribable, true);
+  assert.equal(boe?.secid, "0.000725");
+  assert.equal(boe?.symbol, "000725");
+  assert.equal(boe?.market, 0);
+  assert.equal(boe?.is_listed, true);
+  assert.equal(boe?.match_reason, "short_name_exact");
+  assert.equal(result.candidates[2]?.subscribable, false, "人物不可关注");
+  assert.ok(result.candidates[2]?.blocked_reason);
+  // 主数据已按 KG ID 写入本地；与本地同名的旧实体不合并
+  const written = db.get<{ canonical_name: string; master_short_name: string | null; master_search_order: number; market_secid: string | null; market_name: string | null }>(
+    "SELECT canonical_name, master_short_name, master_search_order, market_secid, market_name FROM entities WHERE kg_entity_id = ?", "kg_boe",
+  );
+  assert.equal(written?.canonical_name, "京东方科技集团股份有限公司");
+  assert.equal(written?.master_short_name, "京东方A");
+  assert.ok((written?.master_search_order ?? 0) > 0);
+  assert.equal(written?.market_secid, "0.000725");
+  assert.equal(written?.market_name, "京东方A", "行情标签使用市场短名");
+  assert.ok(getEntity(db, localSame.id), "同名不同 KG ID 的本地实体保留");
+  // 别名只写真实短名 / aliases（档案名始终登记为别名行），ticker 与 display_name 不自动当作别名
+  assert.deepEqual(getEntityAliases(db, boe!.id).filter((a) => a !== boe!.name).sort(), ["BOE", "京东方A"]);
+  assert.ok(!getEntityAliases(db, boe!.id).includes("000725"), "ticker 不当作别名");
+});
+
+await test("Sync 空结果：不补本地近似项、不调 MCP；成功空结果可缓存", async () => {
+  clearEntitySearchCache();
+  ensureEntity(db, { kg_entity_id: "kg_fuzzy_local", canonical_name: "京东方科技集团", entity_type: "Company" });
+  const gateway = new LookupGateway([company("ent_mcp", "不应被调用", [])]);
+  const stub = syncSearchStub({ items: [] });
+  const result = await searchEntities(syncCtx(gateway, stub), "不存在的公司", now);
+  assert.equal(result.source, "sync");
+  assert.equal(result.candidates.length, 0, "空结果不补本地近似项");
+  assert.equal(result.degraded, false);
+  assert.ok(result.message.includes("未找到"));
+  assert.equal(gateway.calls, 0, "空结果不调用 MCP");
+  const cached = await searchEntities(syncCtx(gateway, stub), "不存在的公司", now + 1);
+  assert.equal(stub.calls, 1, "成功空结果应命中缓存");
+  assert.equal(cached.source, "sync");
+});
+
+await test("Sync 缓存按归一查询、limit 与客户端作用域区分，TTL 过期后重发；旧链缓存不覆盖 Sync 缓存", async () => {
+  clearEntitySearchCache();
+  const gateway = new LookupGateway([]);
+  const stub = syncSearchStub({ items: [BOE_LISTED] });
+  const ctx = syncCtx(gateway, stub);
+  await searchEntities(ctx, "京东方A", now);
+  // 大小写 / 空白归一后同一查询命中缓存
+  await searchEntities(ctx, "  京东方a ", now + 1);
+  assert.equal(stub.calls, 1);
+  // 不同 limit 是不同缓存键
+  await searchEntities({ ...ctx, maxCandidates: 5 }, "京东方A", now + 2);
+  assert.equal(stub.calls, 2);
+  assert.equal(stub.params[1].limit, 5);
+  // 不同客户端对象不共享缓存
+  const other = syncSearchStub({ items: [BOE_LISTED] });
+  await searchEntities(syncCtx(gateway, other), "京东方A", now + 3);
+  assert.equal(other.calls, 1);
+  // 过期后重发
+  await searchEntities(ctx, "京东方A", now + 60_001);
+  assert.equal(stub.calls, 3);
+});
+
+await test("Sync 失败分流：超时 / 5xx / 格式错误有本地候选则返回本地并 degraded:true 且不写缓存；无本地候选回落旧链路并 degraded:true", async () => {
+  clearEntitySearchCache();
+  const localHit = ensureEntity(db, { kg_entity_id: "kg_timeout_local", canonical_name: "超时候选公司", entity_type: "Company" });
+  for (const [index, error] of [
+    new SyncClientError("Sync API 网络异常: timeout", { status: 0, code: "NETWORK_ERROR", retryable: true }),
+    new SyncClientError("bad gateway", { status: 502, code: "HTTP_502", retryable: false }),
+    new SyncClientError("Sync API 搜索响应缺少 items 数组", { status: 200, code: "INVALID_RESPONSE", retryable: false }),
+    new SyncClientError("Not Found", { status: 404, code: "HTTP_404", retryable: false, isRouteMissing: true }),
+  ].entries()) {
+    const gateway = new LookupGateway([company(`ent_g_${index}`, `图谱候选${index}`, [])]);
+    const stub = syncSearchStub({ error });
+    const withLocal = await searchEntities(syncCtx(gateway, stub), "超时候选公司", now);
+    assert.equal(withLocal.degraded, true, error.code);
+    assert.equal(withLocal.source, "local");
+    assert.equal(withLocal.candidates[0]?.id, localHit.id);
+    assert.equal(gateway.calls, 0, "有本地候选时不再访问图谱");
+    // 没有本地候选 → 回落旧链路（MCP lookup），响应仍 degraded:true 并提示已切换备用搜索
+    const fallback = await searchEntities(syncCtx(gateway, stub), `图谱候选${index}`, now);
+    assert.equal(fallback.degraded, true, error.code);
+    assert.equal(fallback.source, "kg", error.code);
+    assert.equal(gateway.calls, 1, "回落旧链路只调用一次 MCP");
+    assert.ok(fallback.message.includes("主数据搜索暂不可用"));
+    assert.equal(stub.calls, 2, "失败不写缓存：同一下一次查询仍先探测 Sync");
+  }
+});
+
+await test("Sync 401 / 403 / 429：立即返回本地候选并 degraded:true，不用同一凭据补发 MCP，也不写缓存", async () => {
+  clearEntitySearchCache();
+  ensureEntity(db, { kg_entity_id: "kg_auth_local", canonical_name: "鉴权候选公司", entity_type: "Company" });
+  const gateway = new LookupGateway([company("ent_g", "图谱候选", [])]);
+  for (const status of [401, 403, 429]) {
+    const stub = syncSearchStub({ error: new SyncClientError("denied", { status, code: status === 429 ? "RATE_LIMITED" : "UNAUTHORIZED", retryable: status === 429 }) });
+    const local = await searchEntities(syncCtx(gateway, stub), "鉴权候选公司", now);
+    assert.equal(local.source, "local");
+    assert.equal(local.degraded, true);
+    assert.equal(local.candidates.length, 1);
+    // 没有本地候选时同样不访问 MCP
+    const empty = await searchEntities(syncCtx(gateway, stub), "图谱候选", now);
+    assert.equal(empty.degraded, true, String(status));
+    assert.equal(empty.source, "local");
+    assert.equal(gateway.calls, 0, "鉴权 / 限流失败不得补发同一凭据的请求");
+  }
+});
+
+await test("Sync 未配置或冷却中走旧链路：配置可用但冷却时旧链响应 degraded:true 且不写旧链缓存，冷却到期后重新探测 Sync", async () => {
+  clearEntitySearchCache();
+  ensureEntity(db, { kg_entity_id: "kg_cool_local", canonical_name: "冷却候选公司", entity_type: "Company" });
+  const gateway = new LookupGateway([]);
+  // 未配置：沿用旧 degraded 语义
+  const unconfigured = await searchEntities(syncCtx(gateway, syncSearchStub({ configured: false, items: [BOE_LISTED] })), "冷却候选公司", now);
+  assert.equal(unconfigured.source, "local");
+  assert.equal(unconfigured.degraded, false);
+  // 冷却中：旧链本地命中，但 degraded:true + 提示
+  const cooling = syncSearchStub({ available: false, items: [BOE_LISTED] });
+  const duringCooldown = await searchEntities(syncCtx(gateway, cooling), "冷却候选公司", now);
+  assert.equal(duringCooldown.source, "local");
+  assert.equal(duringCooldown.degraded, true);
+  assert.ok(duringCooldown.message.includes("主数据搜索暂不可用"));
+  assert.equal(cooling.calls, 0);
+  // 冷却结束后，同一查询应重新探测 Sync（旧链缓存未写入）
+  cooling.available = true;
+  const probed = await searchEntities(syncCtx(gateway, cooling), "冷却候选公司", now + 600_001);
+  assert.equal(cooling.calls, 1, "降级结果不得屏蔽冷却到期后的 Sync 探测");
+  assert.equal(probed.source, "sync");
+});
+
+await test("Sync 候选类型：上市机构可关注，Asset 不可关注；同一 KG ID 复用本地实体，旧回复不覆盖较新主数据", async () => {
+  clearEntitySearchCache();
+  assert.equal(isOrganizationType("Asset"), false);
+  assert.equal(isOrganizationType("Company"), true);
+  assert.equal(isOrganizationType("Organization"), true);
+  assert.equal(isOrganizationType(null), true, "上游未标注类型时不拦截");
+  const gateway = new LookupGateway([]);
+  const before = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM entities WHERE kg_entity_id = ?", "kg_boe")?.n;
+  const stub = syncSearchStub({ items: [
+    BOE_LISTED,
+    searchItem({ entity_id: "kg_asset", canonical_name: "沪深300指数", entity_type: "Asset", match_reason: "alias_exact" }),
+  ] });
+  const result = await searchEntities(syncCtx(gateway, stub), "京东方A", now);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM entities WHERE kg_entity_id = ?", "kg_boe")?.n, before, "同一 KG ID 复用本地实体");
+  assert.equal(result.candidates.find((c) => c.kg_entity_id === "kg_asset")?.subscribable, false, "Asset 不可关注");
+  // 旧回复：请求号小于已写入的 master_search_order → 跳过，不回写过时名称
+  const current = db.get<{ id: string; master_search_order: number; canonical_name: string }>("SELECT id, master_search_order, canonical_name FROM entities WHERE kg_entity_id = ?", "kg_boe")!;
+  const stale = applySyncMasterData(db, {
+    kgEntityId: "kg_boe", requestOrder: current.master_search_order, canonicalName: "过时名称", shortName: "过时", aliases: [], entity_type: "Company",
+    triple: { is_listed: true, secid: "1.600519", symbol: "600519", market: 1 },
+  }, now);
+  assert.equal(stale.skipped, true);
+  assert.equal(stale.entity.canonical_name, current.canonical_name);
+  assert.equal(stale.entity.master_short_name, "京东方A");
+  assert.equal(stale.binding?.secid, "0.000725", "旧回复不回写过时报价");
+});
+
+await test("新建关注优先用不超过 40 字的主数据短名；没有短名时沿用别名规则，已有显名不被覆盖", () => {
+  assert.equal(displayNameForNewWatch({ canonical_name: "京东方科技集团股份有限公司", master_short_name: "京东方A" }, ["BOE"], "京东方"), "京东方A");
+  assert.equal(displayNameForNewWatch({ canonical_name: "京东方科技集团股份有限公司", master_short_name: null }, ["京东方A"], "京东方A"), "京东方A");
+  assert.equal(displayNameForNewWatch({ canonical_name: "甲公司", master_short_name: null }, [], "乙公司"), null);
+  const long = "很".repeat(41);
+  assert.equal(displayNameForNewWatch({ canonical_name: "某公司", master_short_name: long }, [], undefined), null, "超过 40 字的短名不采用");
+  const entity = ensureEntity(db, { kg_entity_id: "kg_display_short", canonical_name: "京东方科技集团股份有限公司", entity_type: "Company", aliases: ["BOE"] });
+  db.run("UPDATE entities SET master_short_name = ? WHERE id = ?", "京东方A", entity.id);
+  addWatch(db, "user_short", entity.id, DEFAULT_INTELLIGENCE_CONFIG, now, "京东方A");
+  assert.equal(listWatches(db, "user_short").find((w) => w.entity_id === entity.id)?.display_name, "京东方A");
+  // 已有用户显名（如手动指定的别名）不随后续搜索被覆盖：重新搜索同一主体后 display_name 不变
+  const rowBefore = listWatches(db, "user_short").find((w) => w.entity_id === entity.id)?.display_name;
+  applySyncMasterData(db, {
+    kgEntityId: "kg_display_short", requestOrder: 9_999, canonicalName: "京东方科技集团股份有限公司", shortName: "BOE 新短名", aliases: ["BOE"], entity_type: "Company",
+    triple: { is_listed: true, secid: "0.000725", symbol: "000725", market: 0 },
+  }, now);
+  assert.equal(listWatches(db, "user_short").find((w) => w.entity_id === entity.id)?.display_name, rowBefore);
+  assert.equal(pickDisplayName("京东方科技集团股份有限公司", ["京东方A"], "京东方A"), "京东方A");
+});
+
+await test("搜索词归一：压缩空白、按 Unicode 码点计数，过长与过短分别标记；searchEntities 对过短输入直接返回提示", async () => {
+  const short = normalizeSearchQuery("  宁德   时代  ", 2);
+  assert.deepEqual({ query: short.query, codePoints: short.codePoints, tooShort: short.tooShort, tooLong: short.tooLong }, { query: "宁德 时代", codePoints: 5, tooShort: false, tooLong: false });
+  const one = normalizeSearchQuery("宁", 2);
+  assert.equal(one.tooShort, true);
+  const hundred = normalizeSearchQuery("a".repeat(100), 2);
+  assert.equal(hundred.tooLong, false);
+  assert.equal(normalizeSearchQuery("a".repeat(101), 2).tooLong, true);
+  // 代理对按码点而非 UTF-16 长度计数：100 个 emoji 不算过长
+  assert.equal(normalizeSearchQuery("😀".repeat(100), 2).tooLong, false);
+  const stub = syncSearchStub({ items: [BOE_LISTED] });
+  const result = await searchEntities(syncCtx(null, stub), "宁", now);
+  assert.equal(stub.calls, 0, "过短输入不发请求");
+  assert.equal(result.candidates.length, 0);
 });
 
 // ─── 情报流：按事件时间排序、同一事件归并、全部已读、覆盖统计 ───

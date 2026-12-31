@@ -35,16 +35,18 @@ const noopGateway: KgGatewayLike = {
   async close() {},
 };
 
-// 1. V13 迁移幂等性
-await test("V13 迁移幂等执行且表结构完整", async () => {
+// 1. 迁移幂等性（当前 user_version = 14，Sprint 4A 追加主数据列 / 参与方快照列 / 反馈表）
+await test("迁移幂等执行且表结构完整（V13 关系列与 V14 反馈表均在）", async () => {
   const db = await openIntelligenceDatabase(":memory:");
   // 重复执行 runMigrations 应完全幂等
   runMigrations(db);
   const ver = db.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-  assert.equal(ver, 13);
+  assert.equal(ver, 14);
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
   assert.ok(tables.includes("sync_cursors"));
   assert.ok(tables.includes("user_relation_watches"));
+  assert.ok(tables.includes("user_item_feedback"), "V14 应新增 user_item_feedback");
+  assert.ok(tables.includes("feedback_attempts"), "V14 应新增 feedback_attempts");
   const relCols = db.all<{ name: string }>("PRAGMA table_info(relations)").map((c) => c.name);
   for (const col of ["relation_category", "subtype", "source", "confidence", "evidence_count", "first_seen", "last_seen"]) {
     assert.ok(relCols.includes(col), `relations 缺少列 ${col}`);

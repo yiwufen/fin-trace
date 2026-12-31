@@ -6,7 +6,8 @@ import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { EntityCandidate, EntitySearchResponse, WatchlistEntry, WatchlistResponse } from "../types";
 import {
-  entityTypeLabel, formatRelative, rankEntityCandidates, resolutionPresentation, syncBadgePresentation, syncStatusLine, watchLabel,
+  candidateCodeLabel, candidateFullName, candidateTitle, entityTypeLabel, formatRelative, rankEntityCandidates,
+  rankSyncCandidates, resolutionPresentation, syncBadgePresentation, syncStatusLine, watchLabel,
 } from "../format";
 import { currentPath, useDebouncedValue, useInterval } from "../hooks";
 import { useMe, useWorkspace } from "../../workspace/context";
@@ -198,9 +199,12 @@ export function WatchlistPage(): ReactNode {
   const count = watchlist?.count ?? 0;
   const remaining = watchlist?.remaining ?? 0;
   const limitReached = !!watchlist && remaining <= 0;
-  // 候选排序：可关注优先；同名候选中上市主体（基于现有字段启发式）排前并标识
+  // 候选排序：可关注优先。Sync 主数据结果保持上游顺序、只按已校验三元组标识上市主体；
+  // 旧 local / kg 结果沿用 rankEntityCandidates 的名称启发式规则
   const ranked = useMemo(
-    () => rankEntityCandidates(search?.candidates ?? [], search?.query ?? ""),
+    () => (search?.source === "sync"
+      ? rankSyncCandidates(search.candidates)
+      : rankEntityCandidates(search?.candidates ?? [], search?.query ?? "")),
     [search],
   );
   const watchedCandidateCount = ranked.filter((row) => watchedIds.has(row.candidate.id)).length;
@@ -316,6 +320,10 @@ export function WatchlistPage(): ReactNode {
             ) : candidates.map(({ candidate, listedHighlight }) => {
               const resolution = resolutionPresentation(candidate.resolution_status);
               const watched = watchedIds.has(candidate.id);
+              // Sync 候选优先显示上游短名（如"京东方A"），下一行给出档案全称与已校验证券代码
+              const title = candidateTitle(candidate);
+              const fullName = candidateFullName(candidate);
+              const codeLabel = candidateCodeLabel(candidate);
               return (
                 <div
                   key={candidate.id}
@@ -323,12 +331,14 @@ export function WatchlistPage(): ReactNode {
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-medium text-gray-800 break-all">{candidate.name}</span>
+                      <span className="text-sm font-medium text-gray-800 break-all">{title}</span>
                       {listedHighlight && <Badge tone="violet">上市主体</Badge>}
                       {watched && <Badge tone="green">已关注</Badge>}
                       <Badge tone={resolution.tone}>{resolution.label}</Badge>
                       {candidate.entity_type && <span className="text-xs text-gray-400">{entityTypeLabel(candidate.entity_type)}</span>}
                     </div>
+                    {fullName && <p className="text-xs text-gray-600 mt-0.5 break-all">{fullName}</p>}
+                    {codeLabel && <p className="text-xs text-gray-500 mt-0.5 font-mono">{codeLabel}</p>}
                     {candidate.aliases.length > 0 && (
                       <p className="text-xs text-gray-400 mt-0.5 truncate">别名：{candidate.aliases.join("、")}</p>
                     )}

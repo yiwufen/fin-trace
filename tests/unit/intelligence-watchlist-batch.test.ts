@@ -3,13 +3,14 @@
 
 import { strict as assert } from "node:assert";
 import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
-import { ensureEntity, insertWatch } from "../../src/intelligence/db/repositories.js";
+import { ensureEntity, insertWatch, listWatches } from "../../src/intelligence/db/repositories.js";
 import { resolveIntelligenceConfig } from "../../src/intelligence/config.js";
 import {
-  commitBatchWatchlist, parseBatchWatchInput, resolveBatchWatchlist,
+  commitBatchWatchlist, extractStockCode, extractStockIdentity, parseBatchWatchInput, resolveBatchWatchlist,
 } from "../../src/intelligence/services/watchlist-batch.js";
 import { clearEntitySearchCache } from "../../src/intelligence/kg/entity-resolver.js";
 import type { KgGatewayLike } from "../../src/intelligence/kg/gateway.js";
+import type { SyncEntitySearchClientLike, SyncEntitySearchItem, SyncEntitySearchParams } from "../../src/intelligence/kg/sync-client.js";
 
 const failures: string[] = [];
 let passed = 0;
@@ -140,6 +141,196 @@ await test("commitBatchWatchlist 支持部分成功与新上限 50", async () =>
   const defaultCfg = resolveIntelligenceConfig(undefined);
   assert.equal(defaultCfg.limits.watchlist_per_user, 50);
   assert.equal(defaultCfg.limits.relations_per_entity, 15);
+  db.close();
+});
+
+// 4. #72 代码身份解析：显式交易所生成完整 secid（保留前导零），东财 secid 格式，裸代码传原始数字，BJ 不生成 secid
+await test("extractStockIdentity：SH/SZ/HK 显式格式、东财 secid 与裸代码的身份解析", () => {
+  assert.deepEqual(extractStockIdentity("600519.SH"), { code: "600519", exchange: "SH", secid: "1.600519" });
+  assert.deepEqual(extractStockIdentity("SH600519"), { code: "600519", exchange: "SH", secid: "1.600519" });
+  assert.deepEqual(extractStockIdentity("000001.SZ"), { code: "000001", exchange: "SZ", secid: "0.000001" });
+  assert.deepEqual(extractStockIdentity("00700.HK"), { code: "00700", exchange: "HK", secid: "116.00700" });
+  assert.deepEqual(extractStockIdentity("0.000725"), { code: "000725", exchange: "SZ", secid: "0.000725" });
+  assert.deepEqual(extractStockIdentity("1.600519"), { code: "600519", exchange: "SH", secid: "1.600519" });
+  assert.deepEqual(extractStockIdentity("116.00710"), { code: "00710", exchange: "HK", secid: "116.00710" });
+  // 裸代码保留原始数字，不推断交易所；前导零不丢
+  assert.deepEqual(extractStockIdentity("000725"), { code: "000725", exchange: null, secid: null });
+  assert.deepEqual(extractStockIdentity("00700"), { code: "00700", exchange: null, secid: null });
+  // BJ 显式格式仍走旧链路，不生成 secid
+  assert.deepEqual(extractStockIdentity("BJ430047"), { code: "430047", exchange: "BJ", secid: null });
+  // 非法长度与格式
+  assert.equal(extractStockIdentity("116.600519"), null, "港股须 5 位");
+  assert.equal(extractStockIdentity("0.00700"), null, "沪深须 6 位");
+  assert.equal(extractStockIdentity("2.600519"), null, "只接受 0 / 1 / 116 市场");
+  assert.equal(extractStockIdentity("贵州茅台"), null);
+  // 兼容旧调用
+  assert.equal(extractStockCode("600519.SH"), "600519");
+  assert.equal(extractStockCode("0.000725"), "000725");
+  // 序号前缀 "1." 后跟空白才剥，东财 secid 0.000725 不受影响；600519.SH 与 1.600519 同码被折叠为重复
+  const parsed = parseBatchWatchInput("1. 京东方\n0.000725 1.600519 600519.SH 116.00710 BJ430047");
+  assert.deepEqual(parsed.tokens.map((t) => [t.raw, t.normalizedCode, t.secid, t.exchange]), [
+    ["京东方", null, null, null],
+    ["0.000725", "000725", "0.000725", "SZ"],
+    ["1.600519", "600519", "1.600519", "SH"],
+    ["116.00710", "00710", "116.00710", "HK"],
+    ["BJ430047", "430047", null, "BJ"],
+  ]);
+  assert.equal(parsed.duplicate_count, 1);
+});
+
+// 5. #72 Sync 代码 / 名称解析：严格 secid / symbol 命中自动 matched，多候选手选，无严格命中不自动代选
+function syncItem(overrides: Partial<SyncEntitySearchItem> & { entity_id: string; canonical_name: string }): SyncEntitySearchItem {
+  return {
+    short_name: null, display_name: "", secid: null, symbol: null, market: null, entity_type: "Company", aliases: [],
+    identifiers: {}, is_listed: false, ku_count: 1, match_reason: "canonical_exact", score: 100, ...overrides,
+  };
+}
+
+function syncStub(respond: (q: string, params: SyncEntitySearchParams) => SyncEntitySearchItem[]) {
+  const stub = {
+    calls: [] as string[],
+    async searchEntities(params: SyncEntitySearchParams) {
+      stub.calls.push(params.q);
+      const items = respond(params.q, params);
+      return { query: params.q, items, count: items.length, total: items.length, limit: params.limit ?? null, offset: 0, has_more: false, corpus_version: 1 };
+    },
+    isConfigured: () => true,
+    isEntitySearchAvailable: () => true,
+  };
+  return stub;
+}
+
+const BOE = (reason: SyncEntitySearchItem["match_reason"], overrides: Partial<SyncEntitySearchItem> = {}) => syncItem({
+  entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", short_name: "京东方A",
+  secid: "0.000725", symbol: "000725", market: 0, is_listed: true, match_reason: reason, ...overrides,
+});
+const MOUTAI = (reason: SyncEntitySearchItem["match_reason"]) => syncItem({
+  entity_id: "kg_moutai", canonical_name: "贵州茅台酒股份有限公司", short_name: "贵州茅台",
+  secid: "1.600519", symbol: "600519", market: 1, is_listed: true, match_reason: reason,
+});
+const TENCENT = syncItem({
+  entity_id: "kg_tencent", canonical_name: "腾讯控股有限公司", short_name: "腾讯控股",
+  secid: "116.00700", symbol: "00700", market: 116, is_listed: true, match_reason: "secid_exact",
+});
+const TESLA = syncItem({
+  entity_id: "kg_tesla", canonical_name: "Tesla, Inc.", short_name: "Tesla", aliases: ["TSLA"],
+  secid: null, symbol: null, market: null, is_listed: false, match_reason: "alias_exact",
+});
+
+const CORPUS: Array<(q: string) => SyncEntitySearchItem[]> = [
+  // 显式完整码 / 东财 secid：按 secid 严格命中
+  (q) => (q === "0.000725" ? [BOE("secid_exact")] : []),
+  (q) => (q === "1.600519" ? [MOUTAI("secid_exact")] : []),
+  (q) => (q === "116.00700" ? [TENCENT] : []),
+  // 裸码：同一 symbol 对应两个有效候选时给手选，不自动代选
+  (q) => (q === "000002" ? [
+    syncItem({ entity_id: "kg_wanzi_a", canonical_name: "万科A", short_name: "万科A", secid: "0.000002", symbol: "000002", market: 0, is_listed: true, match_reason: "identifier_exact" }),
+    syncItem({ entity_id: "kg_wanzi_b", canonical_name: "万科B", short_name: "万科B", secid: "0.000002", symbol: "000002", market: 0, is_listed: true, match_reason: "identifier_exact" }),
+  ] : []),
+  // 名称：京东方 → 唯一精确；Tesla / TSLA → 唯一精确（未上市）；长城 → 两个精确同名
+  (q) => (q === "京东方" ? [BOE("short_name_exact")] : []),
+  (q) => (["Tesla", "TSLA"].includes(q) ? [TESLA] : []),
+  (q) => (q === "长城" ? [
+    syncItem({ entity_id: "kg_gw_a", canonical_name: "长城科技股份", match_reason: "alias_exact" }),
+    syncItem({ entity_id: "kg_gw_b", canonical_name: "长城汽车集团", match_reason: "alias_exact" }),
+  ] : []),
+  // 近似命中不自动代选：查询"平安银行"只返回 prefix_match 的候选
+  (q) => (q === "平安银行" ? [syncItem({ entity_id: "kg_pingan", canonical_name: "中国平安", match_reason: "prefix_match" })] : []),
+];
+
+await test("resolveBatchWatchlist（Sync）：交易所代码 / 东财 secid / 裸代码 / 名称的严格命中、多候选手选与 not_found；预览 id 与提交 id 一致", async () => {
+  clearEntitySearchCache();
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const stub = syncStub((q) => CORPUS.flatMap((rule) => rule(q)));
+  const gateway: KgGatewayLike = {
+    async call() { throw new Error("Sync 可用时代码解析不应调用 MCP"); },
+    async close() {},
+  };
+  let marketSearches = 0;
+  const market = { async search() { marketSearches += 1; return null; } };
+
+  const text = [
+    "0.000725", "600519.SH", "116.00700", "1.600519", "000002", "京东方", "Tesla", "TSLA", "长城", "平安银行", "不存在的公司",
+  ].join("\n");
+  const res = await resolveBatchWatchlist({ db, gateway, config, market, syncClient: stub as SyncEntitySearchClientLike }, "u_sync", text);
+  const byRaw = new Map(res.items.map((item) => [item.raw, item] as const));
+
+  // 东财 secid 与显式交易所代码：secid_exact 自动 matched
+  assert.equal(byRaw.get("0.000725")?.status, "matched");
+  assert.equal(byRaw.get("0.000725")?.matched_entity?.kg_entity_id, "kg_boe");
+  assert.equal(byRaw.get("0.000725")?.matched_entity?.secid, "0.000725");
+  assert.equal(byRaw.get("600519.SH")?.status, "matched", "显式 SH 格式按完整 secid 1.600519 严格命中");
+  assert.equal(byRaw.get("600519.SH")?.matched_entity?.kg_entity_id, "kg_moutai");
+  assert.equal(byRaw.get("116.00700")?.status, "matched", "港股 5 位代码按完整 secid 严格命中");
+  assert.equal(byRaw.get("116.00700")?.matched_entity?.kg_entity_id, "kg_tencent");
+  // 有交易所的代码先按交易所生成完整 secid（保留前导零）；显式格式不以原始词条查询
+  assert.ok(stub.calls.includes("1.600519") && stub.calls.includes("0.000725") && stub.calls.includes("116.00700"), stub.calls.join(","));
+  assert.ok(!stub.calls.includes("600519.SH"));
+  // 代码去重仍按归一数字：600519.SH 与 1.600519 同码，后者被折叠为重复，不再查询
+  assert.ok(!byRaw.has("1.600519"));
+  assert.equal(res.duplicate_count, 1);
+  // 裸代码传原始数字（前导零保留）；同一代码多个有效候选 → 手选，不自动代选
+  assert.ok(stub.calls.includes("000002"));
+  assert.equal(byRaw.get("000002")?.status, "ambiguous");
+  assert.equal(byRaw.get("000002")?.candidates?.length, 2);
+  assert.equal(byRaw.get("000002")?.matched_entity, undefined);
+  // 名称：唯一精确且无歧义的可关注主体自动 matched（Tesla 未上市仍可关注，三元组为 null）
+  assert.equal(byRaw.get("京东方")?.status, "matched");
+  assert.equal(byRaw.get("京东方")?.matched_entity?.short_name, "京东方A");
+  assert.equal(byRaw.get("Tesla")?.status, "matched");
+  assert.equal(byRaw.get("TSLA")?.status, "matched");
+  assert.equal(byRaw.get("TSLA")?.matched_entity?.kg_entity_id, "kg_tesla");
+  assert.equal(byRaw.get("TSLA")?.matched_entity?.subscribable, true);
+  assert.equal(byRaw.get("TSLA")?.matched_entity?.secid, null);
+  assert.equal(byRaw.get("TSLA")?.matched_entity?.is_listed, false);
+  // 多候选给手选
+  assert.equal(byRaw.get("长城")?.status, "ambiguous");
+  assert.equal(byRaw.get("长城")?.candidates?.length, 2);
+  // 无严格命中：允许手选近似候选且不自动代选
+  assert.equal(byRaw.get("平安银行")?.status, "ambiguous");
+  assert.equal(byRaw.get("平安银行")?.candidates?.[0]?.kg_entity_id, "kg_pingan");
+  assert.equal(byRaw.get("平安银行")?.matched_entity, undefined);
+  // 空结果为 not_found
+  assert.equal(byRaw.get("不存在的公司")?.status, "not_found");
+  // Sync 可用时不走旧的"代码 → 行情名称"链路，也不调用 MCP
+  assert.equal(marketSearches, 0);
+  // 预览 id 与提交 id 一致：预览返回的 matched_entity.id 可直接提交关注
+  const previewIds = res.items.filter((item) => item.status === "matched").map((item) => item.matched_entity!.id);
+  const commit = commitBatchWatchlist(db, "u_sync", config, res.items.filter((item) => item.status === "matched").map((item) => ({ entity_id: item.matched_entity!.id, query: item.raw })));
+  assert.equal(commit.ok, true);
+  assert.deepEqual(commit.added.map((entry) => entry.entity_id).sort(), [...new Set(previewIds)].sort());
+  assert.equal(commit.failed.length, 0);
+  // 关注显示名优先用主数据短名
+  assert.equal(listWatches(db, "u_sync").find((w) => w.display_name === "京东方A")?.entity_id, byRaw.get("京东方")?.matched_entity?.id);
+  db.close();
+});
+
+await test("resolveBatchWatchlist（Sync 不可用）：BJ 显式格式与冷却 / 未配置仍走旧链路，不访问 Sync", async () => {
+  clearEntitySearchCache();
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const stub = syncStub(() => [BOE("secid_exact")]);
+  const gateway: KgGatewayLike = {
+    async call(_tool, args) {
+      const q = ((args.entities as string[]) ?? [])[0] ?? "";
+      const id = `kg_legacy_${q}`;
+      return { result: { tool_name: "lookup", args, success: true, data: { entities: [{ entity_id: id, canonical_name: q, entity_type: "Company", aliases: [] }] }, total_count: 1 }, durationMs: 1 };
+    },
+    async close() {},
+  };
+  // 冷却中：所有词条走旧链路，Sync 零调用
+  const cooling = { ...stub, isEntitySearchAvailable: () => false };
+  const res = await resolveBatchWatchlist({ db, gateway, config, syncClient: cooling as SyncEntitySearchClientLike }, "u_legacy", "京东方\n600519.SH");
+  assert.equal(stub.calls.length, 0, "冷却中不访问 Sync");
+  assert.equal(res.items[0]?.status, "matched");
+  assert.ok(res.items[0]?.matched_entity?.kg_entity_id.startsWith("kg_legacy_"));
+  // Sync 可用但 BJ 显式格式仍走旧链路
+  const bj = await resolveBatchWatchlist({ db, gateway, config, syncClient: stub as SyncEntitySearchClientLike }, "u_legacy", "BJ430047\n0.000725");
+  assert.deepEqual(stub.calls, ["0.000725"], "BJ 格式不访问 Sync，东财 secid 走 Sync");
+  assert.notEqual(bj.items[0]?.status, undefined);
+  assert.equal(bj.items[1]?.status, "matched");
+  assert.equal(bj.items[1]?.matched_entity?.kg_entity_id, "kg_boe");
   db.close();
 });
 
