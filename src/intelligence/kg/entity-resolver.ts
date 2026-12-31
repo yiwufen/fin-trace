@@ -251,38 +251,39 @@ function composeDegraded(result: EntitySearchResult, degraded: { message: string
   };
 }
 
-/** Sync 请求失败分流：401/403/429 立即返回本地候选（不再用同一凭据补发）；超时 / 5xx / 格式错误有本地候选就返回本地，否则按旧链路尝试一次 */
+/** 只返回本地候选（不访问图谱）的降级结果：供调用方自行执行唯一一次旧链路有界查找 */
+function degradedLocalOnly(
+  query: string, localRank: { ranked: EntityCandidate[]; exactCount: number }, message: string,
+): EntitySearchResult {
+  return {
+    query,
+    candidates: localRank.ranked,
+    ambiguous: localRank.exactCount >= 2,
+    source: "local",
+    degraded: true,
+    message,
+  };
+}
+
+/** Sync 请求失败分流：401/403/429 立即返回本地候选（不再用同一凭据补发）；超时 / 5xx / 格式错误有本地候选就返回本地，否则按旧链路尝试一次（allowLegacy=false 时只返回本地候选） */
 function onSyncFailure(
-  ctx: EntitySearchContext, query: string, now: number, err: unknown,
+  ctx: EntitySearchContext, query: string, now: number, err: unknown, allowLegacy = true,
 ): Promise<EntitySearchResult> | EntitySearchResult {
   const local = localCandidates(ctx.db, query, ctx.maxCandidates);
   const localRank = rankByExactMatch(local, query, (c) => c.name, (c) => c.aliases);
   const status = err instanceof SyncClientError ? err.status : 0;
   if (status === 401 || status === 403 || status === 429) {
-    return {
-      query,
-      candidates: localRank.ranked,
-      ambiguous: localRank.exactCount >= 2,
-      source: "local",
-      degraded: true,
-      message: local.length > 0 ? "主数据搜索暂不可用，已显示本地目录中的候选" : DEGRADED_MESSAGE,
-    };
+    return degradedLocalOnly(query, localRank, local.length > 0 ? "主数据搜索暂不可用，已显示本地目录中的候选" : DEGRADED_MESSAGE);
   }
   if (local.length > 0) {
-    return {
-      query,
-      candidates: localRank.ranked,
-      ambiguous: localRank.exactCount >= 2,
-      source: "local",
-      degraded: true,
-      message: "主数据搜索暂不可用，先显示本地候选",
-    };
+    return degradedLocalOnly(query, localRank, "主数据搜索暂不可用，先显示本地候选");
   }
+  if (!allowLegacy) return degradedLocalOnly(query, localRank, DEGRADED_MESSAGE);
   return legacySearch(ctx, query, now, { message: DEGRADED_MESSAGE });
 }
 
 async function syncSearch(
-  ctx: EntitySearchContext, client: SyncEntitySearchClientLike, query: string, limit: number, now: number,
+  ctx: EntitySearchContext, client: SyncEntitySearchClientLike, query: string, limit: number, now: number, allowLegacy = true,
 ): Promise<EntitySearchResult> {
   const cache = syncCacheFor(client, ctx.db);
   const key = `${limit}|${query.toLowerCase()}`;
@@ -295,7 +296,7 @@ async function syncSearch(
   try {
     response = await client.searchEntities({ q: query, listed_only: false, limit, offset: 0 });
   } catch (err) {
-    return onSyncFailure(ctx, query, now, err);
+    return onSyncFailure(ctx, query, now, err, allowLegacy);
   }
   const result = buildSyncResult(ctx, response, query, order, now);
   // 对超时和业务失败不写 Sync 缓存；同一键只有较新成功请求能覆盖较旧结果
@@ -403,6 +404,11 @@ async function legacySearch(
 export interface SearchEntitiesOptions {
   /** 强制走旧链路（精确本地 → MCP lookup → 本地容错），不探测 Sync；供显式 BJ 代码等上游不覆盖的场景使用 */
   legacyOnly?: boolean;
+  /**
+   * Sync 请求失败或处于冷却时不在内部回落旧链路的 MCP 查找，只返回本地候选（degraded:true）。
+   * 供批量代码解析使用：调用方随后在旧分支自行执行唯一一次有界查找，避免同一词条两次图谱调用
+   */
+  legacyFallback?: boolean;
 }
 
 export async function searchEntities(
@@ -414,11 +420,16 @@ export async function searchEntities(
     return { query, candidates: [], ambiguous: false, source: "local", degraded: false, message: "请输入至少两个字" };
   }
   const limit = Math.min(50, Math.max(1, Math.floor(ctx.maxCandidates)));
+  const allowLegacy = options.legacyFallback !== false;
 
   const sync = options.legacyOnly ? null : resolveSyncSearchClient(ctx, now);
   if (sync) {
-    if (sync.available) return syncSearch(ctx, sync.client, query, limit, now);
+    if (sync.available) return syncSearch(ctx, sync.client, query, limit, now, allowLegacy);
     // 配置可用但处于冷却：走旧链路，不写旧链缓存，保证冷却到期后的下一次调用能重新探测 Sync
+    if (!allowLegacy) {
+      const localRank = rankByExactMatch(localCandidates(ctx.db, query, ctx.maxCandidates), query, (c) => c.name, (c) => c.aliases);
+      return degradedLocalOnly(query, localRank, DEGRADED_MESSAGE);
+    }
     return legacySearch(ctx, query, now, { message: DEGRADED_MESSAGE });
   }
   // 未配置：沿用旧 degraded 语义与旧链缓存

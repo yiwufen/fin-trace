@@ -25,16 +25,54 @@ function mergeStates(current: FeedbackPublicState[], incoming: FeedbackPublicSta
   return next;
 }
 
-/** 某标签当前是否允许再次提交：已反馈 / 发送中 / 永久拒绝不可点；可重试须等到 retry_at */
+/**
+ * 某标签当前是否允许再次提交：已反馈 / 发送中 / 永久拒绝不可点；可重试须等到 retry_at。
+ * - sending 带 retry_at（租约截止）：到期后服务端允许重新占用同一记录，UI 进入可重试，不再无限禁用
+ * - errorRetryAt（API 错误顶层 retry_at，如首次反馈遇到的共享 429 / 防刷 429 / 路由冷却 503，此时没有反馈记录）：
+ *   未到期时所有标签都禁用，与服务端拦截一致，用户不能靠连续点击绕过
+ */
 export function labelBlockedReason(
-  state: FeedbackPublicState | undefined, now: number,
+  state: FeedbackPublicState | undefined, now: number, errorRetryAt: number | null = null,
 ): "sent" | "sending" | "rejected" | "cooldown" | null {
-  if (!state) return null;
+  const errorPending = errorRetryAt !== null && errorRetryAt > now;
+  if (!state) return errorPending ? "cooldown" : null;
   if (state.status === "sent") return "sent";
-  if (state.status === "sending") return "sending";
   if (state.status === "rejected") return "rejected";
-  if (state.status === "retryable" && state.retry_at !== null && state.retry_at > now) return "cooldown";
+  if (state.status === "sending") {
+    // 没有截止的 sending 无法判断到期，维持禁用；带截止的以到期为准
+    return state.retry_at !== null && state.retry_at <= now ? (errorPending ? "cooldown" : null) : "sending";
+  }
+  if (state.retry_at !== null && state.retry_at > now) return "cooldown";
+  if (errorPending) return "cooldown";
   return null;
+}
+
+/** 下一次需要刷新按钮状态的时刻：各标签未到期的 retry_at 与 API 错误 retry_at 中最早的一个；都已到期或没有截止时为 null */
+export function nextFeedbackDeadline(
+  feedback: FeedbackPublicState[] | undefined, errorRetryAt: number | null, now: number,
+): number | null {
+  let earliest: number | null = null;
+  const consider = (value: number | null | undefined): void => {
+    if (typeof value === "number" && value > now && (earliest === null || value < earliest)) earliest = value;
+  };
+  for (const state of feedback ?? []) consider(state.retry_at);
+  consider(errorRetryAt);
+  return earliest;
+}
+
+/** 按钮悬停提示用的可重试时间：标签自身的截止优先，其次才是 API 错误的截止 */
+export function cooldownTimeFor(
+  state: FeedbackPublicState | undefined, blocked: "cooldown" | null, errorRetryAt: number | null, now: number,
+): number | null {
+  if (blocked !== "cooldown") return null;
+  if (state?.retry_at != null && state.retry_at > now) return state.retry_at;
+  return errorRetryAt != null && errorRetryAt > now ? errorRetryAt : null;
+}
+
+/** 展示用状态：租约已到期的 sending 读作 retryable（与服务端 toPublicFeedbackState 的读法一致），不再显示"发送中" */
+export function effectiveFeedbackState(state: FeedbackPublicState, now: number): FeedbackPublicState {
+  if (state.status === "sending" && state.retry_at !== null && state.retry_at <= now) return { ...state, status: "retryable" };
+  return state;
 }
 
 export function FeedbackActions({ itemId, feedback, onStateChange, compact }: FeedbackActionsProps): ReactNode {
@@ -50,14 +88,10 @@ export function FeedbackActions({ itemId, feedback, onStateChange, compact }: Fe
     setError(null);
   }, [itemId]);
 
-  // 有未到期的重试截止时，到点后刷新一次以启用重试按钮
-  const nextRetryAt = useMemo(() => {
-    let earliest: number | null = null;
-    for (const state of feedback ?? []) {
-      if (state.retry_at !== null && state.retry_at > now && (earliest === null || state.retry_at < earliest)) earliest = state.retry_at;
-    }
-    return earliest;
-  }, [feedback, now]);
+  const errorRetryAt = error?.retryAt ?? null;
+
+  // 有未到期的重试截止（标签自身的或 API 错误的）时，到点后刷新一次以启用重试按钮
+  const nextRetryAt = useMemo(() => nextFeedbackDeadline(feedback, errorRetryAt, now), [feedback, errorRetryAt, now]);
   useEffect(() => {
     if (nextRetryAt === null) return;
     const timer = setTimeout(() => setNow(Date.now()), Math.max(50, nextRetryAt - Date.now() + 50));
@@ -82,6 +116,8 @@ export function FeedbackActions({ itemId, feedback, onStateChange, compact }: Fe
       });
     } finally {
       setPending(null);
+      // 提交结束后以当前时刻重算：到期的 sending / 冷却立即放行，未到期的按新截止重新计时
+      setNow(Date.now());
     }
   };
 
@@ -103,11 +139,12 @@ export function FeedbackActions({ itemId, feedback, onStateChange, compact }: Fe
         <div id={`feedback-panel-${itemId}`} className={`flex flex-wrap items-center gap-1.5 ${compact ? "" : "ml-1"}`} role="group" aria-label="情报反馈">
           {FEEDBACK_OPTIONS.map(({ label, text }) => {
             const state = byLabel.get(label);
-            const blocked = labelBlockedReason(state, clock);
-            const sending = pending === label || state?.status === "sending";
+            const blocked = labelBlockedReason(state, clock, errorRetryAt);
+            // 转圈只跟随真正仍在发送（未到期的租约）的标签；租约到期的 sending 不再显示发送中
+            const sending = pending === label || blocked === "sending";
             const labelError = error?.label === label ? error : null;
-            // 可重试但尚未到 retry_at：按钮禁用，悬停提示可重试时间
-            const cooldownAt = state?.status === "retryable" && blocked === "cooldown" ? state.retry_at : null;
+            // 可重试但尚未到 retry_at（标签自身或 API 错误的截止）：按钮禁用，悬停提示可重试时间
+            const cooldownAt = cooldownTimeFor(state, blocked === "cooldown" ? "cooldown" : null, errorRetryAt, clock);
             return (
               <span key={label} className="inline-flex flex-wrap items-center gap-1">
                 <button
@@ -127,7 +164,7 @@ export function FeedbackActions({ itemId, feedback, onStateChange, compact }: Fe
                 >
                   {text}
                   {sending && <Spinner className="w-3 h-3" />}
-                  {state && !sending && <span className="ml-1 text-[11px] text-gray-400">{feedbackStateText(state)}</span>}
+                  {state && !sending && <span className="ml-1 text-[11px] text-gray-400">{feedbackStateText(effectiveFeedbackState(state, clock))}</span>}
                 </button>
                 {labelError && (
                   <span role="alert" className="text-[11px] text-red-600">

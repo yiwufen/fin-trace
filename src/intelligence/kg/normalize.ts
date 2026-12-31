@@ -136,12 +136,13 @@ function normalizeParticipantRole(value: unknown, canonicalRoles: boolean): stri
 }
 
 /**
- * 参与方权威快照时间：entities 为非空数组、每项都通过标准对象 / mention 检查且 role 为闭集成员或显式 null 时，
- * 取可解析的 updated_at，否则 ingested_at；必须得到有限毫秒数。字符串列表、缺 role、非闭集或不完整响应返回 null
+ * 参与方权威快照时间：entities 必须是数组——显式空数组视为"该事件无参与方"的权威清空（上游列表字段允许空数组，
+ * 事件仓储回传完整 unit.entities）；非空时每项都通过标准对象 / mention 检查且 role 为闭集成员或显式 null，
+ * 取可解析的 updated_at，否则 ingested_at；必须得到有限毫秒数。字段缺失、非数组、字符串列表、缺 role、非闭集或不完整响应返回 null
  */
 function parseParticipantSnapshotAt(item: SyncEventItem): number | null {
   const entities = item.entities;
-  if (!Array.isArray(entities) || entities.length === 0) return null;
+  if (!Array.isArray(entities)) return null;
   for (const entry of entities) {
     if (!isRecord(entry)) return null;
     if (!asString(entry.mention)) return null;

@@ -5,9 +5,11 @@ import { strict as assert } from "node:assert";
 import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import {
   ensureEntity, getItemRow, getParticipantSnapshotAt, getSyncCursor, getSyncState, insertWatch, listEventEntities,
-  listEventsForEntity, upsertIntelligenceItem,
+  listEventsForEntity, upsertIntelligenceItem, isExplicitNoMappingTriple, isSupportedListedTriple,
 } from "../../src/intelligence/db/repositories.js";
-import { deriveSyncApiBaseUrl, resolveIntelligenceConfig } from "../../src/intelligence/config.js";
+import { deriveSyncApiBaseUrl, resolveIntelligenceConfig, DEFAULT_INTELLIGENCE_CONFIG } from "../../src/intelligence/config.js";
+import { getFeed } from "../../src/intelligence/services/feed.js";
+import { clearEntitySearchCache, searchEntities, type EntitySearchContext } from "../../src/intelligence/kg/entity-resolver.js";
 import {
   IntelligenceSyncClient, SyncClientError, type SyncApiClientLike,
   type SyncEntityEventsResponse, type SyncEventsFeedResponse, type SyncEntityRelationsResponse,
@@ -359,7 +361,8 @@ await test("searchEntities：查询串编码与钳制、单次请求 ≤800ms �
   assert.deepEqual(res.items[0]?.aliases, ["CATL"]);
   assert.deepEqual(res.items[0]?.identifiers, { ticker: "300750" }, "identifiers 只保留字符串值");
   assert.equal(res.items[1]?.match_reason, null, "白名单外的 match_reason 置 null");
-  assert.equal(res.items[1]?.market, null, "非整数 market 置 null");
+  assert.equal(res.items[1]?.market, undefined, "非整数 market 属类型非法：undefined（未知），不得与显式 null 混同");
+  assert.equal(res.items[1]?.is_listed, false, "显式布尔原值保留");
   assert.equal(res.limit, 50);
   assert.equal(res.offset, 500);
   assert.equal(res.corpus_version, 7);
@@ -398,6 +401,67 @@ await test("searchEntities：查询串编码与钳制、单次请求 ≤800ms �
     assert.ok(Date.now() - t0 < 2_000, "超时由 AbortSignal 控制，不进入重试等待");
   } finally {
     clearTimeout(keepAlive);
+  }
+});
+
+// 6b'. P2-2 修复：不完整的搜索结果不得被当作"明确无映射"而清掉已有行情绑定
+await test("P2-2 修复：缺失 / 非布尔 is_listed 与类型非法的代码字段属未知，不清除非权威绑定、不置 master_no_market；显式 false + null 仍按无映射处理", async () => {
+  // 纯函数层面
+  assert.equal(isSupportedListedTriple({ is_listed: true, secid: "0.000725", symbol: "000725", market: 0 }), true);
+  assert.equal(isSupportedListedTriple({ is_listed: "true" as never, secid: "0.000725", symbol: "000725", market: 0 }), false);
+  assert.equal(isExplicitNoMappingTriple({ is_listed: false, secid: null, symbol: null, market: null }), true, "显式 false + 三字段显式 null");
+  assert.equal(isExplicitNoMappingTriple({ is_listed: false, secid: "2.600519", symbol: "600519", market: 2 }), true, "自洽的非 0/1/116 三元组");
+  assert.equal(isExplicitNoMappingTriple({ is_listed: null, secid: null, symbol: null, market: null }), false, "is_listed 缺失属未知");
+  assert.equal(isExplicitNoMappingTriple({ is_listed: false, secid: undefined, symbol: null, market: null }), false, "代码字段缺失属未知");
+  assert.equal(isExplicitNoMappingTriple({ is_listed: false, secid: 123 as never, symbol: null, market: null }), false, "代码字段类型非法属未知");
+  assert.equal(isExplicitNoMappingTriple({ is_listed: false, secid: null, symbol: null, market: 0 }), false, "is_listed=false 却带 market 自相矛盾");
+
+  // 写入层：已有非权威猜测绑定的实体，遇到不完整主数据时保留原值
+  const cases: Array<{ name: string; item: Record<string, unknown>; cleared: boolean }> = [
+    { name: "缺失 is_listed + 类型非法 secid", item: { secid: 123, symbol: null, market: null }, cleared: false },
+    { name: "非布尔 is_listed", item: { secid: null, symbol: null, market: null, is_listed: "false" }, cleared: false },
+    { name: "is_listed=false 但代码字段缺失", item: { is_listed: false }, cleared: false },
+    { name: "is_listed=false + 三字段显式 null（对照）", item: { secid: null, symbol: null, market: null, is_listed: false }, cleared: true },
+  ];
+  for (const c of cases) {
+    clearEntitySearchCache();
+    const db = await openIntelligenceDatabase(":memory:");
+    const now = Date.parse("2026-12-30T10:00:00Z");
+    const boe = ensureEntity(db, { kg_entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", entity_type: "Company", aliases: ["京东方A"] }, now);
+    // 旧链路留下的非权威猜测绑定
+    db.run(
+      "UPDATE entities SET market_secid = ?, market_symbol = ?, market_name = ?, market_authoritative = 0, market_match_state = 'matched' WHERE id = ?",
+      "0.000725", "000725", "京东方A", boe.id,
+    );
+    let calls = 0;
+    const client = new IntelligenceSyncClient({
+      enabled: true, baseUrl: "https://kg.test.local/api/sync/v1", apiKey: "k", timeoutMs: 15_000, sleep: async () => {},
+      fetchFn: async () => {
+        calls += 1;
+        return makeJsonResponse(200, {
+          query: "京东方", count: 1, total: 1, limit: 8, offset: 0, has_more: false, corpus_version: 1,
+          items: [{ entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", short_name: "京东方A", display_name: "", entity_type: "Company", aliases: [], identifiers: {}, ku_count: 1, match_reason: "canonical_exact", score: 100, ...c.item }],
+        });
+      },
+    });
+    const ctx: EntitySearchContext = { db, gateway: null, kgTimeoutMs: 800, maxCandidates: 8, minQueryLength: 2, cacheTtlMs: 60_000, syncClient: client };
+    const result = await searchEntities(ctx, "京东方", now);
+    assert.equal(calls, 1, c.name);
+    assert.equal(result.source, "sync", c.name);
+    const row = db.get<{ market_secid: string | null; market_symbol: string | null; market_match_state: string | null; master_no_market: number; market_authoritative: number }>(
+      "SELECT market_secid, market_symbol, market_match_state, master_no_market, market_authoritative FROM entities WHERE id = ?", boe.id,
+    )!;
+    if (c.cleared) {
+      assert.equal(row.market_secid, null, `${c.name}：显式无映射清除非权威猜测`);
+      assert.equal(row.market_match_state, "unsupported", c.name);
+      assert.equal(row.master_no_market, 1, c.name);
+    } else {
+      assert.equal(row.market_secid, "0.000725", `${c.name}：不完整响应保留已有绑定`);
+      assert.equal(row.market_symbol, "000725", c.name);
+      assert.equal(row.market_match_state, "matched", c.name);
+      assert.equal(row.master_no_market, 0, `${c.name}：不完整响应不置 no_market`);
+    }
+    db.close();
   }
 });
 
@@ -717,7 +781,9 @@ await test("参与方权威快照：actor → mentioned_only 的新快照替换�
   assert.equal(normalizeSyncEventItem({ ...base, entities: ["京东方A"] })?.participant_snapshot_at, null, "字符串列表不是权威快照");
   assert.equal(normalizeSyncEventItem({ ...base, entities: [{ mention: "京东方A" }] })?.participant_snapshot_at, null, "缺 role 不算完整闭集");
   assert.equal(normalizeSyncEventItem({ ...base, entities: [{ mention: "京东方A", role: "subject" }] })?.participant_snapshot_at, null, "非闭集角色（旧 MCP 写法）不算权威快照");
-  assert.equal(normalizeSyncEventItem({ ...base, entities: [] })?.participant_snapshot_at, null, "空列表不算权威快照");
+  assert.equal(normalizeSyncEventItem({ ...base, entities: null })?.participant_snapshot_at, null, "非数组不算权威快照");
+  assert.equal(normalizeSyncEventItem({ ...base })?.participant_snapshot_at, null, "缺 entities 字段不算权威快照");
+  assert.equal(normalizeSyncEventItem({ ...base, entities: [] })?.participant_snapshot_at, Date.parse("2026-12-29T01:00:00Z"), "显式空数组配合有效时间是权威清空快照");
 
   // v1 落库：5 个参与方，目标 actor → 条目 high
   assert.equal(persistUnits(db, [v1], now), 1);
@@ -774,6 +840,70 @@ await test("参与方权威快照：actor → mentioned_only 的新快照替换�
   persistUnits(db, [conflicting], now + 5_000);
   assert.equal(getParticipantSnapshotAt(db, "ku_snap"), v2.participant_snapshot_at ?? null, "冲突快照不替换");
   assert.equal(listEventEntities(db, "ku_snap").find((r) => r.mention === "京东方A" && r.role === "mentioned_only")?.role, "mentioned_only");
+  db.close();
+});
+
+await test("P1-1 修复：同版 / 旧版快照重放不恢复已删除的参与方；显式空数组按有效时间清空；4/5 人阈值下 hidden_low_count 稳定", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const now = Date.parse("2026-12-30T10:00:00Z");
+  const boe = ensureEntity(db, { kg_entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", aliases: ["京东方A"], entity_type: "Company" }, now);
+  insertWatch(db, "u_replay", boe.id, { notify_direct: true, notify_indirect: true }, now);
+  const base = {
+    ku_id: "ku_replay", unit_type: "debt_default", summary: "债务违约", description: "债务违约",
+    ingested_at: "2026-12-29T01:00:00Z",
+    time: { event_time: "2026-12-29T00:00:00Z", event_time_resolution: "exact", time_grain: "day" },
+  };
+  const crowd = (count: number) => Array.from({ length: count }, (_, i) => ({ mention: `陪跑${i + 1}`, entity_id: `kg_p${i + 1}`, entity_type: "Company", role: "unknown" }));
+  const target = { mention: "京东方A", entity_id: "kg_boe", entity_type: "Company", role: "mentioned_only" };
+  const feedQuery = () => getFeed(db, "u_replay", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  const rows = () => listEventEntities(db, "ku_replay");
+
+  // v1：目标 mentioned_only + 4 个 unknown = 5 个独立参与方 → low，默认情报流隐藏且 hidden_low_count = 1
+  const v1 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T02:00:00Z", entities: [target, ...crowd(4)] })!;
+  assert.equal(persistUnits(db, [v1], now), 1);
+  const item = upsertIntelligenceItem(db, { target_entity_id: boe.id, event_id: "ku_replay", kind: "direct", title: "违约", summary: "违约", relevance_reason: "直连" }, now);
+  assert.equal(getItemRow(db, item.id)?.signal_level, "low");
+  assert.equal(rows().length, 5);
+  let feed = feedQuery();
+  assert.equal(feed.response.items.length, 0, "5 人泛提及默认隐藏");
+  assert.equal(feed.response.hidden_low_count, 1);
+
+  // v2（更新）：删除第 5 人 → 4 人低于阈值不再降级；debt_default 为高影响类型 → high，显示 1 条，hidden_low_count = 0
+  const v2 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T03:00:00Z", entities: [target, ...crowd(3)] })!;
+  persistUnits(db, [v2], now + 1_000);
+  assert.equal(rows().length, 4);
+  assert.equal(getItemRow(db, item.id)?.signal_level, "high");
+  feed = feedQuery();
+  assert.equal(feed.response.items.length, 1);
+  assert.equal(feed.response.hidden_low_count, 0);
+
+  // 重放旧版 v1（带着已被删除的 陪跑4）：不得当作新 mention 写回，计数与情报流不变
+  persistUnits(db, [v1], now + 2_000);
+  assert.equal(rows().length, 4, "旧快照重放不恢复已删除参与方");
+  assert.equal(rows().some((r) => r.mention === "陪跑4"), false);
+  assert.equal(getParticipantSnapshotAt(db, "ku_replay"), v2.participant_snapshot_at ?? null, "旧快照不改版本");
+  feed = feedQuery();
+  assert.equal(feed.response.items.length, 1);
+  assert.equal(feed.response.hidden_low_count, 0);
+
+  // 重放同版 v2：无变化、无重复
+  persistUnits(db, [v2], now + 3_000);
+  assert.equal(rows().length, 4);
+  assert.equal(getParticipantSnapshotAt(db, "ku_replay"), v2.participant_snapshot_at ?? null);
+
+  // v3：显式空数组 + 更新时间 → 清空全部参与方（含目标角色）；debt_default 为高影响类型 → high
+  const v3 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T04:00:00Z", entities: [] })!;
+  assert.equal(v3.participant_snapshot_at, Date.parse("2026-12-29T04:00:00Z"));
+  persistUnits(db, [v3], now + 4_000);
+  assert.equal(rows().length, 0, "显式空数组清空参与方");
+  assert.equal(getParticipantSnapshotAt(db, "ku_replay"), v3.participant_snapshot_at ?? null);
+  assert.equal(getItemRow(db, item.id)?.signal_level, "high");
+  // 清空后旧版 v1 再到：仍为空
+  persistUnits(db, [v1], now + 5_000);
+  assert.equal(rows().length, 0);
+  feed = feedQuery();
+  assert.equal(feed.response.items.length, 1);
+  assert.equal(feed.response.hidden_low_count, 0);
   db.close();
 });
 

@@ -10,7 +10,7 @@ import {
 } from "../../src/intelligence/services/watchlist-batch.js";
 import { clearEntitySearchCache } from "../../src/intelligence/kg/entity-resolver.js";
 import type { KgGatewayLike } from "../../src/intelligence/kg/gateway.js";
-import type { SyncEntitySearchClientLike, SyncEntitySearchItem, SyncEntitySearchParams } from "../../src/intelligence/kg/sync-client.js";
+import { SyncClientError, type SyncEntitySearchClientLike, type SyncEntitySearchItem, type SyncEntitySearchParams } from "../../src/intelligence/kg/sync-client.js";
 
 const failures: string[] = [];
 let passed = 0;
@@ -332,6 +332,127 @@ await test("resolveBatchWatchlist（Sync 不可用）：BJ 显式格式与冷却
   assert.equal(bj.items[1]?.status, "matched");
   assert.equal(bj.items[1]?.matched_entity?.kg_entity_id, "kg_boe");
   db.close();
+});
+
+// 6. P1-2 修复：解析阶段按完整身份去重，显式交易所不丢
+await test("P1-2 修复：000001 / 000001.SH / 000001.SZ 是三条不同约束各自保留；同一 secid 的不同写法（SZ000001 / 000001.SZ、SH600519 / 600519.SH）折叠", () => {
+  const parsed = parseBatchWatchInput("000001\n000001.SH\n000001.SZ\nSZ000001\n1.000001\n000001\nSH600519\n600519.SH\nBJ430047\n430047");
+  assert.deepEqual(parsed.tokens.map((t) => [t.raw, t.secid, t.exchange]), [
+    ["000001", null, null],
+    ["000001.SH", "1.000001", "SH"],
+    ["000001.SZ", "0.000001", "SZ"],
+    ["SH600519", "1.600519", "SH"],
+    ["BJ430047", null, "BJ"],
+    ["430047", null, null],
+  ]);
+  assert.equal(parsed.duplicate_count, 4, "SZ000001、1.000001、第二个 000001、600519.SH 为重复");
+  // 既有断言仍成立：600519.SH 与 1.600519 同 secid 折叠
+  assert.equal(parseBatchWatchInput("600519.SH 1.600519").duplicate_count, 1);
+});
+
+// 7. P1-2 修复：Sync 不可用时显式交易所的代码全程只认同 secid 的主体
+await test("P1-2 修复（Sync 不可用）：显式交易所只命中同 secid 的本地主体；同数字跨交易所的裸码给手选；相反市场的行情单项不自动预选", async () => {
+  clearEntitySearchCache();
+  const db = await openIntelligenceDatabase(":memory:");
+  const config = resolveIntelligenceConfig({});
+  const pingan = ensureEntity(db, { kg_entity_id: "kg_pingan", canonical_name: "平安银行股份有限公司", entity_type: "Company", aliases: ["平安银行"], secid: "0.000001", marketName: "平安银行" });
+  const shCompany = ensureEntity(db, { kg_entity_id: "kg_sh_000001", canonical_name: "浦发银行股份有限公司", entity_type: "Company", aliases: ["浦发银行"], secid: "1.000001", marketName: "浦发银行" });
+  assert.equal(pingan.id !== shCompany.id, true);
+  const stub = syncStub(() => []);
+  const cooling = { ...stub, isEntitySearchAvailable: () => false };
+  const gateway: KgGatewayLike = {
+    async call(_tool, args) {
+      return { result: { tool_name: "lookup", args, success: true, data: { entities: [] }, total_count: 0 }, durationMs: 1 };
+    },
+    async close() {},
+  };
+  let marketSearches = 0;
+  const market = {
+    async search(code: string) {
+      marketSearches += 1;
+      return [
+        { secid: "0.000001", symbol: "000001", code, name: "平安银行" },
+        { secid: "1.000001", symbol: "000001", code, name: "浦发银行" },
+      ];
+    },
+  };
+  const res = await resolveBatchWatchlist({ db, gateway, config, market, syncClient: cooling as SyncEntitySearchClientLike }, "u_p12", "000001.SZ\n000001.SH\n000001\n1.000001\nSZ000001");
+  const byRaw = new Map(res.items.map((item) => [item.raw, item as const]));
+  assert.equal(stub.calls.length, 0, "冷却中不访问 Sync");
+  // 显式 SZ 按完整 secid 命中深圳主体，显式 SH 命中上海主体，二者不互相串
+  assert.equal(byRaw.get("000001.SZ")?.status, "matched");
+  assert.equal(byRaw.get("000001.SZ")?.matched_entity?.kg_entity_id, "kg_pingan");
+  assert.equal(byRaw.get("000001.SH")?.status, "matched");
+  assert.equal(byRaw.get("000001.SH")?.matched_entity?.kg_entity_id, "kg_sh_000001");
+  assert.ok(!byRaw.has("1.000001"), "东财 secid 1.000001 与显式 000001.SH 同身份被折叠");
+  assert.ok(!byRaw.has("SZ000001"), "SZ000001 与 000001.SZ 同身份被折叠");
+  // 同数字跨交易所的裸码：两个本地主体 → 手选，不自动预选
+  assert.equal(byRaw.get("000001")?.status, "ambiguous");
+  assert.deepEqual(byRaw.get("000001")?.candidates?.map((c) => c.kg_entity_id).sort(), ["kg_pingan", "kg_sh_000001"]);
+  assert.equal(byRaw.get("000001")?.matched_entity, undefined);
+  assert.equal(marketSearches, 0, "本地已命中时不查行情");
+  db.close();
+
+  // 本地只有深圳主体时输入 000001.SH：行情只返回相反市场的单项 → 不采用、不预选，留给手选 / 报告未找到
+  clearEntitySearchCache();
+  const onlySz = await openIntelligenceDatabase(":memory:");
+  ensureEntity(onlySz, { kg_entity_id: "kg_pingan", canonical_name: "平安银行股份有限公司", entity_type: "Company", aliases: ["平安银行"], secid: "0.000001", marketName: "平安银行" });
+  const opposite = await resolveBatchWatchlist({
+    db: onlySz, gateway, config, syncClient: cooling as SyncEntitySearchClientLike,
+    market: { async search(code: string) { return [{ secid: "0.000001", symbol: "000001", code, name: "平安银行" }]; } },
+  }, "u_p12", "000001.SH\n000001.SZ");
+  const oppByRaw = new Map(opposite.items.map((item) => [item.raw, item as const]));
+  assert.notEqual(oppByRaw.get("000001.SH")?.status, "matched", "相反市场的显式代码不得自动 matched");
+  assert.equal(oppByRaw.get("000001.SH")?.matched_entity, undefined);
+  assert.ok(["not_found", "ambiguous"].includes(oppByRaw.get("000001.SH")?.status ?? ""), oppByRaw.get("000001.SH")?.status);
+  assert.equal(oppByRaw.get("000001.SZ")?.status, "matched", "同市场的显式代码照常命中");
+  assert.equal(oppByRaw.get("000001.SZ")?.matched_entity?.kg_entity_id, "kg_pingan");
+  onlySz.close();
+});
+
+// 8. P2-3 修复：Sync 超时 / 429 后代码词条不再二次探测 Sync，旧分支有界查找只执行一次
+await test("P2-3 修复：Sync 超时 / 429 后每个代码词条只请求一次 Sync，降级后的有界查找只执行一次", async () => {
+  const cases: Array<[string, SyncClientError]> = [
+    ["timeout", new SyncClientError("Sync API 网络异常: timeout", { status: 0, code: "NETWORK_ERROR", retryable: true })],
+    ["429", new SyncClientError("Sync API 限流", { status: 429, code: "RATE_LIMITED", retryable: true, retryAfterMs: 1_000 })],
+  ];
+  for (const [name, error] of cases) {
+    clearEntitySearchCache();
+    const db = await openIntelligenceDatabase(":memory:");
+    const config = resolveIntelligenceConfig({});
+    const stub = {
+      calls: [] as string[],
+      async searchEntities(params: SyncEntitySearchParams) {
+        stub.calls.push(params.q);
+        throw error;
+      },
+      isConfigured: () => true,
+      isEntitySearchAvailable: () => true,
+    };
+    const gatewayQueries: string[] = [];
+    const gateway: KgGatewayLike = {
+      async call(_tool, args) {
+        const q = ((args.entities as string[]) ?? [])[0] ?? "";
+        gatewayQueries.push(q);
+        const entities = q === "贵州茅台"
+          ? [{ entity_id: "kg_moutai_legacy", canonical_name: "贵州茅台酒股份有限公司", entity_type: "Company", aliases: ["贵州茅台"] }]
+          : [];
+        return { result: { tool_name: "lookup", args, success: true, data: { entities }, total_count: entities.length }, durationMs: 1 };
+      },
+      async close() {},
+    };
+    // 行情对任何代码只返回贵州茅台（secid 1.600519）
+    const market = { async search() { return [{ secid: "1.600519", symbol: "600519", name: "贵州茅台" }]; } };
+    const res = await resolveBatchWatchlist({ db, gateway, config, market, syncClient: stub as SyncEntitySearchClientLike }, "u_p23", "600519.SH\n000001.SZ");
+    assert.deepEqual(stub.calls, ["1.600519", "0.000001"], `${name}: 每个代码词条只请求一次 Sync`);
+    assert.deepEqual(gatewayQueries, ["贵州茅台", "000001.SZ"], `${name}: 降级后每个词条只做一次有界查找，且不用代码串多做一次`);
+    assert.equal(res.items[0]?.status, "matched", name);
+    assert.equal(res.items[0]?.matched_entity?.kg_entity_id, "kg_moutai_legacy");
+    // 000001.SZ：行情只返回沪市贵州茅台，不采用 → 按原始词条查找无结果 → 未找到
+    assert.equal(res.items[1]?.status, "not_found", name);
+    assert.equal(res.items[1]?.matched_entity, undefined);
+    db.close();
+  }
 });
 
 if (failures.length > 0) {

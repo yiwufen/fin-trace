@@ -110,7 +110,15 @@ export function parseBatchWatchInput(rawText: string): ParseBatchResult {
       invalidInputs.push(token);
       continue;
     }
-    const dedupKey = code ? `code:${code}` : `name:${nameKey(token)}`;
+    // 去重键保留显式身份：有 secid 按完整 secid（600519.SH / SH600519 / 1.600519 折叠为同一身份），
+    // 显式 BJ 按交易所 + 数字，裸代码按数字；000001 / 000001.SH / 000001.SZ 是三条不同约束，不得只留第一条
+    const dedupKey = code
+      ? identity?.secid
+        ? `secid:${identity.secid}`
+        : identity?.exchange
+          ? `code:${identity.exchange}:${code}`
+          : `code:${code}`
+      : `name:${nameKey(token)}`;
     if (!dedupKey || dedupKey === "name:") {
       invalidInputs.push(token);
       continue;
@@ -258,7 +266,7 @@ function classifyLegacyNameResult(
   };
 }
 
-/** legacy 分支：A/H 股代码先查本地 market_symbol/market_secid，未命中时经行情搜索换取股票简称再查 KG */
+/** legacy 分支：A/H 股代码先查本地 market_symbol/market_secid，未命中时经行情搜索换取股票简称再查 KG；显式交易所的代码全程只认同 secid 的主体 */
 async function legacyResolveOneToken(
   token: ParsedBatchToken,
   searchCtx: EntitySearchContext,
@@ -266,10 +274,10 @@ async function legacyResolveOneToken(
   market: MarketSearchLike | null | undefined,
   now: number,
 ): Promise<BatchResolveItem> {
-  // 1. A/H 股代码优先查本地 market_symbol/market_secid
+  // 1. A/H 股代码优先查本地 market_symbol/market_secid；显式交易所按完整 secid 查，不自动预选其他交易所的主体
   let queryForKg = token.raw;
   if (token.normalizedCode) {
-    const byCode = findEntitiesByMarketCode(searchCtx.db, token.normalizedCode)
+    const byCode = findEntitiesByMarketCode(searchCtx.db, token.secid ?? token.normalizedCode)
       .map((e) => entityToCandidate(searchCtx.db, e))
       .filter((c) => c.subscribable);
     if (byCode.length === 1) {
@@ -290,11 +298,13 @@ async function legacyResolveOneToken(
         reason: "代码命中多个主体，请手动确认",
       };
     }
-    // 本地未命中代码 → 尝试通过行情搜索换取股票简称再查 KG
+    // 本地未命中代码 → 尝试通过行情搜索换取股票简称再查 KG；显式交易所只认同 secid 的结果，不回退首项
     if (market) {
       try {
         const stocks = await market.search(token.normalizedCode);
-        const exactStock = stocks?.find((s) => s.symbol === token.normalizedCode || s.code === token.normalizedCode) ?? stocks?.[0];
+        const exactStock = token.secid
+          ? stocks?.find((s) => s.secid === token.secid)
+          : (stocks?.find((s) => s.symbol === token.normalizedCode || s.code === token.normalizedCode) ?? stocks?.[0]);
         if (exactStock?.name) {
           queryForKg = exactStock.name;
         }
@@ -304,8 +314,9 @@ async function legacyResolveOneToken(
     }
   }
 
-  // 2. 通过实体搜索解析（显式 BJ 代码上游不覆盖，强制走旧链路，不探测 Sync）
-  const result = await searchEntities(searchCtx, queryForKg, now, { legacyOnly: token.exchange === "BJ" });
+  // 2. 旧分支只走有界本地 / MCP 查找，不再探测 Sync：首次降级已用掉本词条的 Sync 预算，
+  //    同批次内对已回报 429 的上游重复请求只会继续被限流；此处的有界查找是降级后的唯一一次
+  const result = await searchEntities(searchCtx, queryForKg, now, { legacyOnly: true });
   return classifyLegacyNameResult(token, result, queryForKg, watchedIds);
 }
 
@@ -325,8 +336,9 @@ async function resolveOneToken(
   if (token.exchange === "BJ" || !syncSearchUsable(searchCtx, now)) {
     return legacyResolveOneToken(token, searchCtx, watchedIds, market, now);
   }
-  // 有交易所的代码先按交易所生成完整 secid（保留前导零），裸代码传原始数字
-  const result = await searchEntities(searchCtx, token.secid ?? token.normalizedCode, now);
+  // 有交易所的代码先按交易所生成完整 secid（保留前导零），裸代码传原始数字。
+  // Sync 失败时不在 searchEntities 内部回落旧链路（那会用代码串做一次无意义的 MCP 查找），统一交给 legacyResolveOneToken 只做一次有界查找
+  const result = await searchEntities(searchCtx, token.secid ?? token.normalizedCode, now, { legacyFallback: false });
   if (result.source === "sync") return resolveSyncCode(token, result, watchedIds);
   return legacyResolveOneToken(token, searchCtx, watchedIds, market, now);
 }

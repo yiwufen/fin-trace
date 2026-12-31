@@ -109,7 +109,7 @@ function retryDelayMs(retryAfterMs: number | null, fallbackMs: number): number {
   return Math.max(MIN_RETRY_MS, Math.round(base));
 }
 
-/** Sync 错误 → 本地失败结果；以 CAS 释放租约并写入对应终态，CAS 未命中时按当前记录回放 */
+/** Sync 错误 → 本地失败结果；以 CAS 释放租约并写入对应终态，CAS 未命中时按当前记录回放。now 为收到上游响应的时刻，用于计算 429 / 瞬态重试截止 */
 function failureFromSyncError(
   db: IntelligenceDatabase, key: FeedbackLeaseKey, err: SyncClientError, now: number, client: SyncFeedbackClientLike | null,
 ): FeedbackHttpResult {
@@ -122,7 +122,8 @@ function failureFromSyncError(
     || err.code === "INVALID_FEEDBACK" || err.code === "INVALID_FEEDBACK_LABEL" || err.code === "INVALID_ENTITY_ROLE") {
     outcome = { kind: "rejected", code: "feedback_rejected" };
   } else if (err.status === 429) {
-    // 服务级共享截止：同一上游 429 窗口内所有用户的反馈都不再访问上游
+    // 服务级共享截止：同一上游 429 窗口内所有用户的反馈都不再访问上游。
+    // 按响应时刻起算（而非发起时刻），网络等待不会扣减退避窗口；数据库侧用 MAX 合并保留较晚窗口
     const retryAt = now + retryDelayMs(err.retryAfterMs, DEFAULT_RATE_LIMIT_MS);
     try {
       setFeedbackUpstreamRetryUntil(db, retryAt);
@@ -174,7 +175,8 @@ function failureFromSyncError(
 export async function submitFeedback(
   deps: FeedbackDeps, userId: string, itemId: string, label: FeedbackLabel,
 ): Promise<FeedbackHttpResult> {
-  const now = deps.now?.() ?? Date.now();
+  const clock = (): number => deps.now?.() ?? Date.now();
+  const now = clock();
   const db = deps.db;
 
   // 1. 可见性按会话与查询键判断：当前关注或已收藏的情报可反馈，他人私有条目一律 404
@@ -248,6 +250,11 @@ export async function submitFeedback(
   if (claim.kind === "rate_limited") {
     return errorResult(429, "feedback_rate_limited", claim.retryAt, now);
   }
+  if (claim.kind === "upstream_limited") {
+    // 预读到占位之间其他进程写入了上游 429 共享截止：按 429 回放，不访问上游
+    const state = claim.row ? toPublicFeedbackState(claim.row, now, claim.retryAt) : undefined;
+    return errorResult(429, "feedback_upstream_limited", claim.retryAt, now, state);
+  }
   if (claim.kind === "state") {
     const replay = replayBlocked(claim.row, now, globalRetryUntil);
     if (replay) return replay;
@@ -258,30 +265,35 @@ export async function submitFeedback(
 
   const key: FeedbackLeaseKey = { userId, kuId, label, leaseToken: claim.row.lease_token ?? "" };
 
-  // 5. 单次上游调用
+  // 5. 单次上游调用。租约与尝试计数沿用发起时刻 now；响应返回后重新取时，429 / 瞬态重试截止按响应时刻计算，
+  //    否则请求在途的时间会扣减退避窗口（延迟 1.5s 返回的"等待 1s"若从发起时刻起算会在返回前就已过期）
   try {
     const response = await client.submitFeedback(JSON.parse(claim.row.payload) as SyncFeedbackSubmitPayload);
+    const settledAt = clock();
     const accepted: FeedbackHttpResult = { status: 201, body: { feedback: { label, status: "sent", retry_at: null, code: null } }, retryAfterSec: null };
     let written = false;
     try {
-      written = completeFeedback(db, key, { kind: "sent", upstreamFeedbackId: response.feedback_id }, now);
+      written = completeFeedback(db, key, { kind: "sent", upstreamFeedbackId: response.feedback_id }, settledAt);
     } catch {
       // 存储异常：记录仍为 sending，租约到期后以同一 external_id 重放可得到同一上游记录
     }
     if (written) return accepted;
     // CAS 未命中（租约已被更新的请求接管）：按当前记录回放；上游已以同一 external_id 接受，仍如实返回 201
     const row = getFeedback(db, userId, kuId, label);
-    return (row ? replayBlocked(row, now, globalRetryUntil) : null) ?? accepted;
+    return (row ? replayBlocked(row, settledAt, globalRetryUntil) : null) ?? accepted;
   } catch (err) {
-    if (err instanceof SyncClientError) return failureFromSyncError(db, key, err, now, client);
+    if (err instanceof SyncClientError) {
+      return failureFromSyncError(db, key, err, clock(), client);
+    }
     // 非 Sync 错误（含本地存储异常）：释放租约并按可重试处理，不泄露细节
     log.warn({ reason: "unexpected" }, "反馈提交出现未预期错误");
+    const settledAt = clock();
     try {
-      releaseFeedbackLease(db, key, now);
+      releaseFeedbackLease(db, key, settledAt);
     } catch {
       // 存储异常忽略，租约到期后可重试
     }
-    return errorResult(503, "feedback_unavailable", now + DEFAULT_RETRY_MS, now);
+    return errorResult(503, "feedback_unavailable", settledAt + DEFAULT_RETRY_MS, settledAt);
   }
 }
 

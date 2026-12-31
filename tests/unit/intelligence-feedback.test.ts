@@ -344,6 +344,101 @@ await test("429：Retry-After 头 / body retry_after / HTTP-date / 缺省 10s �
   db.close();
 });
 
+await test("P1-3 修复：429 / 瞬态截止按响应时刻计算（网络等待不扣减退避）；延迟 429 后其他账号仍受共享窗口约束；抢占事务内复核共享截止与 next_attempt_at", async () => {
+  // A. 请求在途 1.5s 后收到要求等待 1s 的 429：持久化截止 = 发起 + 1.5s + 1s，而非发起 + 1s
+  {
+    const { db, itemDirect, itemSibling } = await scenario();
+    let clock = now;
+    const s = stub({ error: () => err(429, "RATE_LIMITED", { retryable: true, retryAfterMs: 1_000 }) });
+    const slow = {
+      ...s.client,
+      async submitFeedback(payload: SyncFeedbackSubmitPayload) {
+        clock += 1_500;
+        return s.client.submitFeedback(payload);
+      },
+    };
+    const r = await submitFeedback({ db, syncClient: slow, now: () => clock }, "alice", itemDirect, "useful");
+    assert.equal(r.status, 429);
+    if (r.status === 429) {
+      assert.equal(r.body.retry_at, now + 2_500, "退避从响应时刻起算，不扣除请求在途时间");
+      assert.equal(r.retryAfterSec, 1);
+      assert.equal(r.body.feedback?.status, "retryable");
+    }
+    assert.equal(getFeedbackUpstreamRetryUntil(db), now + 2_500);
+    // 发起 + 2s：按旧算法截止（+1s）已过，但真实窗口仍在 → 另一账号直接 429，不发生第二次上游调用
+    clock = now + 2_000;
+    const bypass = stub();
+    const other = await submitFeedback({ db, syncClient: bypass.client, now: () => clock }, "bob", itemSibling, "noise");
+    assert.equal(other.status, 429);
+    if (other.status === 429) {
+      assert.equal(other.body.code, "feedback_upstream_limited");
+      assert.equal(other.body.retry_at, now + 2_500);
+    }
+    assert.equal(bypass.calls.length, 0, "共享窗口内不访问上游");
+    // 窗口过后恢复
+    clock = now + 2_501;
+    const ok = await submitFeedback({ db, syncClient: bypass.client, now: () => clock }, "bob", itemSibling, "noise");
+    assert.equal(ok.status, 201);
+    assert.equal(bypass.calls.length, 1);
+    db.close();
+  }
+  // B. 瞬态 503（无 Retry-After → 默认 2s）同样按响应时刻计算
+  {
+    const { db, itemDirect } = await scenario();
+    let clock = now;
+    const s = stub({ error: () => err(503, "GRAPH_UNAVAILABLE", { retryable: true }) });
+    const slow = { ...s.client, async submitFeedback(payload: SyncFeedbackSubmitPayload) { clock += 1_500; return s.client.submitFeedback(payload); } };
+    const r = await submitFeedback({ db, syncClient: slow, now: () => clock }, "alice", itemDirect, "useful");
+    assert.equal(r.status, 503);
+    if (r.status === 503) assert.equal(r.body.retry_at, now + 3_500);
+    assert.equal(getFeedback(db, "alice", "ku_dir", "useful")?.next_attempt_at, now + 3_500);
+    clock = now + 3_000;
+    const early = await submitFeedback({ db, syncClient: s.client, now: () => clock }, "alice", itemDirect, "useful");
+    assert.equal(early.status, 503);
+    assert.equal(s.calls.length, 1, "按发起时刻会误判已到期；按响应时刻仍未到期，不访问上游");
+    db.close();
+  }
+  // C. 抢占事务复核：预读到占位之间其他进程写入共享截止 → 占位被拒，429 回放且不访问上游
+  {
+    const { db, itemDirect } = await scenario();
+    const s = stub();
+    const racing = {
+      ...s.client,
+      isFeedbackSubmitAvailable: (t = now) => {
+        setFeedbackUpstreamRetryUntil(db, t + 30_000);
+        return true;
+      },
+    };
+    const r = await submitFeedback({ db, syncClient: racing, now: () => now }, "alice", itemDirect, "useful");
+    assert.equal(r.status, 429);
+    if (r.status === 429) {
+      assert.equal(r.body.code, "feedback_upstream_limited");
+      assert.equal(r.body.retry_at, now + 30_000);
+    }
+    assert.equal(s.calls.length, 0, "占位被拒，不访问上游");
+    assert.equal(getFeedback(db, "alice", "ku_dir", "useful"), null, "未创建记录");
+    assert.equal(countRecentFeedbackAttempts(db, "alice", now).count, 0, "未登记尝试，不占用防刷配额");
+    db.close();
+  }
+  // D. 抢占事务复核记录的 next_attempt_at：未到期不得再次占用，到期后可占用
+  {
+    const { db, itemDirect } = await scenario();
+    const externalId = externalIdOf("alice", "ku_dir", "useful");
+    const input = { userId: "alice", kuId: "ku_dir", label: "useful" as const, externalId, payload: "{}" };
+    const first = claimFeedback(db, input, now);
+    assert.equal(first.kind, "claimed");
+    assert.equal(completeFeedback(db, { ...input, leaseToken: first.row.lease_token ?? "" }, { kind: "retryable", code: "feedback_unavailable", nextAttemptAt: now + 5_000 }, now), true);
+    const pending = claimFeedback(db, input, now + 1_000);
+    assert.equal(pending.kind, "state", "next_attempt_at 未到期：事务内拒绝再次占用");
+    if (pending.kind === "state") assert.equal(pending.row.next_attempt_at, now + 5_000);
+    assert.equal(countRecentFeedbackAttempts(db, "alice", now + 1_000).count, 1, "未登记新尝试");
+    const after = claimFeedback(db, input, now + 5_001);
+    assert.equal(after.kind, "claimed", "到期后可重新占用");
+    assert.equal(countRecentFeedbackAttempts(db, "alice", now + 5_001).count, 2);
+    db.close();
+  }
+});
+
 await test("401 / 503 / 超时 / 无效 201 回执 → 503 feedback_unavailable（可重试），到期后重试沿用同一 external_id；路由缺失 → 503 retry_at = 冷却截止且不影响实体搜索", async () => {
   const { db, itemDirect } = await scenario();
   let clock = now;

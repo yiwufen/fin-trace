@@ -179,13 +179,15 @@ export interface SyncEntitySearchItem {
   canonical_name: string;
   short_name: string | null;
   display_name: string;
-  secid: string | null;
-  symbol: string | null;
-  market: number | null;
+  /** 上游显式 null 为 null；字段缺失或类型非法为 undefined（未知，不得当作"明确无代码"） */
+  secid: string | null | undefined;
+  symbol: string | null | undefined;
+  market: number | null | undefined;
   entity_type: string | null;
   aliases: string[];
   identifiers: Record<string, string>;
-  is_listed: boolean;
+  /** 上游原值；缺失或非布尔为 null（未知），不得归一成 false 而被当作"明确无映射" */
+  is_listed: boolean | null;
   ku_count: number | null;
   match_reason: SyncEntitySearchMatchReason | null;
   score: number | null;
@@ -369,6 +371,17 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+/** 上市三元组字段：显式 null 保留为 null（上游明确"无"）；缺失或类型非法为 undefined（响应不完整 / 畸形，属未知） */
+function optionalCodeString(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function optionalMarket(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+}
+
 function normalizeSearchItem(raw: Record<string, unknown>, id: string, name: string): SyncEntitySearchItem {
   const rawAliases = Array.isArray(raw.aliases) ? raw.aliases : [];
   const identifiers: Record<string, string> = {};
@@ -380,20 +393,20 @@ function normalizeSearchItem(raw: Record<string, unknown>, id: string, name: str
   const reason = typeof raw.match_reason === "string" && (SYNC_ENTITY_SEARCH_MATCH_REASONS as readonly string[]).includes(raw.match_reason)
     ? (raw.match_reason as SyncEntitySearchMatchReason)
     : null;
-  const market = typeof raw.market === "number" && Number.isInteger(raw.market) ? raw.market : null;
   return {
     entity_id: id,
     canonical_name: name,
     short_name: nonEmptyString(raw.short_name),
     display_name: typeof raw.display_name === "string" ? raw.display_name : "",
     // symbol 保留前导零，按字符串原样返回
-    secid: nonEmptyString(raw.secid),
-    symbol: nonEmptyString(raw.symbol),
-    market,
+    secid: optionalCodeString(raw.secid),
+    symbol: optionalCodeString(raw.symbol),
+    market: optionalMarket(raw.market),
     entity_type: nonEmptyString(raw.entity_type),
     aliases: rawAliases.filter((a): a is string => typeof a === "string" && !!a.trim()).map((a) => a.trim()),
     identifiers,
-    is_listed: raw.is_listed === true,
+    // 不把缺失 / 非布尔的 is_listed 归一成 false：那会让不完整响应被写入层解释为"上游明确声明无映射"而清掉已有绑定
+    is_listed: typeof raw.is_listed === "boolean" ? raw.is_listed : null,
     ku_count: typeof raw.ku_count === "number" && Number.isFinite(raw.ku_count) ? raw.ku_count : null,
     match_reason: reason,
     score: typeof raw.score === "number" && Number.isFinite(raw.score) ? raw.score : null,

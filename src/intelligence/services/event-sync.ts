@@ -251,7 +251,7 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
       for (const row of rows) upsertEventParticipant(db, unit.ku_id, row);
     };
 
-    // 快照新于当前值才允许替换；同版本第一次落库后重放不重复
+    // 快照新于当前值才允许替换；同版本第一次落库后重放不重复；显式空数组（有有效时间）走同一分支清空全部参与方
     if (incomingSnapshot !== null && (currentSnapshot === null || incomingSnapshot > currentSnapshot)) {
       const prepared = prepareSnapshotParticipants(db, unit.ku_id, unit.participants, resolveCache);
       if (prepared !== null) {
@@ -267,9 +267,18 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
       }
     }
 
+    if (incomingSnapshot !== null && currentSnapshot !== null) {
+      // 已有权威版本的 KU 收到同版或更旧的有效快照：整份跳过参与方写入。
+      // 否则会落入下方增量分支，把新快照刚删除的 mention 当成"新 mention"写回，改变独立参与方数与降噪结果；
+      // 事件其他字段已由 upsertEvent 更新，仍按最新 event_type 重算 signal
+      if (existed) recomputeSignalLevelsForEvent(db, unit.ku_id);
+      continue;
+    }
+
     let participants: NormalizedUnit["participants"] = unit.participants;
     if (currentSnapshot !== null) {
-      // 已写权威快照的 KU：较旧快照或 MCP 增量不得覆盖参与方角色，只允许补充快照中没有的新 mention
+      // 已写权威快照的 KU：到达这里的只剩无快照版本的 MCP 增量（同版 / 旧版有效快照已在上方整份跳过），
+      // 不得覆盖快照内已有 mention 的角色，只允许补充快照中没有的新 mention
       const knownMentions = new Set(listEventEntities(db, unit.ku_id).map((row) => row.mention));
       participants = participants.filter((participant) => !knownMentions.has(participant.mention));
     }

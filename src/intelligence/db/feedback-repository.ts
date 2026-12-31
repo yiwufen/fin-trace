@@ -120,12 +120,15 @@ export interface ClaimFeedbackInput {
 export type ClaimFeedbackResult =
   | { kind: "claimed"; row: FeedbackRow; created: boolean }
   | { kind: "rate_limited"; retryAt: number }
-  | { kind: "state"; row: FeedbackRow };
+  | { kind: "state"; row: FeedbackRow }
+  /** 服务级上游 429 共享退避仍在窗口内（事务内复核），调用方按 429 回放且不访问上游 */
+  | { kind: "upstream_limited"; retryAt: number; row: FeedbackRow | null };
 
 /**
  * 以数据库短事务原子占位：清理过期槽、按用户计数、抢占记录并登记一次真实尝试。
  * 有旧记录时保留首次提交的 external_id / payload / created_at；过期租约可重新占用。
  * 返回 state 表示并发竞争下记录已被其他请求落定或正在发送，调用方按状态回放。
+ * 事务内复核记录的 next_attempt_at 与服务级共享退避截止：封住调用方"预读到占位"之间被其他进程写入新截止的竞争
  */
 export function claimFeedback(db: IntelligenceDatabase, input: ClaimFeedbackInput, now: number): ClaimFeedbackResult {
   return db.transaction(() => {
@@ -135,7 +138,10 @@ export function claimFeedback(db: IntelligenceDatabase, input: ClaimFeedbackInpu
       if (existing.state === "sending" && existing.lease_until !== null && existing.lease_until > now) {
         return { kind: "state", row: existing };
       }
+      if (existing.next_attempt_at !== null && existing.next_attempt_at > now) return { kind: "state", row: existing };
     }
+    const shared = getFeedbackUpstreamRetryUntil(db);
+    if (shared !== null && shared > now) return { kind: "upstream_limited", retryAt: shared, row: existing };
 
     pruneFeedbackAttempts(db, now);
     const recent = countRecentFeedbackAttempts(db, input.userId, now);

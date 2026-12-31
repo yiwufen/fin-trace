@@ -13,9 +13,12 @@ import {
   NO_SOURCE_URL_TEXT, participantLabel, participantRoleLabel, rankSyncCandidates, safeSourceUrl,
 } from "../../web/src/intelligence/format.ts";
 import { IntelligenceApiError, intelligenceApi } from "../../web/src/intelligence/api.ts";
-import type { EntityCandidate, EventParticipant, EventRecord, FeedCoverage, FeedItem, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
+import type { EntityCandidate, EventParticipant, EventRecord, FeedCoverage, FeedItem, FeedbackPublicState, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
 import { FeedCard } from "../../web/src/intelligence/components/FeedCard.tsx";
 import { SourceLink } from "../../web/src/intelligence/components/SourceLink.tsx";
+import {
+  cooldownTimeFor, effectiveFeedbackState, labelBlockedReason, nextFeedbackDeadline,
+} from "../../web/src/intelligence/components/FeedbackActions.tsx";
 
 const failures: string[] = [];
 let passed = 0;
@@ -526,6 +529,51 @@ await test("关注页与批量导入：Sync 结果用 rankSyncCandidates 与短�
   assert.match(actions, /retryAt: apiError\?\.retryAt \?\? null/);
   assert.match(actions, /labelBlockedReason/);
   assert.match(actions, /aria-live="polite"/);
+});
+
+await test("P2-1 修复：反馈按钮随截止到期恢复——到期的 sending 放行重试；只有顶层 retry_at 的 API 错误也禁用所有标签并纳入定时器", () => {
+  const t0 = 1_700_000_000_000;
+  const sending: FeedbackPublicState = { label: "useful", status: "sending", retry_at: t0 + 10_000, code: null };
+  // 挂载态 1：feedback 回显 sending（409 或页面回显），没有错误
+  assert.equal(labelBlockedReason(sending, t0, null), "sending", "租约未到期禁用");
+  assert.equal(nextFeedbackDeadline([sending], null, t0), t0 + 10_000, "定时器对准租约截止");
+  // 同一次挂载内定时器触发、now 推进到截止之后
+  assert.equal(labelBlockedReason(sending, t0 + 10_000, null), null, "到期的 sending 放行重试");
+  assert.equal(labelBlockedReason(sending, t0 + 20_000, null), null);
+  assert.equal(effectiveFeedbackState(sending, t0).status, "sending");
+  assert.equal(effectiveFeedbackState(sending, t0 + 10_000).status, "retryable", "到期后文案按可重试显示，不再显示发送中");
+  assert.equal(nextFeedbackDeadline([sending], null, t0 + 10_000), null, "到期后不再安排刷新");
+  // 没有截止的 sending 无法判断到期：维持禁用
+  assert.equal(labelBlockedReason({ ...sending, retry_at: null }, t0 + 100_000, null), "sending");
+
+  // 挂载态 2：首次反馈遇到只有顶层 retry_at 的共享 429 / 防刷 429 / 路由冷却 503（没有反馈记录）
+  const errorRetryAt = t0 + 30_000;
+  assert.equal(labelBlockedReason(undefined, t0, errorRetryAt), "cooldown", "错误截止未到期：无记录的标签也禁用");
+  assert.equal(cooldownTimeFor(undefined, "cooldown", errorRetryAt, t0), errorRetryAt, "悬停提示用错误截止");
+  assert.equal(nextFeedbackDeadline([], errorRetryAt, t0), errorRetryAt, "定时器把错误截止纳入");
+  assert.equal(labelBlockedReason(undefined, t0 + 30_000, errorRetryAt), null, "错误截止到期后放行");
+  assert.equal(nextFeedbackDeadline([], errorRetryAt, t0 + 30_000), null);
+  // 其他标签同样受约束（共享 429 / 防刷 / 路由冷却是服务级或用户级，不是单标签）
+  const noise: FeedbackPublicState = { label: "noise", status: "retryable", retry_at: null, code: "feedback_unavailable" };
+  assert.equal(labelBlockedReason(noise, t0, errorRetryAt), "cooldown");
+  // 标签自身截止更早时提示标签截止；定时器取最早到期
+  assert.equal(cooldownTimeFor({ ...noise, retry_at: t0 + 5_000 }, "cooldown", errorRetryAt, t0), t0 + 5_000);
+  assert.equal(nextFeedbackDeadline([{ ...noise, retry_at: t0 + 5_000 }], errorRetryAt, t0), t0 + 5_000, "取最早到期");
+  // sent / rejected 不受错误截止影响；到期 sending 叠加未到期错误仍按冷却禁用
+  assert.equal(labelBlockedReason({ label: "useful", status: "sent", retry_at: null, code: null }, t0, errorRetryAt), "sent");
+  assert.equal(labelBlockedReason({ label: "useful", status: "rejected", retry_at: null, code: "feedback_rejected" }, t0, errorRetryAt), "rejected");
+  assert.equal(labelBlockedReason(sending, t0 + 20_000, errorRetryAt), "cooldown");
+  assert.equal(cooldownTimeFor(sending, "cooldown", errorRetryAt, t0 + 20_000), errorRetryAt);
+
+  // 源码契约：组件把错误截止接入禁用判断与定时器；转圈只跟随未到期的 sending；到期 sending 文案按可重试显示；提交结束后重算时刻
+  const actions = readFileSync(new URL("../../web/src/intelligence/components/FeedbackActions.tsx", import.meta.url), "utf8");
+  assert.match(actions, /labelBlockedReason\(state, clock, errorRetryAt\)/);
+  assert.match(actions, /nextFeedbackDeadline\(feedback, errorRetryAt, now\)/);
+  assert.match(actions, /const errorRetryAt = error\?\.retryAt \?\? null;/);
+  assert.match(actions, /const sending = pending === label \|\| blocked === "sending";/);
+  assert.match(actions, /cooldownTimeFor\(state, blocked === "cooldown" \? "cooldown" : null, errorRetryAt, clock\)/);
+  assert.match(actions, /feedbackStateText\(effectiveFeedbackState\(state, clock\)\)/);
+  assert.match(actions, /setPending\(null\);\s*\/\/[^\n]*\n\s*setNow\(Date\.now\(\)\);/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

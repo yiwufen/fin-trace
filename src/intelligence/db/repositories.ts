@@ -283,12 +283,15 @@ export function ensureEntity(db: IntelligenceDatabase, input: EntityInput, now =
   });
 }
 
-/** Sync 主数据中的上市三元组；字段缺失或类型不符时为 null */
+/**
+ * Sync 主数据中的上市三元组。
+ * is_listed 缺失或非布尔为 null；代码字段缺失或类型不符为 undefined——两者都属"未知"，不等同于上游用显式 null / false 明确声明无映射
+ */
 export interface SyncMarketTriple {
-  is_listed: boolean;
-  secid: string | null;
-  symbol: string | null;
-  market: number | null;
+  is_listed: boolean | null;
+  secid: string | null | undefined;
+  symbol: string | null | undefined;
+  market: number | null | undefined;
 }
 
 /** 上市且自洽：is_listed=true、market ∈ {0,1,116}、secid 严格等于 market + "." + symbol、且通过 validSecid */
@@ -301,11 +304,15 @@ export function isSupportedListedTriple(triple: SyncMarketTriple): triple is Syn
     && VALID_SECID_PATTERN.test(secid);
 }
 
-/** 上游明确不提供支持的代码：is_listed=false 且三字段均为 null，或自洽的非 0/1/116 三元组 */
+/**
+ * 上游明确不提供支持的代码：is_listed 显式为 false 且三字段均为显式 null，或自洽的非 0/1/116 三元组。
+ * is_listed 缺失 / 非布尔、任一代码字段缺失或类型非法都返回 false（不完整响应不得清掉已有绑定）
+ */
 export function isExplicitNoMappingTriple(triple: SyncMarketTriple): boolean {
   if (triple.is_listed !== false) return false;
   const { secid, symbol, market } = triple;
   if (secid === null && symbol === null && market === null) return true;
+  if (secid === undefined || symbol === undefined || market === undefined) return false;
   return typeof secid === "string" && typeof symbol === "string"
     && typeof market === "number" && Number.isInteger(market) && !SUPPORTED_MARKETS.has(market)
     && secid === `${market}.${symbol}`;
