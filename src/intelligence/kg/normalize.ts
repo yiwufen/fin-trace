@@ -6,6 +6,7 @@
 //   4. 来源名称、文档 ID、原文证据句、时间精度与置信度按上游原样保留，缺失即为空，不补写
 
 import type { ToolResult } from "../../agent/state.js";
+import type { SyncEventItem } from "./sync-client.js";
 
 /** 每条事件最多保留的原文证据句数量 */
 const MAX_EVIDENCE_TEXTS = 6;
@@ -38,6 +39,10 @@ export interface NormalizedUnit {
   /** 上游抽取置信度 0–1 */
   confidence: number | null;
   participants: NormalizedParticipant[];
+  /** Sync API 游标推进与状态判断用（旧 MCP 链路可缺省） */
+  ingested_at?: string | null;
+  status?: string | null;
+  entity_ids?: string[];
   raw: Record<string, unknown>;
 }
 
@@ -258,6 +263,45 @@ export function normalizeKgPayload(result: ToolResult): NormalizeResult {
     return { ok: false, units: [], empty: false, invalid, error: "KG 返回的记录均缺少 KU ID，已隔离" };
   }
   return { ok: true, units, empty: units.length === 0, invalid };
+}
+
+/** 将 Sync API 返回的单条事件归一化为 NormalizedUnit；缺少 ku_id 返回 null */
+export function normalizeSyncEventItem(item: SyncEventItem): NormalizedUnit | null {
+  if (!isRecord(item)) return null;
+  const kuId = asString(item.ku_id);
+  if (!kuId) return null;
+  const time = parseTime(item.time);
+  const hasStructuredTime = !!(time.event_time || time.published_at);
+  const event_time = hasStructuredTime ? time.event_time : asString(item.event_time);
+  const published_at = hasStructuredTime ? time.published_at : asString(item.published_at);
+  const summary = asString(item.summary) ?? asString(item.description) ?? "";
+  const description = asString(item.description) ?? summary;
+  const source = parseSource(item);
+  const entityIds = Array.isArray(item.entity_ids)
+    ? item.entity_ids.filter((id): id is string => typeof id === "string" && !!id.trim()).map((id) => id.trim())
+    : undefined;
+
+  return {
+    ku_id: kuId,
+    event_type: asString(item.unit_type) ?? asString(item.event_type) ?? "unknown",
+    summary,
+    description,
+    event_time,
+    published_at,
+    cluster_id: asString(item.cluster_id),
+    source_name: source.source_name,
+    source_url: source.source_url,
+    source_doc_id: source.source_doc_id,
+    evidence_texts: parseEvidenceTexts(item),
+    time_resolution: time.resolution,
+    time_grain: time.grain,
+    confidence: parseConfidence(item),
+    participants: parseParticipants(item.entities),
+    ingested_at: asString(item.ingested_at),
+    status: asString(item.status),
+    ...(entityIds ? { entity_ids: entityIds } : {}),
+    raw: item,
+  };
 }
 
 /** 提取实体画像，供搜索候选使用。名称缺失的记录丢弃 */

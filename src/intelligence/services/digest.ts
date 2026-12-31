@@ -9,7 +9,7 @@ import {
 } from "../db/repositories.js";
 import type { DigestEntry, DigestQuoteSnapshot, DigestResult, SignalLevel } from "../types.js";
 import { highestSignalLevel } from "./signal.js";
-import { reasonForUser } from "./feed.js";
+import { parseAlertMeta, reasonForUser } from "./feed.js";
 
 const HOUR_MS = 3_600_000;
 const QUOTE_TIMEOUT_MS = 5_000;
@@ -64,15 +64,18 @@ export function rowToDigestEntry(
   rows: readonly DigestItemRow[],
   options: { quietDeferred?: boolean; quoteByEntity?: Map<string, DigestQuoteSnapshot> } = {},
 ): DigestEntry {
-  const rep = selectRepresentativeRow(rows);
-  const groupSignal = highestSignalLevel(rows.map((r) => (r.signal_level as SignalLevel) || "normal"));
   const hasDirect = rows.some((r) => r.kind === "direct");
   const kind = hasDirect ? "direct" : "indirect";
   const relevantRows = hasDirect ? rows.filter((r) => r.kind === "direct") : rows;
+  const rep = selectRepresentativeRow(relevantRows);
+  const groupSignal = highestSignalLevel(rows.map((r) => (r.signal_level as SignalLevel) || "normal"));
   const names = [...new Set([rep.target_entity_name, ...relevantRows.map((r) => r.target_entity_name)])];
   const readTimes = rows.flatMap((r) => (r.read_at === null ? [] : [r.read_at]));
   const readAt = readTimes.length === rows.length ? Math.min(...readTimes) : null;
   const quote = options.quoteByEntity?.get(rep.target_entity_id) ?? null;
+  const alertMeta = kind === "indirect"
+    ? parseAlertMeta(rep.alert_meta, rep.target_canonical_name, rep.target_entity_name)
+    : null;
 
   return {
     group_key: digestGroupKey(rep),
@@ -97,6 +100,7 @@ export function rowToDigestEntry(
     read_at: readAt,
     related_count: Math.max(0, rows.length - 1),
     ...(options.quietDeferred ? { quiet_deferred: true } : {}),
+    ...(alertMeta ? { alert_meta: alertMeta } : {}),
     quote,
   };
 }

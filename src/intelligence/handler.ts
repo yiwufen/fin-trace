@@ -5,10 +5,15 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createLogger } from "../logger.js";
 import { getIntelligence, type IntelligenceModule } from "./index.js";
 import {
-  countEventsForEntity, getEntity, getEntityAliases, getWatch, listRelationsForEntity,
+  countEventsForEntity, getEntity, getEntityAliases, getRelation, getWatch,
+  listRelationsForEntity, listUserRelationWatchOverrides, setUserRelationWatch,
 } from "./db/repositories.js";
 import { validSecid } from "./services/market.js";
 import { addWatch, listWatchlist, patchWatchSettings, removeWatch } from "./services/watchlist.js";
+import {
+  BATCH_MAX_ITEMS, BATCH_MAX_TEXT_BYTES, commitBatchWatchlist, resolveBatchWatchlist,
+  type BatchAddItemInput,
+} from "./services/watchlist-batch.js";
 import {
   dismiss, entitySyncStatus, getEntityEvents, getEvidence, getFeed, getItemDetail, getSaved,
   getUnreadBreakdown, getUnreadCount, markAllRead, markReadDetailed, markUnread, setSaved, undismiss,
@@ -261,6 +266,72 @@ export async function handleIntelligenceRequest(
     return true;
   }
 
+  // ─── 批量粘贴导入自选股（固定路径先于 /watchlist/:entityId） ───
+  if (path === "/api/account/watchlist/batch-resolve" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+      return true;
+    }
+    const text = typeof body.text === "string" ? body.text : "";
+    if (!text.trim()) {
+      send(res, 400, { error: "请输入需要导入的公司名称或股票代码" });
+      return true;
+    }
+    if (Buffer.byteLength(text, "utf-8") > BATCH_MAX_TEXT_BYTES) {
+      send(res, 413, { error: "粘贴内容过长（最多 10KB）" });
+      return true;
+    }
+    const resolved = await resolveBatchWatchlist({
+      db,
+      gateway: module.gateway,
+      config: module.config,
+      market: module.market ?? null,
+    }, userId, text);
+    send(res, 200, resolved);
+    return true;
+  }
+
+  if (path === "/api/account/watchlist/batch" && method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+      return true;
+    }
+    const rawItems = Array.isArray(body.items) ? body.items : null;
+    if (!rawItems || rawItems.length === 0) {
+      send(res, 400, { error: "请至少选择一家公司进行关注" });
+      return true;
+    }
+    if (rawItems.length > BATCH_MAX_ITEMS) {
+      send(res, 400, { error: `单次最多批量关注 ${BATCH_MAX_ITEMS} 家公司` });
+      return true;
+    }
+    const items: BatchAddItemInput[] = rawItems
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      .map((x) => ({
+        entity_id: typeof x.entity_id === "string" ? x.entity_id : "",
+        ...(typeof x.query === "string" ? { query: x.query } : {}),
+      }));
+    const result = commitBatchWatchlist(db, userId, module.config, items, Date.now());
+    if (result.added.length > 0) {
+      try {
+        module.scheduler?.reconcile();
+      } catch (err) {
+        log.warn({ err: err instanceof Error ? err.message : String(err) }, "批量关注后同步任务对账失败");
+      }
+      for (const entry of result.added) {
+        void module.market?.resolve(entry.entity_id).catch(() => log.warn("行情匹配暂不可用"));
+      }
+    }
+    send(res, 200, result);
+    return true;
+  }
+
   // ─── 关注 ───
   if (path === "/api/account/watchlist" && method === "GET") {
     send(res, 200, listWatchlist(db, userId, module.config.limits.watchlist_per_user));
@@ -452,6 +523,46 @@ export async function handleIntelligenceRequest(
     }
   }
 
+  // ─── 单条关联关系监控开关（先于 /entities/:id/relations） ───
+  const entityRelationMatch = path.match(/^\/api\/account\/entities\/([^/]+)\/relations\/([^/]+)$/);
+  if (entityRelationMatch && method === "PATCH") {
+    const entityId = decodeURIComponent(entityRelationMatch[1]);
+    const relationId = decodeURIComponent(entityRelationMatch[2]);
+    const entity = getEntity(db, entityId);
+    if (!entity) {
+      send(res, 404, { error: "公司不存在" });
+      return true;
+    }
+    if (!getWatch(db, userId, entityId)) {
+      send(res, 403, { error: "请先关注该公司" });
+      return true;
+    }
+    const relation = getRelation(db, relationId);
+    if (!relation || (relation.from_id !== entityId && relation.to_id !== entityId)) {
+      send(res, 404, { error: "关联关系不存在" });
+      return true;
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      send(res, 413, { error: err instanceof Error ? err.message : "请求体无效" });
+      return true;
+    }
+    if (typeof body.enabled !== "boolean") {
+      send(res, 400, { error: "enabled 参数必须为布尔值" });
+      return true;
+    }
+    setUserRelationWatch(db, userId, entityId, relationId, body.enabled, Date.now());
+    try {
+      module.scheduler?.reconcile();
+    } catch (err) {
+      log.warn({ err: err instanceof Error ? err.message : String(err) }, "关系监控开关更新后任务对账失败");
+    }
+    send(res, 200, { ok: true, relation_id: relationId, enabled: body.enabled });
+    return true;
+  }
+
   // ─── 实体详情（动态路由放最后） ───
   const entityMatch = path.match(/^\/api\/account\/entities\/([^/]+)(\/status|\/events|\/relations|\/market|\/sync)?$/);
   if (entityMatch) {
@@ -546,7 +657,12 @@ export async function handleIntelligenceRequest(
       return true;
     }
     if (sub === "/relations" && method === "GET") {
-      send(res, 200, { items: listRelationsForEntity(db, entityId) });
+      const overrides = listUserRelationWatchOverrides(db, userId, entityId);
+      const items = listRelationsForEntity(db, entityId).map((rel) => ({
+        ...rel,
+        watch_enabled: overrides.get(rel.id) ?? true,
+      }));
+      send(res, 200, { items });
       return true;
     }
     if (sub === "/sync" && method === "POST") {

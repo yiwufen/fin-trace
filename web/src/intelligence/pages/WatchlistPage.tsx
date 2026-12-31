@@ -12,6 +12,7 @@ import { currentPath, useDebouncedValue, useInterval } from "../hooks";
 import { useMe, useWorkspace } from "../../workspace/context";
 import { companyPath, withFrom } from "../../workspace/back";
 import { Badge, Button, EmptyState, ErrorState, Loading, Toggle, inputClass } from "../components/ui";
+import { BatchImportModal } from "../components/BatchImportModal";
 
 /** kind=syncing 的提示在同步结束后自动清除，避免与「已更新」徽标并存 */
 type Notice = { tone: "ok" | "error"; text: string; kind?: "syncing" } | null;
@@ -58,6 +59,7 @@ export function WatchlistPage(): ReactNode {
   const [listError, setListError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [batchOpen, setBatchOpen] = useState(false);
   const [toast, setToast] = useState<WatchToast>(null);
   const toastSeq = useRef(0);
 
@@ -192,7 +194,7 @@ export function WatchlistPage(): ReactNode {
     }
   }, []);
 
-  const limit = watchlist?.limit ?? 10;
+  const limit = watchlist?.limit ?? 50;
   const count = watchlist?.count ?? 0;
   const remaining = watchlist?.remaining ?? 0;
   const limitReached = !!watchlist && remaining <= 0;
@@ -224,9 +226,20 @@ export function WatchlistPage(): ReactNode {
     <>
     <div className="max-w-3xl mx-auto px-4 md:px-6 py-4 md:py-6 space-y-6">
       <section className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
-        <div className="flex items-baseline justify-between gap-3">
-          <h2 className="text-sm font-semibold text-gray-800">添加关注</h2>
-          <span className="text-xs text-gray-400">{count} / {limit} 家</span>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2">
+            <h2 className="text-sm font-semibold text-gray-800">添加关注</h2>
+            <span className="text-xs text-gray-400">{count} / {limit} 家</span>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={limitReached}
+            title={limitReached ? `关注已达上限（${limit} 家）` : "粘贴多个公司简称或股票代码批量导入"}
+            onClick={() => setBatchOpen(true)}
+          >
+            批量导入
+          </Button>
         </div>
         <div className="relative mt-3">
           <svg className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -420,6 +433,17 @@ export function WatchlistPage(): ReactNode {
         )}
       </section>
     </div>
+
+    <BatchImportModal
+      open={batchOpen}
+      remainingQuota={remaining}
+      limit={limit}
+      onClose={() => setBatchOpen(false)}
+      onCompleted={() => {
+        setNotice({ tone: "ok", kind: "syncing", text: "批量导入完成，正在同步新增公司近期事件" });
+        void loadWatchlist();
+      }}
+    />
 
     {toast && (
       <div className="fixed inset-x-0 bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 z-40 flex justify-center px-4 pointer-events-none">

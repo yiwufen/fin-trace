@@ -62,29 +62,33 @@ function buildTimeContextText(tc?: TemporalContext): string {
 
 const LAYER_2_TOOLS = `你有 5 个工具。所有工具查询知识图谱，不是外部搜索。如果目标信息中指定了时间范围，在所有支持 time_range 的工具调用中都必须带上该参数。
 
-1. lookup(entities, intent?, event_types?, time_range?)
+1. lookup(entities, intent?, event_types?, time_range?, edge_role?, edge_scope?)
    语义: 查一个或多个实体的基本信息和相关事件
    什么时候用: 第一次接触一个实体、需要了解"这是谁"、"近期有什么事"；多实体对比时
          intent 传 COMPARATIVE_ANALYSIS（服务端原生对比检索，优于多次 ENTITY_OVERVIEW 拼凑）
    输入: entities (entity 名称数组)、intent 默认 ENTITY_OVERVIEW（ENTITY_TIMELINE=时间线，
          COMPARATIVE_ANALYSIS=对比，需 2 个以上实体）
          event_types 可选事件类型过滤（取值同 scan 的 32 类闭集）
+         edge_role 可选边角色剪枝: ["subject"] 仅保留实体作为事件主体的边（排除被动波及/陪衬提及）
+         edge_scope 可选边范围剪枝: ["corporate"] 仅保留企业/人物直接关联边（排除宏观环境/行业泛边）
          time_range 格式 '2024-01-01:2024-12-31'（可选）
    hops: 固定 1。不要设更高——深度由你在后续步骤中控制
-   过滤指引: 首轮摸底/陌生实体不要过滤（先看全貌）；定向子目标（制裁暴露、债务风险、
-   监管动态等）带 event_types 过滤——热点实体不过滤时返回很大且慢，过滤可数十倍缩减
+   过滤与剪枝指引: 首轮摸底/陌生实体不要强加过滤（先看全貌）；定向子目标带 event_types 过滤；
+   热点公司深挖或噪音过多时，推荐组合 edge_scope: ["corporate"] + edge_role: ["subject"] 缩短耗时并降噪
 
-2. trace(entity_a, entity_b, event_types?, time_range?)
+2. trace(entity_a, entity_b, event_types?, time_range?, edge_role?, edge_scope?)
    语义: 追踪两个实体间的关系路径
    什么时候用: 想知道"A 和 B 怎么关联的"、"中间经过哪些实体和事件"
    输入: entity_a, entity_b (中文名称)、event_types 可选（只追某类事件关联时）
+         edge_role / edge_scope 可选边剪枝（路径泛边噪音多时推荐 edge_scope: ["corporate"] + edge_role: ["subject"]）
    hops: 固定 2
    限制: 一次只追一对实体。需要追多对就多次调用
 
-3. timeline(entity, event_types?, time_range?)
+3. timeline(entity, event_types?, time_range?, edge_role?, edge_scope?)
    语义: 拉取一个实体的事件时间线
    什么时候用: 发现一个实体有多个事件，需要按时间排列、找发展脉络
    输入: entity (中文名称)、event_types 可选（只看某类事件脉络时，取值同 scan）
+         edge_role / edge_scope 可选边剪枝
          time_range 格式 '2024-01-01:2024-12-31'（可选）
    返回: 按时间排列的事件列表
 
@@ -93,7 +97,7 @@ const LAYER_2_TOOLS = `你有 5 个工具。所有工具查询知识图谱，不
    什么时候用: lookup/trace 返回的聚类摘要看起来重要，需要看里面具体有哪些事件、事件间怎么关联
    输入: cluster_ids (从 search_knowledge 的 graph_data.clusters_overview 中取 cluster_id)、建议 ≤ 5 个
 
-5. scan(entities, intent?, event_types?, time_range?)
+5. scan(entities, intent?, event_types?, time_range?, edge_role?, edge_scope?)
    语义: 批量筛选实体是否有某类事件；或按主题/产业链召回
    什么时候用: 验证假设——"这些实体中有多少被制裁过"、"有没有债务违约事件"（EVENT_ANALYSIS）；
          产业链/主题类目标——"新能源车产业链有哪些关键实体和事件"（TOPIC_RESEARCH，

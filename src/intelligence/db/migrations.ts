@@ -336,6 +336,50 @@ CREATE TABLE IF NOT EXISTS digest_cursors (
 );
 `,
   },
+  {
+    version: 13,
+    name: "sync-plane-and-indirect-alerts",
+    sql: `
+-- 1. 确定性同步游标表（支持单实体与批量 feed 断点续传）
+CREATE TABLE IF NOT EXISTS sync_cursors (
+  scope_key TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL,
+  cursor TEXT,
+  corpus_version INTEGER,
+  last_ingested_at TEXT,
+  last_sync_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- 2. 扩展共享 relations 表，承载 Neo4j 直连边元数据
+ALTER TABLE relations ADD COLUMN relation_category TEXT;
+ALTER TABLE relations ADD COLUMN subtype TEXT NOT NULL DEFAULT '';
+ALTER TABLE relations ADD COLUMN source TEXT NOT NULL DEFAULT 'inferred_local';
+ALTER TABLE relations ADD COLUMN confidence REAL;
+ALTER TABLE relations ADD COLUMN evidence_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE relations ADD COLUMN first_seen TEXT;
+ALTER TABLE relations ADD COLUMN last_seen TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_relations_from_status ON relations(from_id, verification_status);
+CREATE INDEX IF NOT EXISTS idx_relations_to_status ON relations(to_id, verification_status);
+
+-- 3. 用户级单条关联关系监控开关表（严格多用户隔离）
+CREATE TABLE IF NOT EXISTS user_relation_watches (
+  user_id TEXT NOT NULL,
+  target_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  relation_id TEXT NOT NULL REFERENCES relations(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, target_entity_id, relation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_urw_user_target
+  ON user_relation_watches(user_id, target_entity_id, enabled);
+
+-- 4. 间接关联预警三段式结构化元数据（JSON，可空，兼容存量数据）
+ALTER TABLE intelligence_items ADD COLUMN alert_meta TEXT;
+`,
+  },
 ];
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {

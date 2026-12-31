@@ -123,10 +123,17 @@ function formatToolResult(result: ToolResult, topK: number, state: ExplorationSt
     }
   }
 
+  // 注入上游告警（避免 LLM 把 ENTITY_NOT_FOUND 或图谱降级误判为确认无事件）
+  if (result.warnings && result.warnings.length > 0) {
+    for (const w of result.warnings) {
+      lines.push(`  ⚠ 上游告警 [${w.code}]: ${w.message}`);
+    }
+  }
+
   return lines.join("\n") + "\n";
 }
 
-function formatExpandResult(result: ToolResult, state: ExplorationState): string {
+export function formatExpandResult(result: ToolResult, state: ExplorationState): string {
   if (result.error || !result.data) {
     return formatToolResult(result, 0, state);
   }
@@ -135,6 +142,97 @@ function formatExpandResult(result: ToolResult, state: ExplorationState): string
   const lines: string[] = [];
   lines.push("展开聚类详情:");
 
+  // 1. 兼容真实上游 expand_graph_detail 结构（顶层 nodes / edges / paths / clusters_overview）
+  const nodes = Array.isArray(data.nodes) ? (data.nodes as Array<Record<string, unknown>>) : [];
+  const edges = Array.isArray(data.edges) ? (data.edges as Array<Record<string, unknown>>) : [];
+  const paths = Array.isArray(data.paths) ? (data.paths as Array<Record<string, unknown>>) : [];
+  const clustersOverview = Array.isArray(data.clusters_overview)
+    ? (data.clusters_overview as Array<Record<string, unknown>>)
+    : [];
+
+  if (nodes.length > 0 || paths.length > 0 || edges.length > 0 || clustersOverview.length > 0) {
+    const nodeById = new Map<string, Record<string, unknown>>();
+    const clusterNodes: Array<Record<string, unknown>> = [];
+    const entityNodes: Array<Record<string, unknown>> = [];
+
+    for (const n of nodes) {
+      const id = typeof n.id === "string" ? n.id : typeof n.entity_id === "string" ? n.entity_id : "";
+      if (id) nodeById.set(id, n);
+      const nodeType = typeof n.type === "string" ? n.type : "";
+      if (nodeType === "EventCluster") {
+        clusterNodes.push(n);
+      } else {
+        entityNodes.push(n);
+      }
+    }
+
+    if (clusterNodes.length > 0) {
+      lines.push(`  事件聚类 (${clusterNodes.length}):`);
+      for (const c of clusterNodes) {
+        const cid = typeof c.id === "string" ? c.id : typeof c.cluster_id === "string" ? c.cluster_id : "?";
+        const cname = typeof c.name === "string" ? c.name : "";
+        const ctype = typeof c.cluster_type === "string" ? c.cluster_type : "";
+        const kuIds = Array.isArray(c.member_ku_ids)
+          ? c.member_ku_ids.filter((id): id is string => typeof id === "string")
+          : [];
+        const kuPreview = kuIds.length > 0 ? ` (${kuIds.length} 条 KU: ${kuIds.slice(0, 5).join(", ")}${kuIds.length > 5 ? "..." : ""})` : "";
+        lines.push(`    - [${cid}] ${cname}${ctype ? ` <${ctype}>` : ""}${kuPreview}`);
+        const flags = state.cluster_flags.filter((f) => f.cluster_id === cid);
+        for (const flag of flags) {
+          lines.push(`      ⚠️ 数据标记 [${cid}]: ${flag.description}`);
+        }
+      }
+    } else if (clustersOverview.length > 0) {
+      lines.push(`  聚类概览 (${clustersOverview.length}):`);
+      for (const c of clustersOverview) {
+        const cid = typeof c.cluster_id === "string" ? c.cluster_id : "?";
+        const title = typeof c.title === "string" ? c.title : typeof c.summary === "string" ? c.summary : "";
+        lines.push(`    - [${cid}] ${title}`);
+      }
+    }
+
+    if (entityNodes.length > 0) {
+      const entitySummaries = entityNodes.slice(0, 20).map((e) => {
+        const name = (typeof e.name === "string" && e.name) || (typeof e.canonical_name === "string" && e.canonical_name) || "?";
+        const etype = typeof e.entity_type === "string" && e.entity_type ? `(${e.entity_type})` : "";
+        const startTag = e.is_start === true ? "[起始]" : "";
+        return `${name}${etype}${startTag}`;
+      });
+      const overflow = entityNodes.length > 20 ? `, ...共 ${entityNodes.length} 个` : "";
+      lines.push(`  关联实体 (${entityNodes.length}): ${entitySummaries.join(", ")}${overflow}`);
+    }
+
+    if (paths.length > 0) {
+      lines.push(`  关键路径 (${paths.length}):`);
+      for (const p of paths.slice(0, 15)) {
+        const startName = typeof p.start_entity_name === "string" ? p.start_entity_name : "?";
+        const clusterTitle = typeof p.cluster_title === "string" ? p.cluster_title : (typeof p.cluster_id === "string" ? p.cluster_id : "事件");
+        const neighborName = typeof p.neighbor_entity_name === "string" ? p.neighbor_entity_name : "?";
+        const kuIds = Array.isArray(p.member_ku_ids)
+          ? p.member_ku_ids.filter((id): id is string => typeof id === "string")
+          : [];
+        const kuTag = kuIds.length > 0 ? ` [${kuIds.slice(0, 3).join(", ")}]` : "";
+        lines.push(`    - ${startName} → [${clusterTitle}] → ${neighborName}${kuTag}`);
+      }
+      if (paths.length > 15) {
+        lines.push(`    ...还有 ${paths.length - 15} 条路径`);
+      }
+    } else if (edges.length > 0) {
+      lines.push(`  关联边 (${edges.length}):`);
+      for (const edge of edges.slice(0, 15)) {
+        const srcId = typeof edge.source === "string" ? edge.source : "?";
+        const tgtId = typeof edge.target === "string" ? edge.target : "?";
+        const relType = typeof edge.type === "string" ? edge.type : "RELATED";
+        const srcNode = nodeById.get(srcId);
+        const tgtNode = nodeById.get(tgtId);
+        const srcName = (srcNode && typeof srcNode.name === "string" && srcNode.name) || srcId;
+        const tgtName = (tgtNode && typeof tgtNode.name === "string" && tgtNode.name) || tgtId;
+        lines.push(`    - ${srcName} —[${relType}]→ ${tgtName}`);
+      }
+    }
+  }
+
+  // 2. 兼容历史测试 Mock 的 knowledge_units 结构
   const units = data.knowledge_units;
   if (Array.isArray(units)) {
     for (const u of units) {
@@ -150,6 +248,12 @@ function formatExpandResult(result: ToolResult, state: ExplorationState): string
         .filter(Boolean)
         .join(", ");
       lines.push(`  - [${kuId}] ${mentions}: ${summary.slice(0, 100)}`);
+    }
+  }
+
+  if (result.warnings && result.warnings.length > 0) {
+    for (const w of result.warnings) {
+      lines.push(`  ⚠ 上游告警 [${w.code}]: ${w.message}`);
     }
   }
 

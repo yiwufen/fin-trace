@@ -96,15 +96,27 @@ function DigestEntryRow({
             {formatPct(entry.quote.change_pct)}
           </span>
         )}
+        {entry.kind === "indirect" && entry.alert_meta?.actor_entity_name && (
+          <span className="text-violet-700 font-medium">← {entry.alert_meta.actor_entity_name}</span>
+        )}
         <Badge tone={entry.kind === "indirect" ? "violet" : entry.signal_level === "high" ? "red" : "blue"}>
           {eventTypeLabel(entry.event_type)}
         </Badge>
         {entry.kind === "indirect" && <Badge tone="amber">潜在影响</Badge>}
         {entry.quiet_deferred && <Badge tone="amber">夜间静默并入</Badge>}
       </div>
-      <p className="text-xs text-gray-700 mt-1 line-clamp-2 leading-relaxed">{entry.summary}</p>
-      {entry.kind === "indirect" && entry.relevance_reason && (
-        <p className="text-[11px] text-violet-700 mt-1 line-clamp-1">{entry.relevance_reason}</p>
+      {entry.kind === "indirect" && entry.alert_meta ? (
+        <div className="mt-1 space-y-0.5 text-xs leading-relaxed">
+          <p className="text-gray-800 line-clamp-2">{entry.alert_meta.who_happened}</p>
+          <p className="text-[11px] text-violet-700 line-clamp-1">{entry.alert_meta.relation_basis}</p>
+        </div>
+      ) : (
+        <>
+          <p className="text-xs text-gray-700 mt-1 line-clamp-2 leading-relaxed">{entry.summary}</p>
+          {entry.kind === "indirect" && entry.relevance_reason && (
+            <p className="text-[11px] text-violet-700 mt-1 line-clamp-1">{entry.relevance_reason}</p>
+          )}
+        </>
       )}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-gray-400">
         <span>

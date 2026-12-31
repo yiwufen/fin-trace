@@ -4,6 +4,7 @@ import { createLogger } from "../logger.js";
 import { getIntelligenceConfig, type IntelligenceConfig } from "./config.js";
 import { openIntelligenceDatabase, type IntelligenceDatabase } from "./db/database.js";
 import { IntelligenceKgGateway, type KgGatewayLike } from "./kg/gateway.js";
+import { IntelligenceSyncClient, type SyncApiClientLike } from "./kg/sync-client.js";
 import { IntelligenceScheduler } from "./jobs/scheduler.js";
 import { MarketService } from "./services/market.js";
 import { NotificationWorker } from "./services/notifier.js";
@@ -16,6 +17,7 @@ export interface IntelligenceModule {
   config: IntelligenceConfig;
   db: IntelligenceDatabase | null;
   gateway: KgGatewayLike | null;
+  syncClient?: SyncApiClientLike | null;
   market?: MarketService;
   scheduler: IntelligenceScheduler | null;
   notifier?: NotificationWorker | null;
@@ -42,11 +44,13 @@ export async function startIntelligence(): Promise<IntelligenceModule> {
 
     try {
       const db = await openIntelligenceDatabase(config.database_path);
+      const syncClient = IntelligenceSyncClient.fromConfig(config);
       const market = new MarketService(db, undefined, config.sync.feed_event_types);
       market.start(() => log.warn("行情匹配暂不可用"));
       const notifier = new NotificationWorker(db, config, { market });
       notifier.start();
       const scheduler = new IntelligenceScheduler(db, config, {
+        syncClient,
         onItemsCreated: (itemIds, meta) => {
           notifier.enqueueRealtimeForItems(itemIds, meta);
         },
@@ -58,6 +62,7 @@ export async function startIntelligence(): Promise<IntelligenceModule> {
         config,
         db,
         gateway: new IntelligenceKgGateway(config.scheduler.budget_per_hour),
+        syncClient,
         market,
         scheduler,
         notifier,

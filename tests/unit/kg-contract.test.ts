@@ -5,7 +5,7 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { EVENT_TYPES, mapToMcpCall } from "../../src/agent/tools.js";
+import { EDGE_ROLES, EDGE_SCOPES, EVENT_TYPES, mapToMcpCall } from "../../src/agent/tools.js";
 import { extractErrorPayload } from "../../src/agent/mcp-client.js";
 
 interface KgContract {
@@ -25,6 +25,14 @@ interface KgContract {
     top_k_min: number;
     top_k_max: number;
     time_range_format: string;
+  };
+  sync_api?: {
+    base_path: string;
+    cursor_format: string;
+    endpoints: string[];
+    page_limit_max: number;
+    feed_entity_ids_max: number;
+    relations_limit_max: number;
   };
   error_payload: {
     transport_is_error: boolean;
@@ -98,6 +106,14 @@ await test("extractErrorPayload 匹配契约 error_payload 字段", () => {
   const field = contract.error_payload.field;
   assert.equal(extractErrorPayload({ [field]: "bad param" }), "bad param");
   assert.equal(extractErrorPayload({ ok: true }), null);
+});
+
+await test("EDGE_ROLES / EDGE_SCOPES / sync_api 与契约一致", () => {
+  assert.deepEqual([...EDGE_ROLES].sort(), [...contract.edge_roles].sort());
+  assert.deepEqual([...EDGE_SCOPES].sort(), [...contract.edge_scopes].sort());
+  assert.ok(contract.sync_api);
+  assert.equal(contract.sync_api.base_path, "/api/sync/v1");
+  assert.equal(contract.sync_api.feed_entity_ids_max, 100);
 });
 
 if (failures.length > 0) {

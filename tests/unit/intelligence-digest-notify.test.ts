@@ -64,9 +64,10 @@ function makeConfig(overrides: Partial<IntelligenceConfig["notify"]> = {}): Inte
 await test("V12 migration: V11 存量库升级到 V12 且重复执行幂等", async () => {
   const db = await openIntelligenceDatabase(":memory:");
   try {
+    const latestVersion = MIGRATIONS[MIGRATIONS.length - 1].version;
     const version = db.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-    assert.equal(version, 12);
-    assert.equal(MIGRATIONS[MIGRATIONS.length - 1].version, 12);
+    assert.ok((version ?? 0) >= 12);
+    assert.equal(version, latestVersion);
 
     const tables = db.all<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('user_notification_settings','notification_deliveries','digest_cursors')",
@@ -75,7 +76,7 @@ await test("V12 migration: V11 存量库升级到 V12 且重复执行幂等", as
 
     // 重复执行幂等无错
     runMigrations(db);
-    assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 12);
+    assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, latestVersion);
   } finally {
     db.close();
   }

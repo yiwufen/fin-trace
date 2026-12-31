@@ -1,6 +1,6 @@
 # Tools — 5 个 KG 工具
 
-> 状态: 已实现（v3 五意图架构 + v3.1 KG 服务契约对齐 + v3.2 event_types 定向过滤 + v3.3 新 intent 接入） | 已对齐: 2e82a95 (2026-08-16)
+> 状态: 已实现（v3 五意图架构 + v3.1 KG 服务契约对齐 + v3.2 event_types 定向过滤 + v3.3 新 intent 接入 + v3.4 边剪枝 / expand 适配 / warnings 透传） | 已对齐: fin-trace#69
 >
 > 源码: `src/agent/tools.ts`。v3 删除了 v2 的 3 个 recall 内存读取工具
 > （recall_entity/recall_buffer/recall_finding）——温层已随五意图重构移除，
@@ -55,13 +55,28 @@ KG 服务端要求 `time_range` 为**双端 ISO 日期** `'YYYY-MM-DD:YYYY-MM-DD
 
 ---
 
-## 服务端错误载荷（v3.1）
+## 服务端错误载荷与 warnings 透传（v3.1 / v3.4）
 
 KG 服务把参数校验类错误作为 `{"error": "..."}` 放在**正常 content**返回
 （`isError=false`）。`mcp-client.ts` 的 `extractErrorPayload` 识别该形态并转为
 `McpDeterministicError`——**不重试、不计入 consecutiveErrors**（确定性错误重试
 必然失败；两次传参失误不应触发 degraded 废掉会话级 MCP 通道）。瞬态错误
 （超时/5xx/网络）仍走 L1/L2/L3 重试与降级链（见 [error-handling.md](error-handling.md)）。
+
+此外，上游 `search_knowledge` 在降级或部分失败时会返回 `warnings: Array<{code, message}>`
+与 `errors: string[]`。`extractWarningsPayload` 统一提取并挂载到 `ToolResult.warnings`：
+- 当轮经 `context.ts` 注入 LLM（`⚠ 上游告警 [code]: message`），避免 LLM 误判“确认无事件”；
+- 跨轮去重累积到 `ExplorationState.upstream_warnings`，最终由 `generateReliabilityNote` 写入 `reliability_note`。
+
+---
+
+## edge_role / edge_scope 边剪枝（v3.4）
+
+4 个检索工具（`lookup` / `trace` / `timeline` / `scan`）支持可选边剪枝参数，均由 `validateToolArgs` 校验闭集并在 `mapToMcpCall` 透传（未传或空数组时不发送，100% 向后兼容）：
+- `edge_role`: `["subject" | "object"]` — `subject` 仅保留实体作为事件主体的边，排除被动波及/陪衬提及；
+- `edge_scope`: `["corporate" | "environment"]` — `corporate` 仅保留企业/人物直接关联边，排除宏观环境/行业泛边。
+
+热点公司深挖或 `trace` 路径噪音过多时，推荐组合 `edge_scope: ["corporate"]` + `edge_role: ["subject"]`；首轮摸底不强加。
 
 ---
 
@@ -129,7 +144,7 @@ KG 服务把参数校验类错误作为 `{"error": "..."}` 放在**正常 conten
 ### 4. expand — 展开事件聚类详情
 
 **何时用**: lookup/trace 返回的聚类摘要看起来重要，需要看里面具体有哪些事件
-**返回**: 聚类中的完整节点（实体 + KU）、边（关系）、路径。新实体 → frontier
+**返回**: 上游 `expand_graph_detail` 返回顶层 `{ enabled, used, summary, nodes, edges, paths, clusters_overview }`（无 `graph_data` 外层包装）；`formatExpandResult` 输出聚类摘要、关联实体与关键路径，`extractAndAddEntities` 仅将 `type === "Entity"` 的节点与 `paths` 邻居实体加入 `frontier`（跳过 `EventCluster` 节点）
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|

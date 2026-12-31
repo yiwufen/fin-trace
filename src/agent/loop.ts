@@ -179,6 +179,7 @@ export function initState(
     last_tool_results_raw: [],
     tool_call_failures: 0,
     token_warnings: 0,
+    upstream_warnings: [],
     temporal_context: computeTemporalContext(),
   };
 }
@@ -519,7 +520,7 @@ function registerNameAliases(
 
 // ─── Cluster ID 提取 ───
 
-function extractClusterIds(result: ToolResult, known: Set<string>): void {
+export function extractClusterIds(result: ToolResult, known: Set<string>): void {
   const data = result.data as Record<string, unknown> | null;
   if (!data) return;
 
@@ -539,6 +540,25 @@ function extractClusterIds(result: ToolResult, known: Set<string>): void {
     for (const c of graphClusters) {
       const id = (c as Record<string, unknown>).cluster_id;
       if (typeof id === "string") { known.add(id); added++; }
+    }
+  }
+
+  // expand_graph_detail 顶层 clusters_overview 与 EventCluster 节点
+  const topClusters = data.clusters_overview;
+  if (Array.isArray(topClusters)) {
+    for (const c of topClusters) {
+      const id = (c as Record<string, unknown>).cluster_id;
+      if (typeof id === "string") { known.add(id); added++; }
+    }
+  }
+  const topNodes = data.nodes;
+  if (Array.isArray(topNodes)) {
+    for (const n of topNodes) {
+      const obj = n as Record<string, unknown>;
+      if (obj.type === "EventCluster") {
+        const id = typeof obj.cluster_id === "string" ? obj.cluster_id : typeof obj.id === "string" ? obj.id : null;
+        if (id) { known.add(id); added++; }
+      }
     }
   }
 
@@ -586,6 +606,7 @@ interface ExtractedEntity {
   entity_id?: string;
   aliases?: string[];
   type?: string;
+  source_reason?: string;
 }
 
 // 实体类型白名单：不在白名单内的类型不进入 frontier（准入控制）
@@ -598,8 +619,52 @@ const SUSPICIOUS_TYPES = new Set([
   "city", "country", "continent",  // 地理实体通常不是金融实体
 ]);
 
-function extractAndAddEntities(results: ToolResult[], state: ExplorationState): string[] {
+export function extractAndAddEntities(results: ToolResult[], state: ExplorationState): string[] {
   const extracted = new Map<string, ExtractedEntity>();
+
+  const NON_ENTITY_NODE_TYPES = new Set(["EventCluster", "Cluster", "Event"]);
+
+  const ingestGraphNodes = (nodes: unknown[]) => {
+    for (const node of nodes) {
+      const n = node as Record<string, unknown>;
+      // 仅排除非实体图节点（如 EventCluster），兼容 search_knowledge graph_data.nodes 中 type 为 Company/Person 等历史格式
+      if (typeof n.type === "string" && NON_ENTITY_NODE_TYPES.has(n.type)) continue;
+      const name = (typeof n.canonical_name === "string" && n.canonical_name) ||
+                   (typeof n.name === "string" && n.name);
+      if (!name) continue;
+      const entity_id = (typeof n.entity_id === "string" && n.entity_id) ||
+                        (typeof n.id === "string" && n.id) ||
+                        undefined;
+      const etype = typeof n.entity_type === "string"
+        ? n.entity_type
+        : (typeof n.type === "string" && n.type !== "Entity" ? n.type : undefined);
+
+      if (entity_id && name) registerNameAliases(name, undefined, entity_id, state);
+
+      if (etype && SUSPICIOUS_TYPES.has(etype.toLowerCase())) {
+        const alreadyFlagged = state.entity_flags.some(
+          (f) => f.entity_name === name && f.flag_type === "unreliable_mapping",
+        );
+        if (!alreadyFlagged) {
+          state.entity_flags.push({
+            entity_name: name,
+            flag_type: "unreliable_mapping",
+            description: `实体 "${name}" 被映射为 "${etype}"，可能为消歧错误`,
+            source_step: state.step_count,
+          });
+        }
+        continue;
+      }
+
+      const resolved = resolveName(name, state);
+      if (state.visited.has(resolved)) continue;
+
+      const key = entity_id ?? name;
+      if (!extracted.has(key)) {
+        extracted.set(key, { name, entity_id, type: etype });
+      }
+    }
+  };
 
   for (const result of results) {
     if (result.error || !result.data) continue;
@@ -681,25 +746,43 @@ function extractAndAddEntities(results: ToolResult[], state: ExplorationState): 
       }
     }
 
-    // 3. graph_data.nodes[]
+    // 3. graph_data.nodes[] 与 expand 顶层 nodes[]
     const graphData = data.graph_data as Record<string, unknown> | undefined;
-    const nodes = graphData?.nodes;
-    if (Array.isArray(nodes)) {
-      for (const node of nodes) {
-        const n = node as Record<string, unknown>;
-        const name = (typeof n.canonical_name === "string" && n.canonical_name) ||
-                     (typeof n.name === "string" && n.name);
-        if (!name) continue;
-        const entity_id = typeof n.entity_id === "string" ? n.entity_id : undefined;
+    if (Array.isArray(graphData?.nodes)) {
+      ingestGraphNodes(graphData.nodes);
+    }
+    if (Array.isArray(data.nodes)) {
+      ingestGraphNodes(data.nodes);
+    }
 
-        if (entity_id && name) registerNameAliases(name, undefined, entity_id, state);
+    // 4. expand 顶层 paths[] 邻居实体提取
+    if (Array.isArray(data.paths)) {
+      for (const p of data.paths) {
+        if (!p || typeof p !== "object") continue;
+        const pathObj = p as Record<string, unknown>;
+        const clusterTitle = typeof pathObj.cluster_title === "string" && pathObj.cluster_title
+          ? pathObj.cluster_title
+          : (typeof pathObj.cluster_id === "string" ? pathObj.cluster_id : "事件");
+        const reason = `聚类 ${clusterTitle} 展开的关联实体`;
 
-        const resolved = resolveName(name, state);
-        if (state.visited.has(resolved)) continue;
-
-        const key = entity_id ?? name;
-        if (!extracted.has(key)) {
-          extracted.set(key, { name, entity_id });
+        const pairs: Array<[unknown, unknown]> = [
+          [pathObj.neighbor_entity_name, pathObj.neighbor_entity_id],
+          [pathObj.start_entity_name, pathObj.start_entity_id],
+        ];
+        for (const [rawName, rawId] of pairs) {
+          const name = typeof rawName === "string" ? rawName.trim() : "";
+          if (!name) continue;
+          const entity_id = typeof rawId === "string" && rawId.trim() ? rawId.trim() : undefined;
+          if (entity_id) registerNameAliases(name, undefined, entity_id, state);
+          const resolved = resolveName(name, state);
+          if (state.visited.has(resolved)) continue;
+          const key = entity_id ?? name;
+          const existing = extracted.get(key);
+          if (existing) {
+            existing.source_reason = reason;
+          } else {
+            extracted.set(key, { name, entity_id, source_reason: reason });
+          }
         }
       }
     }
@@ -710,7 +793,7 @@ function extractAndAddEntities(results: ToolResult[], state: ExplorationState): 
     entity_id: ex.entity_id,
     name: ex.name,
     source: "tool_result",
-    source_reason: "工具返回中发现",
+    source_reason: ex.source_reason ?? "工具返回中发现",
     type: mapEntityType(ex.type),
   }));
 
@@ -1263,11 +1346,22 @@ async function handleExploring(
   const results = await executeToolCalls(callsToExecute, mcpClient, state);
 
   if (signal?.aborted) return;
-  // 归档原始事件 + 提取 cluster IDs
+  // 归档原始事件 + 提取 cluster IDs + 累积上游降级告警
   for (const result of results) {
     if (isMcpTool(result.tool_name)) {
       extractClusterIds(result, state.known_clusters);
       archiveRawEvents(result, state);
+    }
+    if (result.warnings && result.warnings.length > 0) {
+      const target = state.upstream_warnings ?? (state.upstream_warnings = []);
+      const seen = new Set(target.map((w) => `${w.code}\0${w.message}`));
+      for (const w of result.warnings) {
+        const key = `${w.code}\0${w.message}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          target.push(w);
+        }
+      }
     }
   }
 

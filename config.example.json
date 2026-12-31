@@ -40,6 +40,14 @@
       "top_k": 100,
       "request_timeout_ms": 25000,
       "max_calls_per_job": 40,
+      "sync_api_enabled": true,
+      "sync_api_base_url": "",
+      "sync_api_timeout_ms": 15000,
+      "sync_api_page_limit": 100,
+      "sync_api_max_pages": 10,
+      "sync_api_relations_limit": 100,
+      "sync_api_min_relation_confidence": 0.5,
+      "sync_api_fallback_cooldown_ms": 600000,
       "feed_event_types": [
         "restructuring", "ipo", "shareholding_change", "equity_pledge", "dividend", "company_establishment",
         "investment", "financial_performance", "product_launch", "business_strategy", "executive_change",
@@ -48,8 +56,8 @@
       ]
     },
     "limits": {
-      "watchlist_per_user": 10,
-      "relations_per_entity": 5
+      "watchlist_per_user": 50,
+      "relations_per_entity": 15
     },
     "search": {
       "min_query_length": 2,

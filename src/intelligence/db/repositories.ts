@@ -4,8 +4,8 @@
 import { randomUUID } from "node:crypto";
 import type { IntelligenceDatabase, SqlParam } from "../db/database.js";
 import type {
-  DismissReason, EntityRecord, EventParticipant, EventRecord, FeedTopic, IntelligenceKind, ImpactStatus,
-  IntelligencePathRecord, RelationRecord, SignalLevel, SyncStatus, SyncStatusKind, WatchSettings,
+  DismissReason, EntityRecord, EventParticipant, EventRecord, FeedTopic, IndirectAlertMeta, IntelligenceKind, ImpactStatus,
+  IntelligencePathRecord, RelationCategory, RelationRecord, SignalLevel, SyncStatus, SyncStatusKind, WatchSettings,
 } from "../types.js";
 import {
   computeSignalLevelForItem, eventTypesForTopics, recomputeSignalLevelForItem, recomputeSignalLevelsForEvent,
@@ -51,12 +51,20 @@ interface EventEntityRow {
 interface ItemRow {
   id: string; target_entity_id: string; event_id: string; kind: string; signal_level: string;
   title: string; summary: string; relevance_reason: string; impact_status: string;
+  alert_meta?: string | null;
   created_at: number; updated_at: number;
 }
 interface RelationRow {
   id: string; from_id: string; to_id: string; type: string; verification_status: string;
   valid_from: string | null; valid_to: string | null; reviewed_at: number | null; updated_at: number;
   last_sync_at: number | null;
+  relation_category?: string | null;
+  subtype?: string | null;
+  source?: string | null;
+  confidence?: number | null;
+  evidence_count?: number | null;
+  first_seen?: string | null;
+  last_seen?: string | null;
 }
 interface UserStateRow {
   user_id: string; item_id: string; read_at: number | null; saved_at: number | null;
@@ -259,6 +267,20 @@ export function searchEntitiesLocal(db: IntelligenceDatabase, query: string, lim
 export function findEntityByKgId(db: IntelligenceDatabase, kgEntityId: string): EntityRecord | null {
   const row = db.get<EntityRow>("SELECT * FROM entities WHERE kg_entity_id = ?", kgEntityId);
   return row ? toEntityRecord(row) : null;
+}
+
+/** 按 A/H 股代码或标准 secid 查本地已绑定实体（供批量导入快速命中） */
+export function findEntitiesByMarketCode(db: IntelligenceDatabase, code: string): EntityRecord[] {
+  const trimmed = code.trim();
+  if (!trimmed) return [];
+  const rows = db.all<EntityRow>(
+    `SELECT * FROM entities
+     WHERE market_symbol = ? OR market_secid = ?
+     ORDER BY market_authoritative DESC, canonical_name ASC
+     LIMIT 5`,
+    trimmed, trimmed,
+  );
+  return rows.map(toEntityRecord);
 }
 
 /** 名称与档案名（canonical）或别名（alias）完全一致（忽略大小写、空白与间隔号）的实体；最多取 2 个用于判断是否唯一 */
@@ -831,6 +853,8 @@ export interface ItemUpsert {
   summary: string; relevance_reason: string; impact_status?: ImpactStatus;
   /** 间接线索时关联方实体 ID，用于即时计算 signal_level */
   actor_entity_id?: string | null;
+  /** 间接关联预警三段式结构化元数据 */
+  alert_meta?: IndirectAlertMeta | null;
 }
 
 export function upsertIntelligenceItem(db: IntelligenceDatabase, item: ItemUpsert, now = Date.now()): { id: string; created: boolean } {
@@ -846,19 +870,23 @@ export function upsertIntelligenceItem(db: IntelligenceDatabase, item: ItemUpser
       kind: item.kind,
       actorEntityId: item.actor_entity_id,
     });
+    const alertMetaJson = item.alert_meta ? JSON.stringify(item.alert_meta) : null;
     if (existing) {
-      if (existing.signal_level !== signalLevel) {
-        db.run("UPDATE intelligence_items SET signal_level = ? WHERE id = ?", signalLevel, existing.id);
+      if (existing.signal_level !== signalLevel || (alertMetaJson && !existing.alert_meta)) {
+        db.run(
+          "UPDATE intelligence_items SET signal_level = ?, alert_meta = COALESCE(alert_meta, ?), updated_at = ? WHERE id = ?",
+          signalLevel, alertMetaJson, now, existing.id,
+        );
       }
       return { id: existing.id, created: false };
     }
     const id = `item_${randomUUID()}`;
     db.run(
       `INSERT INTO intelligence_items
-         (id, target_entity_id, event_id, kind, signal_level, title, summary, relevance_reason, impact_status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, target_entity_id, event_id, kind, signal_level, title, summary, relevance_reason, impact_status, alert_meta, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, item.target_entity_id, item.event_id, item.kind, signalLevel, item.title, item.summary,
-      item.relevance_reason, item.impact_status ?? "unknown", now, now,
+      item.relevance_reason, item.impact_status ?? "unknown", alertMetaJson, now, now,
     );
     return { id, created: true };
   });
@@ -884,6 +912,15 @@ const FEED_SORT_AT = "COALESCE(ev.sort_at, ev.first_seen_at)";
 const FEED_GROUP_KEY = "COALESCE(ev.cluster_id, 'ku:' || ev.ku_id)";
 /** 未忽略条件 */
 const FEED_NOT_DISMISSED = "st.dismissed_at IS NULL";
+/** 单条关联关系监控开关过滤：用户显式关闭某条关系（enabled = 0）后，该关系产生的间接预警不进入情报流/未读/速览/推送 */
+const FEED_RELATION_WATCH_ENABLED = `(i.kind != 'indirect' OR NOT EXISTS (
+  SELECT 1 FROM intelligence_paths ip
+  JOIN user_relation_watches urw
+    ON urw.relation_id = ip.relation_id
+   AND urw.target_entity_id = i.target_entity_id
+   AND urw.user_id = w.user_id
+  WHERE ip.item_id = i.id AND ip.position = 0 AND urw.enabled = 0
+))`;
 /**
  * 未读判定：
  * 1. 未忽略（已忽略条目退出未读数与未读筛选）
@@ -985,6 +1022,7 @@ function appendFeedBaseFilters(
 ): void {
   const visibility: KindVisibility = listKindVisibility(db, q.userId);
   where.push(kindVisibilitySql("i", visibility, params));
+  where.push(FEED_RELATION_WATCH_ENABLED);
   if (!q.includeDismissed) {
     where.push(FEED_NOT_DISMISSED);
   }
@@ -1148,6 +1186,7 @@ export function listSiblingRows(db: IntelligenceDatabase, userId: string, itemId
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
      WHERE i.id != ?
        AND ${visibilitySql}
+       AND ${FEED_RELATION_WATCH_ENABLED}
        AND (i.event_id = origin.ku_id OR (origin.cluster_id IS NOT NULL AND ev.cluster_id = origin.cluster_id))
      ORDER BY sort_at DESC, i.created_at DESC, i.id DESC`,
     ...params,
@@ -1203,7 +1242,7 @@ export function unreadByEntity(db: IntelligenceDatabase, userId: string): Map<st
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN events ev ON ev.ku_id = i.event_id
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD} AND i.signal_level != 'low' AND ${visibility} GROUP BY i.target_entity_id`,
+     WHERE ${FEED_UNREAD} AND i.signal_level != 'low' AND ${visibility} AND ${FEED_RELATION_WATCH_ENABLED} GROUP BY i.target_entity_id`,
     ...params,
   );
   return new Map(rows.map(({ id, n }) => [id, n]));
@@ -1219,7 +1258,7 @@ export function countUnread(db: IntelligenceDatabase, userId: string, includeLow
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      JOIN events ev ON ev.ku_id = i.event_id
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD}${lowClause} AND ${visibilitySql}`,
+     WHERE ${FEED_UNREAD}${lowClause} AND ${visibilitySql} AND ${FEED_RELATION_WATCH_ENABLED}`,
     ...params,
   );
   return row?.n ?? 0;
@@ -1244,7 +1283,7 @@ export function countUnreadBreakdown(
        JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
        JOIN events ev ON ev.ku_id = i.event_id
        LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-       WHERE ${FEED_UNREAD}${extraCondition} AND ${visibilitySql}`,
+       WHERE ${FEED_UNREAD}${extraCondition} AND ${visibilitySql} AND ${FEED_RELATION_WATCH_ENABLED}`,
       ...params,
     );
     return row?.n ?? 0;
@@ -1265,7 +1304,7 @@ export function listUnreadItemIds(db: IntelligenceDatabase, userId: string, enti
     `SELECT i.id FROM intelligence_items i
      JOIN watchlists w ON w.entity_id = i.target_entity_id AND w.user_id = ?
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = ?
-     WHERE ${FEED_UNREAD} AND ${visibilitySql}${entityClause}`,
+     WHERE ${FEED_UNREAD} AND ${visibilitySql} AND ${FEED_RELATION_WATCH_ENABLED}${entityClause}`,
     ...params,
   ).map((r) => r.id);
 }
@@ -1403,6 +1442,13 @@ export interface RelationUpsert {
   from_id: string; to_id: string; type: string;
   verification_status: RelationRecord["verification_status"];
   valid_from?: string | null; valid_to?: string | null;
+  relation_category?: RelationCategory | null;
+  subtype?: string;
+  source?: "neo4j_sync" | "inferred_local";
+  confidence?: number | null;
+  evidence_count?: number;
+  first_seen?: string | null;
+  last_seen?: string | null;
 }
 
 export function upsertRelation(db: IntelligenceDatabase, relation: RelationUpsert, now = Date.now()): string {
@@ -1411,21 +1457,47 @@ export function upsertRelation(db: IntelligenceDatabase, relation: RelationUpser
       "SELECT * FROM relations WHERE from_id = ? AND to_id = ? AND type = ?",
       relation.from_id, relation.to_id, relation.type,
     );
+    const category = relation.relation_category ?? null;
+    const subtype = relation.subtype ?? "";
+    const source = relation.source ?? "inferred_local";
+    const confidence = typeof relation.confidence === "number" && Number.isFinite(relation.confidence) ? relation.confidence : null;
+    const evidenceCount = typeof relation.evidence_count === "number" && Number.isFinite(relation.evidence_count) ? Math.max(0, Math.floor(relation.evidence_count)) : 0;
+    const firstSeen = relation.first_seen ?? null;
+    const lastSeen = relation.last_seen ?? null;
+
     if (existing) {
       db.run(
-        "UPDATE relations SET verification_status = ?, valid_from = COALESCE(?, valid_from), valid_to = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
+        `UPDATE relations
+         SET verification_status = ?,
+             valid_from = COALESCE(?, valid_from),
+             valid_to = ?,
+             reviewed_at = ?,
+             relation_category = COALESCE(?, relation_category),
+             subtype = CASE WHEN ? != '' THEN ? ELSE subtype END,
+             source = CASE WHEN ? = 'neo4j_sync' THEN 'neo4j_sync' ELSE source END,
+             confidence = COALESCE(?, confidence),
+             evidence_count = MAX(evidence_count, ?),
+             first_seen = COALESCE(first_seen, ?),
+             last_seen = COALESCE(?, last_seen),
+             updated_at = ?
+         WHERE id = ?`,
         relation.verification_status, relation.valid_from ?? null, relation.valid_to ?? null,
-        relation.verification_status === "explicit" ? now : existing.reviewed_at, now, existing.id,
+        relation.verification_status === "explicit" ? now : existing.reviewed_at,
+        category, subtype, subtype, source, confidence, evidenceCount, firstSeen, lastSeen,
+        now, existing.id,
       );
       return existing.id;
     }
     const id = `rel_${randomUUID()}`;
     db.run(
-      `INSERT INTO relations (id, from_id, to_id, type, verification_status, valid_from, valid_to, reviewed_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO relations
+         (id, from_id, to_id, type, verification_status, valid_from, valid_to, reviewed_at,
+          relation_category, subtype, source, confidence, evidence_count, first_seen, last_seen, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, relation.from_id, relation.to_id, relation.type, relation.verification_status,
       relation.valid_from ?? null, relation.valid_to ?? null,
-      relation.verification_status === "explicit" ? now : null, now,
+      relation.verification_status === "explicit" ? now : null,
+      category, subtype, source, confidence, evidenceCount, firstSeen, lastSeen, now,
     );
     return id;
   });
@@ -1449,6 +1521,7 @@ function relationRecord(db: IntelligenceDatabase, row: RelationRow): RelationRec
   const from = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.from_id);
   const to = db.get<EntityRow>("SELECT * FROM entities WHERE id = ?", row.to_id);
   const evidence = db.all<{ ku_id: string }>("SELECT ku_id FROM relation_evidence WHERE relation_id = ?", row.id);
+  const evidenceKuIds = evidence.map((e) => e.ku_id);
   return {
     id: row.id,
     from_id: row.from_id,
@@ -1456,11 +1529,18 @@ function relationRecord(db: IntelligenceDatabase, row: RelationRow): RelationRec
     to_id: row.to_id,
     to_name: to?.canonical_name ?? row.to_id,
     type: row.type,
+    relation_category: (row.relation_category as RelationCategory | null | undefined) ?? null,
+    subtype: row.subtype ?? "",
+    source: row.source === "neo4j_sync" ? "neo4j_sync" : "inferred_local",
+    confidence: typeof row.confidence === "number" ? row.confidence : null,
+    evidence_count: Math.max(row.evidence_count ?? 0, evidenceKuIds.length),
+    first_seen: row.first_seen ?? null,
+    last_seen: row.last_seen ?? null,
     verification_status: row.verification_status as RelationRecord["verification_status"],
     valid_from: row.valid_from,
     valid_to: row.valid_to,
     reviewed_at: row.reviewed_at,
-    evidence_ku_ids: evidence.map((e) => e.ku_id),
+    evidence_ku_ids: evidenceKuIds,
     updated_at: row.updated_at,
     last_sync_at: row.last_sync_at ?? null,
   };
@@ -1566,6 +1646,7 @@ export function queryDigestRows(db: IntelligenceDatabase, q: DigestRowsQuery): D
   const visibility = listKindVisibility(db, q.userId);
   const where: string[] = [
     kindVisibilitySql("i", visibility, params),
+    FEED_RELATION_WATCH_ENABLED,
     FEED_NOT_DISMISSED,
   ];
   if (!q.indirectEnabled) {
@@ -1627,6 +1708,7 @@ export function listRealtimeCandidatesForItemIds(
      LEFT JOIN user_item_states st ON st.item_id = i.id AND st.user_id = w.user_id
      WHERE i.id IN (${uniq.map(() => "?").join(",")})
        AND st.dismissed_at IS NULL
+       AND ${FEED_RELATION_WATCH_ENABLED}
        AND (w.baseline_ms IS NULL OR i.created_at >= w.baseline_ms)`,
     ...uniq,
   );
@@ -1919,4 +2001,132 @@ export function upsertDigestCursor(db: IntelligenceDatabase, row: DigestCursorRo
 export function pruneOldNotificationData(db: IntelligenceDatabase, cutoffMs: number): void {
   db.run("DELETE FROM notification_deliveries WHERE created_at < ?", cutoffMs);
   db.run("DELETE FROM digest_cursors WHERE updated_at < ?", cutoffMs);
+}
+
+// ─── #69 确定性同步游标、单条关系监控开关与间接预警频控 ───
+
+export interface SyncCursorRow {
+  scope_key: string;
+  endpoint: string;
+  cursor: string | null;
+  corpus_version: number | null;
+  last_ingested_at: string | null;
+  last_sync_at: number;
+  updated_at: number;
+}
+
+export function getSyncCursor(db: IntelligenceDatabase, scopeKey: string): SyncCursorRow | null {
+  return db.get<SyncCursorRow>("SELECT * FROM sync_cursors WHERE scope_key = ?", scopeKey) ?? null;
+}
+
+export function upsertSyncCursor(
+  db: IntelligenceDatabase,
+  row: {
+    scope_key: string;
+    endpoint: string;
+    cursor: string | null;
+    corpus_version?: number | null;
+    last_ingested_at?: string | null;
+  },
+  now = Date.now(),
+): void {
+  db.run(
+    `INSERT INTO sync_cursors (scope_key, endpoint, cursor, corpus_version, last_ingested_at, last_sync_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(scope_key) DO UPDATE SET
+       endpoint = excluded.endpoint,
+       cursor = COALESCE(excluded.cursor, sync_cursors.cursor),
+       corpus_version = COALESCE(excluded.corpus_version, sync_cursors.corpus_version),
+       last_ingested_at = COALESCE(excluded.last_ingested_at, sync_cursors.last_ingested_at),
+       last_sync_at = excluded.last_sync_at,
+       updated_at = excluded.updated_at`,
+    row.scope_key, row.endpoint, row.cursor, row.corpus_version ?? null, row.last_ingested_at ?? null, now, now,
+  );
+}
+
+export function deleteSyncCursor(db: IntelligenceDatabase, scopeKey: string): void {
+  db.run("DELETE FROM sync_cursors WHERE scope_key = ?", scopeKey);
+}
+
+/** 返回某用户对某目标公司显式关闭/开启的关系覆盖表（relation_id -> enabled） */
+export function listUserRelationWatchOverrides(
+  db: IntelligenceDatabase, userId: string, targetEntityId: string,
+): Map<string, boolean> {
+  const rows = db.all<{ relation_id: string; enabled: number }>(
+    "SELECT relation_id, enabled FROM user_relation_watches WHERE user_id = ? AND target_entity_id = ?",
+    userId, targetEntityId,
+  );
+  return new Map(rows.map((r) => [r.relation_id, r.enabled === 1] as const));
+}
+
+export function setUserRelationWatch(
+  db: IntelligenceDatabase,
+  userId: string,
+  targetEntityId: string,
+  relationId: string,
+  enabled: boolean,
+  now = Date.now(),
+): void {
+  db.run(
+    `INSERT INTO user_relation_watches (user_id, target_entity_id, relation_id, enabled, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, target_entity_id, relation_id) DO UPDATE SET
+       enabled = excluded.enabled,
+       updated_at = excluded.updated_at`,
+    userId, targetEntityId, relationId, enabled ? 1 : 0, now,
+  );
+}
+
+/** 判断某条关系是否至少被一位开启间接提醒的活跃关注者监控（无覆盖记录默认开启） */
+export function isRelationWatchedByAnyActiveUser(
+  db: IntelligenceDatabase,
+  targetEntityId: string,
+  relationId: string,
+  activeIndirectUserIds: readonly string[],
+): boolean {
+  if (activeIndirectUserIds.length === 0) return false;
+  const disabled = new Set(
+    db.all<{ user_id: string }>(
+      `SELECT user_id FROM user_relation_watches
+       WHERE target_entity_id = ? AND relation_id = ? AND enabled = 0`,
+      targetEntityId, relationId,
+    ).map((r) => r.user_id),
+  );
+  return activeIndirectUserIds.some((uid) => !disabled.has(uid));
+}
+
+/** 统计 24h 内某用户针对同一目标公司×同一关联方已入队/发送的实时间接关联预警条目数（按 event_group_key 去重） */
+export function countRecentIndirectRealtimePushes(
+  db: IntelligenceDatabase,
+  userId: string,
+  targetEntityId: string,
+  actorEntityId: string,
+  sinceMs: number,
+): number {
+  const rows = db.all<{ event_group_key: string | null; item_id: string | null; payload_json: string }>(
+    `SELECT DISTINCT event_group_key, item_id, payload_json
+     FROM notification_deliveries
+     WHERE user_id = ?
+       AND kind = 'realtime'
+       AND status IN ('pending', 'sending', 'sent')
+       AND created_at >= ?`,
+    userId, sinceMs,
+  );
+  const seenGroups = new Set<string>();
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as {
+        kind?: string;
+        entry?: { kind?: string; target_entity_id?: string; alert_meta?: { actor_entity_id?: string } | null };
+      };
+      const entry = parsed?.entry;
+      if (!entry || entry.kind !== "indirect") continue;
+      if (entry.target_entity_id !== targetEntityId) continue;
+      if (entry.alert_meta?.actor_entity_id !== actorEntityId) continue;
+      seenGroups.add(row.event_group_key ?? row.item_id ?? String(seenGroups.size));
+    } catch {
+      // ignore malformed payload
+    }
+  }
+  return seenGroups.size;
 }
