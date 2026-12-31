@@ -907,6 +907,72 @@ await test("P1-1 修复：同版 / 旧版快照重放不恢复已删除的参与
   db.close();
 });
 
+await test("P1 复核修复：严格较旧的快照整条跳过——不回滚已更正的 event_type / 摘要，分类、可见性与 hidden_low_count 稳定；同版重放与无快照 MCP 增量沿用既有语义", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const now = Date.parse("2026-12-30T10:00:00Z");
+  const boe = ensureEntity(db, { kg_entity_id: "kg_boe", canonical_name: "京东方科技集团股份有限公司", aliases: ["京东方A"], entity_type: "Company" }, now);
+  insertWatch(db, "u_type", boe.id, { notify_direct: true, notify_indirect: true }, now);
+  const base = {
+    ku_id: "ku_type", ingested_at: "2026-12-29T01:00:00Z",
+    time: { event_time: "2026-12-29T00:00:00Z", event_time_resolution: "exact", time_grain: "day" },
+  };
+  const actor = { mention: "京东方A", entity_id: "kg_boe", entity_type: "Company", role: "actor" };
+  const feedQuery = () => getFeed(db, "u_type", DEFAULT_INTELLIGENCE_CONFIG, { kind: null, unreadOnly: false, cursor: null, limit: 20 });
+  const eventRow = () => db.get<{ event_type: string; summary: string; participant_snapshot_at: number | null }>(
+    "SELECT event_type, summary, participant_snapshot_at FROM events WHERE ku_id = ?", "ku_type",
+  );
+  const itemRow = (id: string) => getItemRow(db, id);
+
+  // 旧版：meeting（固有低信号噪音类型）→ low，默认隐藏
+  const v1 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T02:00:00Z", unit_type: "meeting", summary: "业绩说明会", description: "业绩说明会", entities: [actor] })!;
+  assert.equal(persistUnits(db, [v1], now), 1);
+  const item = upsertIntelligenceItem(db, { target_entity_id: boe.id, event_id: "ku_type", kind: "direct", title: "t", summary: "s", relevance_reason: "直连" }, now);
+  assert.equal(itemRow(item.id)?.signal_level, "low");
+  let feed = feedQuery();
+  assert.equal(feed.response.items.length, 0);
+  assert.equal(feed.response.hidden_low_count, 1);
+
+  // 新版：上游把同一 KU 更正为 debt_default（摘要也不同）→ high，显示 1 条
+  const v2 = normalizeSyncEventItem({ ...base, updated_at: "2026-12-29T03:00:00Z", unit_type: "debt_default", summary: "债务违约", description: "债务违约", entities: [actor] })!;
+  assert.equal(persistUnits(db, [v2], now + 1_000), 0);
+  assert.equal(eventRow()?.event_type, "debt_default");
+  assert.equal(eventRow()?.summary, "债务违约");
+  assert.equal(itemRow(item.id)?.signal_level, "high");
+  feed = feedQuery();
+  assert.equal(feed.response.items.length, 1);
+  assert.equal(feed.response.hidden_low_count, 0);
+
+  // 重放旧版 v1（meeting / 旧摘要 / 同样的 actor）：事件字段、参与方、版本、分类与统计全部保持新版
+  assert.equal(persistUnits(db, [v1], now + 2_000), 0, "旧快照不产生新事件");
+  assert.equal(eventRow()?.event_type, "debt_default", "旧快照不得回滚 event_type");
+  assert.equal(eventRow()?.summary, "债务违约", "旧快照不得回滚摘要");
+  assert.equal(eventRow()?.participant_snapshot_at, v2.participant_snapshot_at ?? null);
+  assert.equal(listEventEntities(db, "ku_type").length, 1);
+  assert.equal(listEventEntities(db, "ku_type")[0]?.role, "actor");
+  assert.equal(itemRow(item.id)?.signal_level, "high");
+  feed = feedQuery();
+  assert.equal(feed.response.items.length, 1);
+  assert.equal(feed.response.hidden_low_count, 0);
+
+  // 同版重放：内容相同，无变化、无重复
+  assert.equal(persistUnits(db, [v2], now + 3_000), 0);
+  assert.equal(eventRow()?.event_type, "debt_default");
+  assert.equal(listEventEntities(db, "ku_type").length, 1);
+  assert.equal(itemRow(item.id)?.signal_level, "high");
+
+  // 无快照版本的 MCP 增量沿用旧语义：事件字段照常 upsert，参与方只补充新 mention、不覆盖权威角色
+  const mcp: NormalizedUnit = {
+    ...v2, participant_snapshot_at: null, event_type: "regulatory_action", summary: "监管问询",
+    participants: [{ ...actor, role: "主体" }, { mention: "新提及公司", entity_id: "kg_new", entity_type: "Company", role: "合作方" }],
+  };
+  persistUnits(db, [mcp], now + 4_000);
+  assert.equal(eventRow()?.event_type, "regulatory_action", "MCP 增量仍按旧语义更新事件字段");
+  assert.equal(eventRow()?.participant_snapshot_at, v2.participant_snapshot_at ?? null, "增量不改快照版本");
+  assert.equal(listEventEntities(db, "ku_type").find((r) => r.mention === "京东方A")?.role, "actor");
+  assert.equal(listEventEntities(db, "ku_type").length, 2);
+  db.close();
+});
+
 if (failures.length > 0) {
   console.error(`\n✗ ${failures.length} 个测试失败:`);
   for (const f of failures) console.error(`  - ${f}`);

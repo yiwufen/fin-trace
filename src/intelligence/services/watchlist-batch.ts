@@ -5,7 +5,7 @@ import type { IntelligenceDatabase } from "../db/database.js";
 import type { IntelligenceConfig } from "../config.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
 import {
-  countWatches, findEntitiesByMarketCode, getEntityAliases, isValidMarketSecid, listWatches,
+  countWatches, findEntitiesByMarketCode, getEntityAliases, getEntityMarketBinding, isValidMarketSecid, listWatches,
 } from "../db/repositories.js";
 import {
   isOrganizationType, nameKey, searchEntities, type EntitySearchContext, type EntitySearchResult, type SyncSearchClientLike,
@@ -232,12 +232,50 @@ function resolveSyncName(token: ParsedBatchToken, result: EntitySearchResult, wa
   };
 }
 
-/** 旧链路名称结果的分类（与 #69 行为一致）：唯一精确 → 唯一可订阅 → 歧义手选 → 未找到 */
+/** 候选主体的行情绑定与显式交易所的关系 */
+export type MarketRelation = "match" | "conflict" | "unknown";
+
+/**
+ * 显式交易所身份必须贯穿到最终自动选择：
+ * - 无有效行情绑定 → unknown（市场未知：可手选，不自动命中）
+ * - 显式 SH / SZ / HK（有完整 secid）：绑定 secid 相等 → match，否则 conflict
+ * - 显式 BJ：沪深港 secid 无法表示北交所；沪 / 港绑定（1.x / 116.x）可断定为其他交易所 → conflict，
+ *   0.x 市场无法区分深 / 京 → unknown（只可手选，绝不把裸数字单结果视作已验证）
+ */
+export function marketRelation(db: IntelligenceDatabase, entityId: string, token: ParsedBatchToken): MarketRelation {
+  const binding = getEntityMarketBinding(db, entityId);
+  if (!binding) return "unknown";
+  if (token.secid !== null) return binding.secid === token.secid ? "match" : "conflict";
+  return binding.secid.startsWith("0.") ? "unknown" : "conflict";
+}
+
+/**
+ * 旧链路名称结果的分类（与 #69 行为一致）：唯一精确 → 唯一可订阅 → 歧义手选 → 未找到。
+ * 显式交易所的代码词条（token.exchange 非空）先按 marketRelation 过滤：conflict 的候选既不预选也不展示；
+ * 只在 match（绑定 secid 与输入一致）唯一时自动命中；只有 unknown 候选时留给手选，没有候选则未找到
+ */
 function classifyLegacyNameResult(
   token: ParsedBatchToken, result: EntitySearchResult, queryForKg: string, watchedIds: Set<string>,
+  db?: IntelligenceDatabase, manualCandidates: EntityCandidate[] = [],
 ): BatchResolveItem {
   const base = { raw: token.raw, normalized_code: token.normalizedCode };
-  const subscribable = result.candidates.filter((c) => c.subscribable);
+  const explicit = token.exchange !== null && !!db;
+  let subscribable = result.candidates.filter((c) => c.subscribable);
+  if (explicit) {
+    const ranked = subscribable.map((candidate) => ({ candidate, relation: marketRelation(db, candidate.id, token) }));
+    const matches = ranked.filter((r) => r.relation === "match").map((r) => r.candidate);
+    const pool = ranked.filter((r) => r.relation !== "conflict").map((r) => r.candidate);
+    for (const extra of manualCandidates) {
+      if (!pool.some((c) => c.id === extra.id)) pool.push(extra);
+    }
+    const asHit = (hit: EntityCandidate): BatchResolveItem => ({ ...base, status: watchedIds.has(hit.id) ? "already_watched" : "matched", matched_entity: hit });
+    if (matches.length === 1) return asHit(matches[0]);
+    if (matches.length > 1) return { ...base, status: "ambiguous", candidates: matches.slice(0, 5), reason: "代码命中多个主体，请手动确认" };
+    if (pool.length === 0) {
+      return { ...base, status: "not_found", reason: result.degraded ? "图谱搜索暂时不可用" : "未找到与该交易所代码一致的公司" };
+    }
+    return { ...base, status: "ambiguous", candidates: pool.slice(0, 5), reason: "无法确认候选的交易所与输入代码一致，请手动确认" };
+  }
   if (subscribable.length === 0) {
     const blocked = result.candidates.find((c) => !c.subscribable);
     return {
@@ -266,7 +304,10 @@ function classifyLegacyNameResult(
   };
 }
 
-/** legacy 分支：A/H 股代码先查本地 market_symbol/market_secid，未命中时经行情搜索换取股票简称再查 KG；显式交易所的代码全程只认同 secid 的主体 */
+/**
+ * legacy 分支：A/H 股代码先查本地 market_symbol/market_secid，未命中时经行情搜索换取股票简称再查 KG。
+ * 显式交易所的代码全程保留身份：本地命中、行情结果与最终 KG 自动选择都只认 marketRelation=match，市场未知的候选只留给手选
+ */
 async function legacyResolveOneToken(
   token: ParsedBatchToken,
   searchCtx: EntitySearchContext,
@@ -274,14 +315,17 @@ async function legacyResolveOneToken(
   market: MarketSearchLike | null | undefined,
   now: number,
 ): Promise<BatchResolveItem> {
-  // 1. A/H 股代码优先查本地 market_symbol/market_secid；显式交易所按完整 secid 查，不自动预选其他交易所的主体
+  // 1. A/H 股代码优先查本地 market_symbol/market_secid：A/H 显式代码按完整 secid 查；BJ 只能按裸数字查，命中结果须经 marketRelation 分流
   let queryForKg = token.raw;
+  const explicit = token.exchange !== null;
+  const manualCandidates: EntityCandidate[] = [];
   if (token.normalizedCode) {
-    const byCode = findEntitiesByMarketCode(searchCtx.db, token.secid ?? token.normalizedCode)
-      .map((e) => entityToCandidate(searchCtx.db, e))
-      .filter((c) => c.subscribable);
-    if (byCode.length === 1) {
-      const hit = byCode[0];
+    const hits = findEntitiesByMarketCode(searchCtx.db, token.secid ?? token.normalizedCode)
+      .map((entity) => ({ candidate: entityToCandidate(searchCtx.db, entity), relation: explicit ? marketRelation(searchCtx.db, entity.id, token) : "match" as MarketRelation }))
+      .filter((h) => h.candidate.subscribable && h.relation !== "conflict");
+    const matched = hits.filter((h) => h.relation === "match").map((h) => h.candidate);
+    if (matched.length === 1) {
+      const hit = matched[0];
       return {
         raw: token.raw,
         normalized_code: token.normalizedCode,
@@ -289,16 +333,18 @@ async function legacyResolveOneToken(
         matched_entity: hit,
       };
     }
-    if (byCode.length > 1) {
+    if (matched.length > 1) {
       return {
         raw: token.raw,
         normalized_code: token.normalizedCode,
         status: "ambiguous",
-        candidates: byCode.slice(0, 5),
+        candidates: matched.slice(0, 5),
         reason: "代码命中多个主体，请手动确认",
       };
     }
-    // 本地未命中代码 → 尝试通过行情搜索换取股票简称再查 KG；显式交易所只认同 secid 的结果，不回退首项
+    // 市场未知的本地命中（含 BJ 碰到同数字的沪深绑定）：不自动命中，留作手选候选
+    manualCandidates.push(...hits.filter((h) => h.relation === "unknown").map((h) => h.candidate));
+    // 本地无可自动命中的结果 → 尝试通过行情搜索换取股票简称再查 KG；A/H 显式代码只认同 secid 的结果，不回退首项
     if (market) {
       try {
         const stocks = await market.search(token.normalizedCode);
@@ -317,7 +363,7 @@ async function legacyResolveOneToken(
   // 2. 旧分支只走有界本地 / MCP 查找，不再探测 Sync：首次降级已用掉本词条的 Sync 预算，
   //    同批次内对已回报 429 的上游重复请求只会继续被限流；此处的有界查找是降级后的唯一一次
   const result = await searchEntities(searchCtx, queryForKg, now, { legacyOnly: true });
-  return classifyLegacyNameResult(token, result, queryForKg, watchedIds);
+  return classifyLegacyNameResult(token, result, queryForKg, watchedIds, searchCtx.db, manualCandidates);
 }
 
 async function resolveOneToken(

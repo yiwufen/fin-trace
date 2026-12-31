@@ -36,10 +36,21 @@ export interface FeedbackDeps {
   now?: () => number;
 }
 
+/**
+ * 可重试错误的作用域：
+ * - label：只约束本用户该 KU 该标签的反馈记录（409 发送中租约、记录级瞬态 503），同卡其他标签可独立提交
+ * - user：当前用户的防刷限流
+ * - service：所有用户共享（上游 429 共享退避、反馈通道路由冷却）
+ * 前端只对 user / service 作用域的截止锁定同卡其他标签
+ */
+export type FeedbackRetryScope = "label" | "user" | "service";
+
 export interface FeedbackErrorBody {
   error: string;
   code: string;
   retry_at: number | null;
+  /** retry_at 的作用范围；没有截止的错误不带 */
+  scope?: FeedbackRetryScope;
   feedback?: FeedbackPublicState;
 }
 
@@ -61,13 +72,27 @@ const MESSAGES: Record<string, string> = {
 
 const PERMANENT_404_CODES: ReadonlySet<string> = new Set(["feedback_ku_not_found", "feedback_entity_not_found"]);
 const LIMITED_CODES: ReadonlySet<string> = new Set(["feedback_upstream_limited", "feedback_rate_limited"]);
+/** 错误码 → 固定作用域；feedback_unavailable 兼有通道冷却（service）与记录级瞬态（label）两种语境，由调用方显式传入 */
+const SCOPE_BY_CODE: Readonly<Record<string, FeedbackRetryScope>> = {
+  feedback_sending: "label",
+  feedback_rate_limited: "user",
+  feedback_upstream_limited: "service",
+};
 
 function errorResult(
   status: 400 | 404 | 409 | 422 | 429 | 503, code: string, retryAt: number | null, now: number, feedback?: FeedbackPublicState,
+  scope?: FeedbackRetryScope,
 ): FeedbackHttpResult {
+  const resolvedScope = scope ?? SCOPE_BY_CODE[code];
   return {
     status,
-    body: { error: MESSAGES[code] ?? "反馈提交失败", code, retry_at: retryAt, ...(feedback ? { feedback } : {}) },
+    body: {
+      error: MESSAGES[code] ?? "反馈提交失败",
+      code,
+      retry_at: retryAt,
+      ...(retryAt !== null && resolvedScope ? { scope: resolvedScope } : {}),
+      ...(feedback ? { feedback } : {}),
+    },
     retryAfterSec: retryAt !== null ? Math.max(1, Math.ceil((retryAt - now) / 1000)) : null,
   };
 }
@@ -76,7 +101,7 @@ function statusForCode(code: string | null): 404 | 422 {
   return code !== null && PERMANENT_404_CODES.has(code) ? 404 : 422;
 }
 
-/** 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409；retryable 未到期 → 429 / 503 */
+/** 按已存记录回放终态：sent → 200；rejected → 永久提示（404 / 422）；sending → 409（label）；retryable 未到期 → 429 / 503（记录级，label） */
 function replayBlocked(row: FeedbackRow, now: number, globalRetryUntil: number | null): FeedbackHttpResult | null {
   const state = toPublicFeedbackState(row, now, globalRetryUntil);
   if (state.status === "sent") return { status: 200, body: { feedback: state }, retryAfterSec: null };
@@ -89,6 +114,7 @@ function replayBlocked(row: FeedbackRow, now: number, globalRetryUntil: number |
     limited ? 429 : 503,
     limited ? (row.last_code as string) : "feedback_unavailable",
     state.retry_at, now, state,
+    limited ? undefined : "label",
   );
 }
 
@@ -165,7 +191,8 @@ function failureFromSyncError(
   const state = current && global !== undefined ? toPublicFeedbackState(current, now, global) : undefined;
   if (outcome.kind === "rejected") return errorResult(statusForCode(outcome.code), outcome.code, null, now, state);
   if (outcome.code === "feedback_upstream_limited") return errorResult(429, outcome.code, outcome.nextAttemptAt, now, state);
-  return errorResult(503, outcome.code, outcome.nextAttemptAt, now, state);
+  // 路由冷却是反馈通道级（service）；其余瞬态失败只约束本条记录（label）
+  return errorResult(503, outcome.code, outcome.nextAttemptAt, now, state, err.isRouteMissing ? "service" : "label");
 }
 
 /**
@@ -221,7 +248,7 @@ export async function submitFeedback(
     } catch {
       // 读不到记录时省略投影
     }
-    return errorResult(503, "feedback_unavailable", coolingUntil, now, state);
+    return errorResult(503, "feedback_unavailable", coolingUntil, now, state, "service");
   }
 
   // 4. 原子占位（计数防刷、抢占租约、登记尝试）；payload 只在首次创建时写入
@@ -260,7 +287,8 @@ export async function submitFeedback(
     if (replay) return replay;
   }
   if (claim.kind !== "claimed") {
-    return errorResult(503, "feedback_unavailable", now + DEFAULT_RETRY_MS, now);
+    // 记录处于不可回放也无法占位的中间态：只约束本条记录
+    return errorResult(503, "feedback_unavailable", now + DEFAULT_RETRY_MS, now, undefined, "label");
   }
 
   const key: FeedbackLeaseKey = { userId, kuId, label, leaseToken: claim.row.lease_token ?? "" };
@@ -293,7 +321,7 @@ export async function submitFeedback(
     } catch {
       // 存储异常忽略，租约到期后可重试
     }
-    return errorResult(503, "feedback_unavailable", settledAt + DEFAULT_RETRY_MS, settledAt);
+    return errorResult(503, "feedback_unavailable", settledAt + DEFAULT_RETRY_MS, settledAt, undefined, "label");
   }
 }
 

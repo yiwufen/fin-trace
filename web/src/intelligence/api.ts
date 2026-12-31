@@ -3,7 +3,7 @@ import type {
   BatchAddResponse, BatchResolveResponse,
   DeliveryLogItem, DigestResult, DismissReason, EntityDetail, EntityEventsQuery, EntityEventsResponse,
   EntitySearchResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse, FeedbackLabel, FeedbackPublicState,
-  FeedbackSubmitResponse, IntelligenceStatus,
+  FeedbackRetryScope, FeedbackSubmitResponse, IntelligenceStatus,
   NotificationChannel, NotificationSettingsPatch, NotificationSettingsResponse, NotificationSettingsView,
   RelationsResponse, SavedResponse, SyncStatus, TestNotificationResponse, UnreadCountResponse,
   WatchlistEntry, WatchlistResponse, WatchSettings,
@@ -14,17 +14,20 @@ export class IntelligenceApiError extends Error {
   readonly code?: string;
   /** 服务端给出的最早可重试时间（epoch ms）；仅 429 / 503 等可重试错误携带 */
   readonly retryAt?: number | null;
+  /** retry_at 的作用范围；记录级（label）只约束出错的那一个标签，user / service 跨标签生效 */
+  readonly scope?: FeedbackRetryScope;
   /** 服务端回显的反馈公开投影（反馈接口的错误响应） */
   readonly feedback?: FeedbackPublicState;
   constructor(
     message: string, status: number, code?: string,
-    extra?: { retry_at?: number | null; feedback?: FeedbackPublicState },
+    extra?: { retry_at?: number | null; scope?: FeedbackRetryScope; feedback?: FeedbackPublicState },
   ) {
     super(message);
     this.name = "IntelligenceApiError";
     this.status = status;
     this.code = code;
     this.retryAt = extra?.retry_at ?? null;
+    this.scope = extra?.scope;
     this.feedback = extra?.feedback;
   }
 }
@@ -40,11 +43,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as {
-      error?: string; code?: string; retry_at?: number | null; feedback?: FeedbackPublicState;
+      error?: string; code?: string; retry_at?: number | null; scope?: FeedbackRetryScope; feedback?: FeedbackPublicState;
     };
     throw new IntelligenceApiError(
       body.error ?? `请求失败（HTTP ${res.status}）`, res.status, body.code,
-      { retry_at: body.retry_at ?? null, feedback: body.feedback },
+      { retry_at: body.retry_at ?? null, scope: body.scope, feedback: body.feedback },
     );
   }
   return res.json() as Promise<T>;

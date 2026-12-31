@@ -435,13 +435,13 @@ await test("P2-3 修复：Sync 超时 / 429 后每个代码词条只请求一次
         const q = ((args.entities as string[]) ?? [])[0] ?? "";
         gatewayQueries.push(q);
         const entities = q === "贵州茅台"
-          ? [{ entity_id: "kg_moutai_legacy", canonical_name: "贵州茅台酒股份有限公司", entity_type: "Company", aliases: ["贵州茅台"] }]
+          ? [{ entity_id: "kg_moutai_legacy", canonical_name: "贵州茅台酒股份有限公司", entity_type: "Company", aliases: ["贵州茅台"], secid: "1.600519" }]
           : [];
         return { result: { tool_name: "lookup", args, success: true, data: { entities }, total_count: entities.length }, durationMs: 1 };
       },
       async close() {},
     };
-    // 行情对任何代码只返回贵州茅台（secid 1.600519）
+    // 行情对任何代码只返回贵州茅台（secid 1.600519）；KG 结果带与输入一致的 secid，使本用例同时约束调用次数与交易所身份校验
     const market = { async search() { return [{ secid: "1.600519", symbol: "600519", name: "贵州茅台" }]; } };
     const res = await resolveBatchWatchlist({ db, gateway, config, market, syncClient: stub as SyncEntitySearchClientLike }, "u_p23", "600519.SH\n000001.SZ");
     assert.deepEqual(stub.calls, ["1.600519", "0.000001"], `${name}: 每个代码词条只请求一次 Sync`);
@@ -451,6 +451,118 @@ await test("P2-3 修复：Sync 超时 / 429 后每个代码词条只请求一次
     // 000001.SZ：行情只返回沪市贵州茅台，不采用 → 按原始词条查找无结果 → 未找到
     assert.equal(res.items[1]?.status, "not_found", name);
     assert.equal(res.items[1]?.matched_entity, undefined);
+    db.close();
+  }
+});
+
+// 9. 复核 P1-B：显式交易所约束覆盖最终 KG 自动选择；BJ 不以裸数字命中沪深绑定
+await test("复核 P1-B：KG 回退候选绑定相反交易所 → 不预选（无候选则未找到）；无绑定 → 只可手选；绑定一致 → 自动命中；显式 BJ 碰到同数字沪深本地绑定不预选", async () => {
+  const config = resolveIntelligenceConfig({});
+  /** 网关按查询串返回指定画像；行情返回 null（模拟行情无结果） */
+  const run = async (opts: {
+    input: string; local: Array<Parameters<typeof ensureEntity>[1]>; kg: (q: string) => Array<Record<string, unknown>>;
+    market?: Array<{ secid: string; symbol?: string; code?: string; name: string }>; sync?: "cooling" | "none";
+  }) => {
+    clearEntitySearchCache();
+    const db = await openIntelligenceDatabase(":memory:");
+    for (const entity of opts.local) ensureEntity(db, entity);
+    const gateway: KgGatewayLike = {
+      async call(_tool, args) {
+        const q = ((args.entities as string[]) ?? [])[0] ?? "";
+        const entities = opts.kg(q);
+        return { result: { tool_name: "lookup", args, success: true, data: { entities }, total_count: entities.length }, durationMs: 1 };
+      },
+      async close() {},
+    };
+    const stub = syncStub(() => { throw new Error("显式代码的旧分支不应探测 Sync"); });
+    const syncClient = opts.sync === "none" ? null : { ...stub, isEntitySearchAvailable: () => false };
+    const market = opts.market ? { async search() { return opts.market as Array<{ secid: string; name: string }>; } } : null;
+    const res = await resolveBatchWatchlist({ db, gateway, config, market, syncClient: syncClient as SyncEntitySearchClientLike }, "u_r2", opts.input);
+    return { db, res, syncCalls: stub.calls.length };
+  };
+  const pinganProfile = { entity_id: "kg_pingan", canonical_name: "平安银行股份有限公司", entity_type: "Company", aliases: ["平安银行"], secid: "0.000001" };
+  const pufaShProfile = { entity_id: "kg_pufa", canonical_name: "浦发银行股份有限公司", entity_type: "Company", aliases: ["浦发银行"], secid: "1.000001" };
+  const unboundProfile = { entity_id: "kg_unbound", canonical_name: "平安银行股份有限公司", entity_type: "Company", aliases: ["平安银行"] };
+
+  // a. 行情无结果，KG 唯一返回绑定 0.000001 的深圳主体：输入 000001.SH 不得 matched
+  {
+    const { db, res, syncCalls } = await run({ input: "000001.SH", local: [], kg: (q) => (q === "000001.SH" ? [pinganProfile] : []) });
+    assert.equal(syncCalls, 0);
+    assert.equal(res.items[0]?.status, "not_found", "相反交易所的 KG 候选既不预选也不展示");
+    assert.equal(res.items[0]?.matched_entity, undefined);
+    assert.deepEqual(res.items[0]?.candidates, undefined);
+    db.close();
+  }
+  // b. 行情正确找到 1.000001 浦发银行，但 KG 按简称返回深圳绑定主体 → 不 matched
+  {
+    const { db, res } = await run({
+      input: "000001.SH", local: [], kg: () => [pinganProfile],
+      market: [{ secid: "1.000001", symbol: "000001", name: "浦发银行" }],
+    });
+    assert.equal(res.items[0]?.status, "not_found", "行情中间结果正确也不得让反市场 KG 候选通过");
+    assert.equal(res.items[0]?.matched_entity, undefined);
+    db.close();
+  }
+  // c. 行情找到 1.000001 浦发银行，KG 返回绑定 1.000001 的主体 → 自动命中（正向对照）
+  {
+    const { db, res } = await run({
+      input: "000001.SH", local: [], kg: () => [pufaShProfile],
+      market: [{ secid: "1.000001", symbol: "000001", name: "浦发银行" }],
+    });
+    assert.equal(res.items[0]?.status, "matched");
+    assert.equal(res.items[0]?.matched_entity?.kg_entity_id, "kg_pufa");
+    db.close();
+  }
+  // d. KG 候选没有行情绑定（市场未知）→ 只可手选，不自动命中
+  {
+    const { db, res } = await run({ input: "000001.SH", local: [], kg: (q) => (q === "000001.SH" ? [unboundProfile] : []) });
+    assert.equal(res.items[0]?.status, "ambiguous", "市场未知的候选留给手选");
+    assert.deepEqual(res.items[0]?.candidates?.map((c) => c.kg_entity_id), ["kg_unbound"]);
+    assert.equal(res.items[0]?.matched_entity, undefined);
+    db.close();
+  }
+  // e. 本地命中同 secid 主体时 KG 不再参与；本地无命中且 KG 返回带正确 secid 的同数字主体 → matched
+  {
+    const { db, res } = await run({ input: "000001.SZ", local: [], kg: (q) => (q === "000001.SZ" ? [pinganProfile] : []) });
+    assert.equal(res.items[0]?.status, "matched");
+    assert.equal(res.items[0]?.matched_entity?.kg_entity_id, "kg_pingan");
+    db.close();
+  }
+  // f. 显式 000001.BJ：本地只有同数字的沪深绑定 0.000001 → 不预选；0.x 市场无法区分深 / 京 → 留作手选
+  {
+    const { db, res } = await run({
+      input: "000001.BJ", local: [{ kg_entity_id: "kg_pingan", canonical_name: "平安银行股份有限公司", entity_type: "Company", aliases: ["平安银行"], secid: "0.000001", marketName: "平安银行" }],
+      kg: () => [],
+    });
+    assert.equal(res.items[0]?.status, "ambiguous", "BJ 不得把裸数字单结果视作已验证");
+    assert.equal(res.items[0]?.matched_entity, undefined);
+    assert.deepEqual(res.items[0]?.candidates?.map((c) => c.kg_entity_id), ["kg_pingan"], "可手选但不预选");
+    db.close();
+  }
+  // g. 显式 000001.BJ 碰到沪市绑定 1.000001：可断定为其他交易所 → 排除 → 未找到
+  {
+    const { db, res } = await run({
+      input: "000001.BJ", local: [{ kg_entity_id: "kg_pufa", canonical_name: "浦发银行股份有限公司", entity_type: "Company", aliases: ["浦发银行"], secid: "1.000001", marketName: "浦发银行" }],
+      kg: () => [],
+    });
+    assert.equal(res.items[0]?.status, "not_found");
+    assert.equal(res.items[0]?.matched_entity, undefined);
+    db.close();
+  }
+  // h. BJ 的 KG 候选带沪深港绑定（1.x）同样不得预选；无绑定的 BJ 候选只可手选
+  {
+    const { db, res } = await run({ input: "430047.BJ", local: [], kg: () => [pufaShProfile] });
+    assert.equal(res.items[0]?.status, "not_found");
+    const { db: db2, res: res2 } = await run({ input: "430047.BJ", local: [], kg: () => [unboundProfile] });
+    assert.equal(res2.items[0]?.status, "ambiguous");
+    assert.equal(res2.items[0]?.matched_entity, undefined);
+    db.close();
+    db2.close();
+  }
+  // i. 裸代码不受显式约束：KG 唯一候选仍按旧语义自动命中
+  {
+    const { db, res } = await run({ input: "000001", local: [], kg: (q) => (q === "000001" ? [pinganProfile] : []) });
+    assert.equal(res.items[0]?.status, "matched");
     db.close();
   }
 });

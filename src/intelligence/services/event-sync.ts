@@ -220,88 +220,92 @@ export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], 
   let newEvents = 0;
   const resolveCache = new Map<string, EntityRecord | null>();
   for (const unit of units) {
-    const existingRow = db.get<{ ku_id: string; participant_snapshot_at: number | null }>(
-      "SELECT ku_id, participant_snapshot_at FROM events WHERE ku_id = ?", unit.ku_id,
-    );
-    const existed = !!existingRow;
-    // 事件其他字段沿用原 upsert 语义；参与方列由下方按快照 / 增量分别处理
-    upsertEvent(db, {
-      ku_id: unit.ku_id,
-      event_type: unit.event_type,
-      summary: unit.summary,
-      description: unit.description,
-      event_time: unit.event_time,
-      published_at: unit.published_at,
-      cluster_id: unit.cluster_id,
-      source_name: unit.source_name,
-      source_url: unit.source_url,
-      source_doc_id: unit.source_doc_id,
-      evidence_texts: unit.evidence_texts,
-      time_resolution: unit.time_resolution,
-      time_grain: unit.time_grain,
-      confidence: unit.confidence,
-      payload: JSON.stringify(unit.raw),
-    }, now);
+    // 单条 KU 的版本检查、事件 upsert、参与方写入与 signal 重算放在同一短事务（外层有事务时为 savepoint），
+    // 避免检查版本与写入之间被并发写入的新版本覆盖；返回是否为新增事件
+    const isNew = db.transaction((): boolean => {
+      const existingRow = db.get<{ ku_id: string; participant_snapshot_at: number | null }>(
+        "SELECT ku_id, participant_snapshot_at FROM events WHERE ku_id = ?", unit.ku_id,
+      );
+      const existed = !!existingRow;
+      const incomingSnapshot = typeof unit.participant_snapshot_at === "number" && Number.isFinite(unit.participant_snapshot_at)
+        ? unit.participant_snapshot_at
+        : null;
+      const currentSnapshot = existingRow?.participant_snapshot_at ?? null;
 
-    const incomingSnapshot = typeof unit.participant_snapshot_at === "number" && Number.isFinite(unit.participant_snapshot_at)
-      ? unit.participant_snapshot_at
-      : null;
-    const currentSnapshot = existingRow?.participant_snapshot_at ?? null;
-    const writeRows = (rows: ParticipantWrite[]): void => {
-      for (const row of rows) upsertEventParticipant(db, unit.ku_id, row);
-    };
+      // 严格较旧的 Sync 快照：整条跳过（事件字段、参与方、signal 都不动）。
+      // 必须先比较版本再写事件：旧数据一旦 upsert，会把上游已更正的 event_type / 摘要回滚成旧值，
+      // 再经 signal 重算把旧分类传播到情报流与 hidden_low_count。无快照版本的 MCP 增量不受此限制
+      if (incomingSnapshot !== null && currentSnapshot !== null && incomingSnapshot < currentSnapshot) {
+        return false;
+      }
 
-    // 快照新于当前值才允许替换；同版本第一次落库后重放不重复；显式空数组（有有效时间）走同一分支清空全部参与方
-    if (incomingSnapshot !== null && (currentSnapshot === null || incomingSnapshot > currentSnapshot)) {
-      const prepared = prepareSnapshotParticipants(db, unit.ku_id, unit.participants, resolveCache);
-      if (prepared !== null) {
-        // 同一短事务：替换该 KU 的 event_entities、更新版本并重算 signal（外层有事务时为 savepoint）
-        db.transaction(() => {
+      // 事件其他字段沿用原 upsert 语义；参与方列由下方按快照 / 增量分别处理
+      upsertEvent(db, {
+        ku_id: unit.ku_id,
+        event_type: unit.event_type,
+        summary: unit.summary,
+        description: unit.description,
+        event_time: unit.event_time,
+        published_at: unit.published_at,
+        cluster_id: unit.cluster_id,
+        source_name: unit.source_name,
+        source_url: unit.source_url,
+        source_doc_id: unit.source_doc_id,
+        evidence_texts: unit.evidence_texts,
+        time_resolution: unit.time_resolution,
+        time_grain: unit.time_grain,
+        confidence: unit.confidence,
+        payload: JSON.stringify(unit.raw),
+      }, now);
+
+      // 快照新于当前值才允许替换；显式空数组（有有效时间）走同一分支清空全部参与方
+      if (incomingSnapshot !== null && (currentSnapshot === null || incomingSnapshot > currentSnapshot)) {
+        const prepared = prepareSnapshotParticipants(db, unit.ku_id, unit.participants, resolveCache);
+        if (prepared !== null) {
           deleteEventParticipants(db, unit.ku_id);
-          writeRows(prepared);
+          for (const row of prepared) upsertEventParticipant(db, unit.ku_id, row);
           setParticipantSnapshotAt(db, unit.ku_id, incomingSnapshot);
           recomputeSignalLevelsForEvent(db, unit.ku_id);
+          return !existed;
+        }
+      }
+
+      if (incomingSnapshot !== null && currentSnapshot !== null) {
+        // 已有权威版本的 KU 收到同版有效快照：事件字段已按同版本内容刷新，参与方整份跳过（不产生重复行），
+        // 仍按当前 event_type 重算 signal。更旧的快照已在上方整条返回
+        recomputeSignalLevelsForEvent(db, unit.ku_id);
+        return false;
+      }
+
+      let participants: NormalizedUnit["participants"] = unit.participants;
+      if (currentSnapshot !== null) {
+        // 已写权威快照的 KU：到达这里的只剩无快照版本的 MCP 增量（或同 PK 冲突而不适合替换的快照），
+        // 不得覆盖快照内已有 mention 的角色，只允许补充快照中没有的新 mention
+        const knownMentions = new Set(listEventEntities(db, unit.ku_id).map((row) => row.mention));
+        participants = participants.filter((participant) => !knownMentions.has(participant.mention));
+      }
+      for (const participant of participants) {
+        const key = `${participant.entity_id ?? ""}|${participant.mention}`;
+        if (!resolveCache.has(key)) {
+          resolveCache.set(key, resolveParticipant(db, participant));
+        }
+        const resolved = resolveCache.get(key) ?? null;
+        upsertEventParticipant(db, unit.ku_id, {
+          mention: participant.mention,
+          entity_id: resolved?.id ?? null,
+          kg_entity_id: participant.entity_id ?? null,
+          entity_type: participant.entity_type ?? null,
+          role: participant.role ?? "unknown",
+          resolved: !!resolved,
         });
-        if (!existed) newEvents += 1;
-        continue;
       }
-    }
-
-    if (incomingSnapshot !== null && currentSnapshot !== null) {
-      // 已有权威版本的 KU 收到同版或更旧的有效快照：整份跳过参与方写入。
-      // 否则会落入下方增量分支，把新快照刚删除的 mention 当成"新 mention"写回，改变独立参与方数与降噪结果；
-      // 事件其他字段已由 upsertEvent 更新，仍按最新 event_type 重算 signal
-      if (existed) recomputeSignalLevelsForEvent(db, unit.ku_id);
-      continue;
-    }
-
-    let participants: NormalizedUnit["participants"] = unit.participants;
-    if (currentSnapshot !== null) {
-      // 已写权威快照的 KU：到达这里的只剩无快照版本的 MCP 增量（同版 / 旧版有效快照已在上方整份跳过），
-      // 不得覆盖快照内已有 mention 的角色，只允许补充快照中没有的新 mention
-      const knownMentions = new Set(listEventEntities(db, unit.ku_id).map((row) => row.mention));
-      participants = participants.filter((participant) => !knownMentions.has(participant.mention));
-    }
-    for (const participant of participants) {
-      const key = `${participant.entity_id ?? ""}|${participant.mention}`;
-      if (!resolveCache.has(key)) {
-        resolveCache.set(key, resolveParticipant(db, participant));
+      if (existed) {
+        recomputeSignalLevelsForEvent(db, unit.ku_id);
+        return false;
       }
-      const resolved = resolveCache.get(key) ?? null;
-      upsertEventParticipant(db, unit.ku_id, {
-        mention: participant.mention,
-        entity_id: resolved?.id ?? null,
-        kg_entity_id: participant.entity_id ?? null,
-        entity_type: participant.entity_type ?? null,
-        role: participant.role ?? "unknown",
-        resolved: !!resolved,
-      });
-    }
-    if (existed) {
-      recomputeSignalLevelsForEvent(db, unit.ku_id);
-    } else {
-      newEvents += 1;
-    }
+      return true;
+    });
+    if (isNew) newEvents += 1;
   }
   return newEvents;
 }

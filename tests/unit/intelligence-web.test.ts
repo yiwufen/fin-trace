@@ -13,11 +13,12 @@ import {
   NO_SOURCE_URL_TEXT, participantLabel, participantRoleLabel, rankSyncCandidates, safeSourceUrl,
 } from "../../web/src/intelligence/format.ts";
 import { IntelligenceApiError, intelligenceApi } from "../../web/src/intelligence/api.ts";
-import type { EntityCandidate, EventParticipant, EventRecord, FeedCoverage, FeedItem, FeedbackPublicState, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
+import type { EntityCandidate, EventParticipant, EventRecord, FeedCoverage, FeedItem, FeedbackLabel, FeedbackPublicState, IntelligencePathRecord, SyncStatus } from "../../web/src/intelligence/types.ts";
 import { FeedCard } from "../../web/src/intelligence/components/FeedCard.tsx";
 import { SourceLink } from "../../web/src/intelligence/components/SourceLink.tsx";
 import {
-  cooldownTimeFor, effectiveFeedbackState, labelBlockedReason, nextFeedbackDeadline,
+  cooldownTimeFor, effectiveFeedbackState, errorDeadlineFor, feedbackErrorScope, labelBlockedReason, nextFeedbackDeadline,
+  type FeedbackErrorState,
 } from "../../web/src/intelligence/components/FeedbackActions.tsx";
 
 const failures: string[] = [];
@@ -556,8 +557,9 @@ await test("P2-1 修复：反馈按钮随截止到期恢复——到期的 sendi
   // 其他标签同样受约束（共享 429 / 防刷 / 路由冷却是服务级或用户级，不是单标签）
   const noise: FeedbackPublicState = { label: "noise", status: "retryable", retry_at: null, code: "feedback_unavailable" };
   assert.equal(labelBlockedReason(noise, t0, errorRetryAt), "cooldown");
-  // 标签自身截止更早时提示标签截止；定时器取最早到期
-  assert.equal(cooldownTimeFor({ ...noise, retry_at: t0 + 5_000 }, "cooldown", errorRetryAt, t0), t0 + 5_000);
+  // 同一按钮受多重限制：悬停提示显示有效截止的最大值（全局更晚时不再显示较早的标签截止）；定时器取最早到期
+  assert.equal(cooldownTimeFor({ ...noise, retry_at: t0 + 5_000 }, "cooldown", errorRetryAt, t0), errorRetryAt, "全局截止更晚 → 显示全局截止");
+  assert.equal(cooldownTimeFor({ ...noise, retry_at: t0 + 60_000 }, "cooldown", errorRetryAt, t0), t0 + 60_000, "标签截止更晚 → 显示标签截止");
   assert.equal(nextFeedbackDeadline([{ ...noise, retry_at: t0 + 5_000 }], errorRetryAt, t0), t0 + 5_000, "取最早到期");
   // sent / rejected 不受错误截止影响；到期 sending 叠加未到期错误仍按冷却禁用
   assert.equal(labelBlockedReason({ label: "useful", status: "sent", retry_at: null, code: null }, t0, errorRetryAt), "sent");
@@ -565,15 +567,78 @@ await test("P2-1 修复：反馈按钮随截止到期恢复——到期的 sendi
   assert.equal(labelBlockedReason(sending, t0 + 20_000, errorRetryAt), "cooldown");
   assert.equal(cooldownTimeFor(sending, "cooldown", errorRetryAt, t0 + 20_000), errorRetryAt);
 
-  // 源码契约：组件把错误截止接入禁用判断与定时器；转圈只跟随未到期的 sending；到期 sending 文案按可重试显示；提交结束后重算时刻
+  // 源码契约：组件把对本标签生效的错误截止接入禁用判断与定时器；转圈只跟随未到期的 sending；到期 sending 文案按可重试显示；提交结束后重算时刻
   const actions = readFileSync(new URL("../../web/src/intelligence/components/FeedbackActions.tsx", import.meta.url), "utf8");
-  assert.match(actions, /labelBlockedReason\(state, clock, errorRetryAt\)/);
+  assert.match(actions, /const errorDeadline = errorDeadlineFor\(error, label, clock\);/);
+  assert.match(actions, /labelBlockedReason\(state, clock, errorDeadline\)/);
   assert.match(actions, /nextFeedbackDeadline\(feedback, errorRetryAt, now\)/);
   assert.match(actions, /const errorRetryAt = error\?\.retryAt \?\? null;/);
   assert.match(actions, /const sending = pending === label \|\| blocked === "sending";/);
-  assert.match(actions, /cooldownTimeFor\(state, blocked === "cooldown" \? "cooldown" : null, errorRetryAt, clock\)/);
+  assert.match(actions, /cooldownTimeFor\(state, blocked === "cooldown" \? "cooldown" : null, errorDeadline, clock\)/);
   assert.match(actions, /feedbackStateText\(effectiveFeedbackState\(state, clock\)\)/);
   assert.match(actions, /setPending\(null\);\s*\/\/[^\n]*\n\s*setNow\(Date\.now\(\)\);/);
+});
+
+await test("复核 P2：记录级截止（409 租约 / 记录瞬态 503）只约束对应标签，同卡其他标签可独立提交；共享上游 429 / 用户防刷 / 路由冷却才锁全部标签；多重限制显示最大截止", () => {
+  const t0 = 1_700_000_000_000;
+  // 服务端带 scope：按 scope 判定
+  assert.equal(feedbackErrorScope("feedback_sending", "label"), "label");
+  assert.equal(feedbackErrorScope("feedback_upstream_limited", "service"), "service");
+  assert.equal(feedbackErrorScope("feedback_rate_limited", "user"), "user");
+  assert.equal(feedbackErrorScope("feedback_unavailable", "service"), "service", "路由冷却 503");
+  assert.equal(feedbackErrorScope("feedback_unavailable", "label"), "label", "记录级瞬态 503");
+  // 旧服务端不带 scope：按错误码推断，409 发送中只约束该标签
+  assert.equal(feedbackErrorScope("feedback_sending", undefined), "label");
+  assert.equal(feedbackErrorScope("feedback_upstream_limited", undefined), "service");
+  assert.equal(feedbackErrorScope(undefined, undefined), "service");
+
+  // 同一张卡：useful 取得记录级 409（租约截止 t0+10s），noise / wrong_attribution 没有反馈记录
+  const recordError: FeedbackErrorState = { label: "useful", message: "反馈正在发送，请稍候", retryAt: t0 + 10_000, scope: "label" };
+  const usefulSending: FeedbackPublicState = { label: "useful", status: "sending", retry_at: t0 + 10_000, code: null };
+  const deadlineFor = (label: FeedbackLabel) => errorDeadlineFor(recordError, label, t0);
+  assert.equal(deadlineFor("useful"), t0 + 10_000, "出错标签自身仍受截止约束");
+  assert.equal(deadlineFor("noise"), null, "记录级截止不作用于其他标签");
+  assert.equal(deadlineFor("wrong_attribution"), null);
+  assert.equal(labelBlockedReason(usefulSending, t0, deadlineFor("useful")), "sending");
+  assert.equal(labelBlockedReason(undefined, t0, deadlineFor("noise")), null, "另一标签可独立提交");
+  assert.equal(labelBlockedReason(undefined, t0, deadlineFor("wrong_attribution")), null);
+  // 定时器仍对准记录级截止（出错标签到点要恢复）
+  assert.equal(nextFeedbackDeadline([usefulSending], recordError.retryAt, t0), t0 + 10_000);
+  // 记录级瞬态 503（没有回显记录）：同样只约束出错标签
+  const transient: FeedbackErrorState = { label: "wrong_attribution", message: "稍后重试", retryAt: t0 + 2_000, scope: "label" };
+  assert.equal(errorDeadlineFor(transient, "noise", t0), null);
+  assert.equal(errorDeadlineFor(transient, "wrong_attribution", t0), t0 + 2_000);
+
+  // 共享上游 429 / 路由冷却（service）与用户防刷（user）：全部标签禁用到截止
+  for (const scope of ["service", "user"] as const) {
+    const shared: FeedbackErrorState = { label: "useful", message: "限流", retryAt: t0 + 30_000, scope };
+    for (const label of ["useful", "noise", "wrong_attribution"] as const) {
+      assert.equal(errorDeadlineFor(shared, label, t0), t0 + 30_000, `${scope} 作用域约束 ${label}`);
+      assert.equal(labelBlockedReason(undefined, t0, errorDeadlineFor(shared, label, t0)), "cooldown");
+    }
+    // 到期后放行
+    assert.equal(errorDeadlineFor(shared, "noise", t0 + 30_000), null);
+  }
+
+  // 多重限制取最大截止：标签自身 retry_at（t0+5s）+ 跨标签错误截止（t0+30s）→ 提示 t0+30s
+  const noisePending: FeedbackPublicState = { label: "noise", status: "retryable", retry_at: t0 + 5_000, code: "feedback_unavailable" };
+  const sharedError: FeedbackErrorState = { label: "useful", message: "限流", retryAt: t0 + 30_000, scope: "service" };
+  const noiseDeadline = errorDeadlineFor(sharedError, "noise", t0);
+  const blocked = labelBlockedReason(noisePending, t0, noiseDeadline);
+  assert.equal(blocked, "cooldown");
+  assert.equal(cooldownTimeFor(noisePending, blocked === "cooldown" ? "cooldown" : null, noiseDeadline, t0), t0 + 30_000, "显示有效截止的最大值");
+  // 记录级错误只作用于出错标签时，其他标签只按自身截止提示
+  assert.equal(cooldownTimeFor(noisePending, labelBlockedReason(noisePending, t0, deadlineFor("noise")) === "cooldown" ? "cooldown" : null, deadlineFor("noise"), t0), t0 + 5_000);
+
+  // 源码契约：api.ts 透传 scope；组件按作用域计算每个标签的截止
+  const api = readFileSync(new URL("../../web/src/intelligence/api.ts", import.meta.url), "utf8");
+  assert.match(api, /scope\?: FeedbackRetryScope/);
+  assert.match(api, /\{ retry_at: body\.retry_at \?\? null, scope: body\.scope, feedback: body\.feedback \}/);
+  const actions = readFileSync(new URL("../../web/src/intelligence/components/FeedbackActions.tsx", import.meta.url), "utf8");
+  assert.match(actions, /scope: feedbackErrorScope\(apiError\?\.code, apiError\?\.scope\)/);
+  assert.match(actions, /return error\.scope === "label" && error\.label !== label \? null : error\.retryAt;/);
+  assert.match(actions, /const pending = \[state\?\.retry_at, errorDeadline\]/);
+  assert.match(actions, /return pending\.length > 0 \? Math\.max\(\.\.\.pending\) : null;/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

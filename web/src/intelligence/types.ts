@@ -220,6 +220,12 @@ export interface FeedbackSubmitResponse {
   feedback: FeedbackPublicState;
 }
 
+/**
+ * 可重试反馈错误的作用域：label 只约束本卡该标签的反馈记录（409 发送中租约、记录级瞬态 503），
+ * user 为当前用户的防刷限流，service 为所有用户共享（上游 429 共享退避、反馈通道路由冷却）
+ */
+export type FeedbackRetryScope = "label" | "user" | "service";
+
 /** 同一事件被上游收录成多条记录，或涉及多家关注公司时，卡片合并展示，其余记录放在这里 */
 export interface FeedRelatedItem {
   id: string;

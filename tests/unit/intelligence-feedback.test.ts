@@ -318,6 +318,7 @@ await test("429：Retry-After 头 / body retry_after / HTTP-date / 缺省 10s �
     assert.equal(r.status, 429, `case ${i}`);
     if (r.status !== 429) continue;
     assert.equal(r.body.code, "feedback_upstream_limited");
+    assert.equal(r.body.scope, "service", `case ${i}：上游 429 为服务级共享退避`);
     assert.equal(r.body.retry_at, clock + c.expectedMs(clock), `case ${i}`);
     assert.equal(r.retryAfterSec, Math.max(1, Math.ceil((r.body.retry_at! - clock) / 1000)));
     assert.equal(getFeedbackUpstreamRetryUntil(db), r.body.retry_at);
@@ -562,6 +563,7 @@ await test("防刷：每用户任意 60 秒内最多 10 次真实上游尝试，
   assert.equal(eleventh.status, 429);
   if (eleventh.status === 429) {
     assert.equal(eleventh.body.code, "feedback_rate_limited");
+    assert.equal(eleventh.body.scope, "user", "用户级防刷：作用域 user，跨标签生效");
     assert.equal(eleventh.body.retry_at, now + FEEDBACK_RATE_WINDOW_MS);
     assert.equal(eleventh.retryAfterSec, Math.ceil((now + FEEDBACK_RATE_WINDOW_MS - clock) / 1000));
   }
@@ -610,6 +612,76 @@ await test("存储异常 → 503 feedback_storage_error；用户标识格式异�
 });
 
 // ─── 5. 回显与 HTTP 契约 ───
+
+// ─── 复核 P2：可重试错误体的作用域 ───
+
+await test("P2 复核修复：错误体 scope——409 租约与记录级瞬态 503 为 label（同卡其他标签仍可独立提交）；路由冷却为 service；无截止错误不带 scope", async () => {
+  const { db, itemDirect } = await scenario();
+  const alice = (s: ReturnType<typeof stub>, clock = now) => ({ db, syncClient: s.client, now: () => clock });
+
+  // 409 发送中：租约只属于本用户该 KU 该标签 → label；同卡其他标签不受影响
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = stub({ respond: async (_p, call) => { if (call === 1) await gate; return ok201(); } });
+  const first = submitFeedback(alice(slow), "alice", itemDirect, "useful");
+  await new Promise((r) => setImmediate(r));
+  const sending = await submitFeedback(alice(slow), "alice", itemDirect, "useful");
+  assert.equal(sending.status, 409);
+  if (sending.status === 409) {
+    assert.equal(sending.body.code, "feedback_sending");
+    assert.equal(sending.body.scope, "label");
+    assert.equal(sending.body.retry_at, now + FEEDBACK_LEASE_MS);
+  }
+  const noiseWhileSending = await submitFeedback(alice(slow), "alice", itemDirect, "noise");
+  assert.equal(noiseWhileSending.status, 201, "另一标签可独立提交");
+  release();
+  assert.equal((await first).status, 201);
+  assert.equal(slow.calls.length, 2);
+
+  // 记录级瞬态 503（上游 503，桩抛 SyncClientError）：只约束本条记录 → label；同卡另一标签、另一用户同标签都不受影响
+  const transient = stub({ respond: async (_p, call) => (call === 1 ? new Response("{}", { status: 503, headers: { "Content-Type": "application/json" } }) : ok201()) });
+  const outdated = await submitFeedback(alice(transient), "alice", itemDirect, "wrong_attribution");
+  assert.equal(outdated.status, 503);
+  if (outdated.status === 503) {
+    assert.equal(outdated.body.code, "feedback_unavailable");
+    assert.equal(outdated.body.scope, "label");
+    assert.equal(outdated.body.retry_at, now + 2_000, "缺省瞬态退避 2s");
+  }
+  const outdatedReplay = await submitFeedback(alice(transient), "alice", itemDirect, "wrong_attribution");
+  assert.equal(outdatedReplay.status, 503, "记录未到期回放 503");
+  if (outdatedReplay.status === 503) assert.equal(outdatedReplay.body.scope, "label", "记录级回放仍是 label 作用域");
+  assert.equal(transient.calls.length, 1, "回放不访问上游");
+  const bobWrong = await submitFeedback(alice(transient), "bob", itemDirect, "wrong_attribution");
+  assert.equal(bobWrong.status, 201, "另一用户同标签不受记录级截止约束");
+  assert.equal(transient.calls.length, 2);
+
+  // 路由冷却：反馈通道级 → service
+  const cooling = stub({ coolingUntil: now + 45_000 });
+  const cooled = await submitFeedback(alice(cooling), "bob", itemDirect, "noise");
+  assert.equal(cooled.status, 503);
+  if (cooled.status === 503) {
+    assert.equal(cooled.body.code, "feedback_unavailable");
+    assert.equal(cooled.body.scope, "service");
+    assert.equal(cooled.body.retry_at, now + 45_000);
+  }
+  assert.equal(cooling.calls.length, 0);
+
+  // 无截止的错误不带 scope：未配置（retry_at null，bob/noise 刚才在冷却阶段未占位）、不可见条目 404、存储异常 503
+  const unconfigured = await submitFeedback({ db, syncClient: null, now: () => now }, "bob", itemDirect, "noise");
+  assert.equal(unconfigured.status, 503);
+  assert.equal(unconfigured.body.retry_at, null);
+  assert.equal("scope" in unconfigured.body, false);
+  const invisible = await submitFeedback(alice(stub()), "carol", itemDirect, "useful");
+  assert.equal(invisible.status, 404);
+  assert.equal("scope" in invisible.body, false);
+  const { db: broken } = await scenario();
+  broken.close();
+  const storage = await submitFeedback({ db: broken, syncClient: null, now: () => now }, "alice", itemDirect, "useful");
+  assert.equal(storage.status, 503);
+  assert.equal(storage.body.code, "feedback_storage_error");
+  assert.equal("scope" in storage.body, false);
+  db.close();
+});
 
 await test("情报流 / 证据回显当前用户反馈；他人不可见；无效标签判定", async () => {
   const { db, itemDirect } = await scenario();

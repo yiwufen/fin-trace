@@ -456,6 +456,15 @@ export function findEntitiesByMarketCode(db: IntelligenceDatabase, code: string)
   return rows.map(toEntityRecord);
 }
 
+/** 实体当前有效的行情绑定（secid 通过格式校验；权威绑定与旧猜测一视同仁，只回答"绑到了哪只股票"）；无有效绑定返回 null */
+export function getEntityMarketBinding(db: IntelligenceDatabase, entityId: string): { secid: string; symbol: string } | null {
+  const row = db.get<{ market_secid: string | null; market_symbol: string | null }>(
+    "SELECT market_secid, market_symbol FROM entities WHERE id = ?", entityId,
+  );
+  if (!row || !isValidMarketSecid(row.market_secid)) return null;
+  return { secid: row.market_secid, symbol: row.market_symbol ?? row.market_secid.split(".")[1] ?? "" };
+}
+
 /** 名称与档案名（canonical）或别名（alias）完全一致（忽略大小写、空白与间隔号）的实体；最多取 2 个用于判断是否唯一 */
 function findEntitiesByName(db: IntelligenceDatabase, name: string, scope: "canonical" | "alias"): EntityRecord[] {
   const normalized = normalizeName(name);
