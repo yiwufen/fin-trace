@@ -1,0 +1,32 @@
+{
+  "us_markets": [
+    105,
+    106,
+    107
+  ],
+  "us_secid_pattern": "^(105|106|107)[.][A-Z][A-Z0-9]{0,9}(?:_[A-Z])?$",
+  "us_asset_types": [
+    "stock",
+    "etf"
+  ],
+  "quote_fields": {
+    "currency": {
+      "type": "string",
+      "enum": [
+        "CNY",
+        "HKD",
+        "USD"
+      ],
+      "required": false,
+      "required_for_us": true,
+      "us_value": "USD"
+    }
+  },
+  "us_units": {
+    "price": "USD",
+    "volume": "shares",
+    "amount": "USD"
+  },
+  "us_history_adjust": "qfq",
+  "us_history_trade_timezone": "America/New_York"
+}

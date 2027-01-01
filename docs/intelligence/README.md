@@ -28,6 +28,8 @@
 
 ## 共享技术约定
 
+News 的 KG 与 Sync API 契约来源、漂移门禁及双仓验证见 [契约检查](./kg-contract.md)。
+
 | 范围 | 约定 |
 |---|---|
 | 服务端 | 新建 `src/intelligence/`，分为 `kg/`、`db/`、`services/`、`jobs/` 和 `handler.ts`。在 [账号路由](../../src/account-handler.ts) 已登录分支接入，用户 ID 只取自服务端认证结果 |
