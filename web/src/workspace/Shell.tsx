@@ -3,11 +3,12 @@ import { useEffect, type ReactNode } from "react";
 import { useUnreadCount } from "../intelligence/hooks";
 import { useMe, useWorkspace } from "./context";
 import { scrollWorkspaceToTop } from "./scroll";
+import { NAV_KEYS, NAV_LABELS, NAV_PATHS, navKeyForPath, visibleNavKeys, type NavKey } from "./nav";
 
-export type RouteName = "feed" | "watchlist" | "company" | "item" | "saved" | "settings" | "chat";
+export type { RouteName } from "./nav";
 
 interface NavItem {
-  key: RouteName;
+  key: NavKey;
   label: string;
   path: string;
   icon: ReactNode;
@@ -43,23 +44,7 @@ const ICONS = {
   ),
 };
 
-const NAV_ITEMS: NavItem[] = [
-  { key: "feed", label: "情报", path: "/app", icon: ICONS.feed },
-  { key: "watchlist", label: "关注", path: "/app/watchlist", icon: ICONS.watchlist },
-  { key: "saved", label: "收藏", path: "/app/saved", icon: ICONS.saved },
-  { key: "chat", label: "调查", path: "/app/research", icon: ICONS.chat },
-  { key: "settings", label: "设置", path: "/app/settings", icon: ICONS.settings },
-];
-
-/** 根据路径推断高亮的导航项（公司/详情页归属到情报或关注） */
-export function navKeyForPath(pathname: string): RouteName {
-  if (pathname.startsWith("/app/watchlist")) return "watchlist";
-  if (pathname.startsWith("/app/company")) return "watchlist";
-  if (pathname.startsWith("/app/saved")) return "saved";
-  if (pathname.startsWith("/app/settings")) return "settings";
-  if (pathname.startsWith("/app/research")) return "chat";
-  return "feed";
-}
+const NAV_ITEMS: NavItem[] = NAV_KEYS.map((key) => ({ key, label: NAV_LABELS[key], path: NAV_PATHS[key], icon: ICONS[key] }));
 
 export const BRAND_MARK = (
   <svg className="w-6 h-6" viewBox="0 0 48 48" fill="none" aria-hidden="true">
@@ -82,8 +67,11 @@ export function Shell({ children, pathname, title, back, fill = false, headerLea
 }): ReactNode {
   const me = useMe();
   const { navigate: go, logout } = useWorkspace();
-  const unread = useUnreadCount(true);
-  const active = navKeyForPath(pathname);
+  const intelligenceOn = me.intelligence_enabled === true;
+  // 情报关闭时不请求未读数（对应页面不存在），导航也只显示可用的入口
+  const unread = useUnreadCount(intelligenceOn);
+  const active = navKeyForPath(pathname, intelligenceOn);
+  const navItems = visibleNavKeys(intelligenceOn).map((key) => NAV_ITEMS.find((item) => item.key === key)!);
 
   // 路由变化后把内部滚动容器回到顶部，覆盖导航、返回、以及条目之间切换（填充模式由内容自行处理）
   useEffect(() => {
@@ -114,7 +102,7 @@ export function Shell({ children, pathname, title, back, fill = false, headerLea
           </div>
         </div>
         <nav className="flex-1 px-2 py-3 space-y-0.5" aria-label="主导航">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const isActive = active === item.key;
             return (
               <button
@@ -187,7 +175,7 @@ export function Shell({ children, pathname, title, back, fill = false, headerLea
         aria-label="主导航"
         hidden={drawerOpen}
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const isActive = active === item.key;
           return (
             <button

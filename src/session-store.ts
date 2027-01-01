@@ -312,7 +312,9 @@ export function previousChat(messages: ChatMessage[], requestId: string, content
   if (start < 0) return;
   const first = messages[start];
   if (first.content !== content) return "conflict" as const;
-  const end = messages.findIndex((m, i) => i > start && !!m.turn_id);
+  // 同一轮的回复也带相同 turn_id：结束点是下一轮（不同 turn_id）的首条消息，与客户端切片规则一致
+  const turnId = first.turn_id;
+  const end = messages.findIndex((m, i) => i > start && !!m.turn_id && m.turn_id !== turnId);
   const through = end < 0 ? messages : messages.slice(0, end);
   if (through.length === start + 1) return "pending" as const;
   return { status: "replayed", turn_id: first.turn_id, messages: through };

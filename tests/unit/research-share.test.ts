@@ -9,6 +9,7 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IncomingMessage, type ServerResponse } from "node:http";
@@ -21,7 +22,7 @@ writeFileSync(join(tmp, "data", "settings.json"), JSON.stringify({ web: { admin_
 process.chdir(tmp);
 
 interface Captured { status: number; body: string; headers: Record<string, string> }
-function makeReq(url: string, method = "GET", body?: unknown, headers: Record<string, string> = {}): IncomingMessage {
+function makeReq(url: string, method = "GET", body?: unknown, headers: Record<string, string> = {}, endStream = true): IncomingMessage {
   const req = new IncomingMessage({
     headers: {}, resume() {}, pause() {}, on() { return this; }, removeListener() { return this; }, destroy() {},
   } as never);
@@ -38,7 +39,8 @@ function makeReq(url: string, method = "GET", body?: unknown, headers: Record<st
     lower["content-length"] = String(Buffer.byteLength(text));
     req.push(Buffer.from(text));
   }
-  req.push(null);
+  // endStream=false：请求体稍后由调用方投递，用于控制处理器在 readJson 处的等待时序
+  if (endStream) req.push(null);
   return req;
 }
 function makeRes(): { res: ServerResponse; captured: Captured } {
@@ -58,6 +60,7 @@ function makeRes(): { res: ServerResponse; captured: Captured } {
 
 type Api = (url: string, method?: string, body?: unknown, headers?: Record<string, string>) => Promise<Captured>;
 let api: Api;
+let handleApi: typeof import("../../src/api.js").handleApiRequest;
 let userStore: typeof import("../../src/user-store.js");
 let auth: typeof import("../../src/auth/session.js");
 let runs: typeof import("../../src/session-runs.js");
@@ -92,6 +95,7 @@ before(async () => {
   shareStore = await import("../../src/share-store.js");
   sessionStore = await import("../../src/session-store.js");
   const { handleApiRequest } = await import("../../src/api.js");
+  handleApi = handleApiRequest;
   api = async (url, method = "GET", body, headers = {}) => {
     const { res, captured } = makeRes();
     await handleApiRequest(makeReq(url, method, body, headers), res);
@@ -277,16 +281,124 @@ test("链接持续有效直到撤销或来源失效：改名 / 追加对话 / �
   assert.equal(archived.status, 200);
   assert.equal((await publicRead(token)).status, 200, "归档不影响已发出的链接");
 
-  userStore.disableUser(users.alice.id, true);
+  // 停用走真实管理入口 PATCH /api/admin/users/:id；停用必须永久淘汰已发出的链接，重新启用不能让旧链接复活
+  const disabled = await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: true });
+  assert.equal(disabled.status, 200, "管理端停用");
   assert.equal((await publicRead(token)).status, 404, "所有者停用 → 404");
   assert.equal((await api(shareUrl(sessions.a2), "GET", undefined, { Cookie: users.alice.cookie })).status, 401, "停用账号不能管理");
-  userStore.disableUser(users.alice.id, false);
-  assert.equal((await publicRead(token)).status, 200, "恢复后链接继续有效");
+  const enabled = await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: false });
+  assert.equal(enabled.status, 200, "管理端重新启用");
+  assert.equal((await publicRead(token)).status, 404, "重新启用后旧链接保持失效（阶段 2 审查 P1）");
+  const afterEnable = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { owner_id: string }[] };
+  assert.equal(afterEnable.shares.some((s) => s.owner_id === users.alice.id), false, "停用时清理该账号全部快照");
+  const status2 = json(await api(shareUrl(sessions.a2), "GET", undefined, { Cookie: users.alice.cookie }));
+  assert.equal(status2.shared, false, "重新启用后报告显示未分享");
+  const recreated = json(await api(shareUrl(sessions.a2), "POST", { expected_share_id: null, report_version: status2.report.version }, { Cookie: users.alice.cookie }));
+  assert.notEqual(recreated.token, token, "重新生成得到新凭据");
+  assert.equal((await publicRead(recreated.token)).status, 200, "新链接可读");
+  assert.equal((await publicRead(token)).status, 404, "旧凭据仍失效");
 
   await userStore.deleteUserSession(users.alice.id, sessions.a2.id);
-  assert.equal((await publicRead(token)).status, 404, "来源会话删除 → 404");
+  assert.equal((await publicRead(recreated.token)).status, 404, "来源会话删除 → 404");
   const onDisk = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { session_id: string }[] };
   assert.equal(onDisk.shares.some((s) => s.session_id === sessions.a2.id), false, "删除会话清理快照");
+});
+
+test("并发撤销：DELETE 已返回 200 后，先启动且尚未响应的公开读取不能返回旧快照（阶段 2 审查 P1）", async () => {
+  const status = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  const created = json(await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status.report.version }, { Cookie: users.alice.cookie }));
+  const token: string = created.token;
+  const shareId: string = created.share.id;
+
+  // 控制时序：DELETE 先完成归属检查并停在等待请求体；此时公开读取在等待来源会话文件时被扣住；然后 DELETE 提交撤销
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const originalReadFile = fsp.readFile;
+  const sessionFile = join("sessions", `${sessions.a1.id}.json`);
+  let holdRead = false;
+  let releaseRead: (() => void) | null = null;
+  let markHeld: (() => void) | null = null;
+  const held = new Promise<void>((resolve) => { markHeld = resolve; });
+  fsp.readFile = (async (...args: Parameters<typeof fsp.readFile>) => {
+    if (holdRead && String(args[0]).endsWith(sessionFile)) {
+      holdRead = false;
+      markHeld!();
+      await new Promise<void>((resolve) => { releaseRead = resolve; });
+    }
+    return (originalReadFile as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fsp.readFile;
+  syncBuiltinESMExports();
+  let deleteReq: IncomingMessage | null = null;
+  try {
+    // DELETE 请求体延迟投递：处理器先做归属检查，再在 readJson 处等待
+    deleteReq = makeReq(shareUrl(sessions.a1), "DELETE", undefined, { Cookie: users.alice.cookie }, false);
+    const { res: deleteRes, captured: deleteCaptured } = makeRes();
+    const deleting = handleApi(deleteReq, deleteRes).then(() => deleteCaptured);
+    const deadline = Date.now() + 5000;
+    while (deleteReq.listenerCount("end") === 0) {
+      if (Date.now() > deadline) throw new Error("DELETE 未进入请求体读取");
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    holdRead = true;
+    const inflight = publicRead(token);
+    await Promise.race([held, new Promise((_, reject) => setTimeout(() => reject(new Error("来源会话读取未被扣住")), 5000).unref())]);
+    deleteReq.push(Buffer.from(JSON.stringify({ expected_share_id: shareId })));
+    deleteReq.push(null);
+    const revoked = await deleting;
+    assert.equal(revoked.status, 200, "DELETE 在读取等待期间提交");
+    releaseRead!();
+    const late = await inflight;
+    assert.equal(late.status, 404, "DELETE 返回后，先启动的读取不得返回旧快照");
+    assert.equal((await publicRead(token)).status, 404, "之后的新读取 404");
+  } finally {
+    releaseRead?.();
+    holdRead = false;
+    fsp.readFile = originalReadFile;
+    syncBuiltinESMExports();
+  }
+
+  // 对照：没有撤销时同样的等待不会误伤正常读取
+  const status2 = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  const fresh = json(await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status2.report.version }, { Cookie: users.alice.cookie }));
+  assert.equal((await publicRead(fresh.token)).status, 200);
+  // 收尾：撤销对照链接，不影响后续场景的初始状态
+  assert.equal((await api(shareUrl(sessions.a1), "DELETE", { expected_share_id: fresh.share.id }, { Cookie: users.alice.cookie })).status, 200);
+});
+
+test("坏报告不能分享：预览标记不可分享并给出原因，创建返回 409 而不是写入一条读取 404 的链接（阶段 2 审查 P2）", async () => {
+  const broken = await userStore.createUserSession(users.alice.id, "证据引用损坏的会话");
+  const parsed = JSON.parse(reportContent) as { findings: unknown[] };
+  const content = JSON.stringify({ ...parsed, findings: [{ ...(parsed.findings[0] as object), evidence: [123] }], event_threads: [] });
+  await sessionStore.appendChatMessages(broken.id, [
+    { role: "user", turn_id: "t1", created_at: "2026-06-24T00:00:00Z", content: "问题" },
+    { role: "assistant", turn_id: "t1", created_at: "2026-06-24T00:00:01Z", content: [
+      { type: "tool_use", id: "toolu_broken", name: "graph_explore", input: { goal: "g" } },
+      { type: "tool_result", tool_use_id: "toolu_broken", content },
+    ] },
+  ]);
+  const url = `/api/account/sessions/${broken.id}/reports/toolu_broken/share`;
+  const preview = json(await api(`${url}?preview=1`, "GET", undefined, { Cookie: users.alice.cookie }));
+  assert.equal(preview.report.shareable, false, "预览标记不可分享");
+  assert.equal(preview.report.reason, preview.blocked, "状态与预览给出同一原因");
+  assert.match(String(preview.blocked), /没有可用的发现或事件证据/);
+  assert.equal(preview.preview, undefined, "不可分享时没有预览正文");
+  const created = await api(url, "POST", { expected_share_id: null, report_version: preview.report.version }, { Cookie: users.alice.cookie });
+  assert.equal(created.status, 409);
+  assert.equal(json(created).code, "not_shareable");
+  assert.equal(json(await api(url, "GET", undefined, { Cookie: users.alice.cookie })).shared, false, "没有写入任何记录");
+  const onDisk = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { session_id: string }[] };
+  assert.equal(onDisk.shares.some((s) => s.session_id === broken.id), false);
+  // 预览只包含发现与脉络实际引用的证据（该历史样本没有 evidence_records，预览不得补造）
+  const good = json(await api(`${shareUrl(sessions.a1)}?preview=1`, "GET", undefined, { Cookie: users.alice.cookie }));
+  const previewKus = (good.preview.evidence_records as { ku_id: string }[]).map((r) => r.ku_id);
+  const referenced = new Set<string>([
+    ...(good.preview.findings as { evidence: string[] }[]).flatMap((f) => f.evidence),
+    ...(good.preview.event_threads as { thread_events: { ku_id: string }[] }[]).flatMap((t) => t.thread_events.map((e) => e.ku_id)),
+  ]);
+  assert.ok(referenced.size > 0, "样本有引用");
+  assert.deepEqual(previewKus.filter((ku) => !referenced.has(ku)), [], "预览不含未引用证据");
+  // 收尾：删除临时会话，不影响后续场景的初始状态
+  await userStore.deleteUserSession(users.alice.id, broken.id);
 });
 
 test("存储损坏或版本未知时关闭读取、写入 503；不向客户端泄露内部错误", async () => {

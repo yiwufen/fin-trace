@@ -151,13 +151,19 @@ export async function handleResearchShareManage(
       send(res, 409, { error: check.reason, code: "not_shareable" }, NO_STORE_HEADERS);
       return true;
     }
+    // 写入前对最终快照做与读取端相同的校验：不能生成可读取快照的报告不能"创建成功"
+    const snapshot = projectReportSnapshot(report.summary);
+    if (!validateReportSnapshot(snapshot)) {
+      send(res, 409, { error: "报告内容无法生成可读取的快照，无法分享。", code: "not_shareable" }, NO_STORE_HEADERS);
+      return true;
+    }
     try {
       const result = await createResearchShare({
         ownerId: user.id,
         sessionId,
         toolUseId: reportId,
         reportVersion: clientReportVersion!,
-        snapshot: projectReportSnapshot(report.summary),
+        snapshot,
         expectedShareId,
       });
       // 原始凭据只随本响应返回一次
@@ -214,8 +220,21 @@ export function bearerToken(req: IncomingMessage): string | null {
 }
 
 /**
+ * 当前凭据对应的生效链接与所有者状态（同步、无 await）。
+ * 公开读取在发送前必须用同一函数再确认一次：期间可能有撤销 / 换链 / 停用 / 删除提交。
+ */
+function liveShare(token: string | null) {
+  const record = token ? findResearchShareByToken(token) : null;
+  if (!record) return null;
+  const owner = getUser(record.owner_id);
+  if (!owner || owner.disabled || !owner.session_ids.includes(record.session_id)) return null;
+  return record;
+}
+
+/**
  * GET /api/public/research-report — 公开只读快照。
- * 只接受 Bearer 凭据，不读 Cookie；每次请求重新校验链接、所有者状态与来源会话。
+ * 只接受 Bearer 凭据，不读 Cookie；每次请求重新校验链接、所有者状态与来源会话，
+ * 并在最终发送前再次确认（会话读取期间提交的撤销、换链或停用对本次读取同样生效）。
  */
 export async function handlePublicResearchReport(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   if ((req.method ?? "GET") !== "GET") {
@@ -223,19 +242,22 @@ export async function handlePublicResearchReport(req: IncomingMessage, res: Serv
     return true;
   }
   const token = bearerToken(req);
-  const record = token ? findResearchShareByToken(token) : null;
+  const initial = liveShare(token);
   let snapshot: ReturnType<typeof validateReportSnapshot> = null;
-  if (record) {
-    // 所有者存在且未停用；来源会话仍在本人名下且归属一致
-    const owner = getUser(record.owner_id);
-    const session = owner && !owner.disabled && owner.session_ids.includes(record.session_id)
-      ? await getSession(record.session_id)
-      : null;
-    const owned = !!session && (session.owner_id === undefined || session.owner_id === record.owner_id);
-    if (owned) snapshot = validateReportSnapshot(record.snapshot);
+  if (initial) {
+    const session = await getSession(initial.session_id);
+    const owned = !!session && (session.owner_id === undefined || session.owner_id === initial.owner_id);
+    if (owned) {
+      // 等待会话期间链接可能已被撤销 / 换链，所有者可能被停用或删除：
+      // 发送前同步再取一次当前记录，只有仍是同一条链接才返回快照
+      const latest = liveShare(token);
+      if (latest && latest.id === initial.id && latest.created_at === initial.created_at) {
+        snapshot = validateReportSnapshot(latest.snapshot);
+      }
+    }
   }
   if (!snapshot) {
-    log.info({ found: !!record }, "公开研报读取被拒绝");
+    log.info({ found: !!initial }, "公开研报读取被拒绝");
     send(res, 404, { error: "链接无效或已失效" }, PUBLIC_HEADERS);
     return true;
   }

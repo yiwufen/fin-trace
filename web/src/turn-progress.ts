@@ -35,11 +35,14 @@ function toolStage(tool: ToolSegment): TurnStage {
 export function deriveTurnProgress(segments: TurnSegment[], state: { processing: boolean; reconnecting?: boolean }): TurnProgress {
   const tools = segments.filter(isExploreTool);
   const running = tools.filter((tool) => tool.status === "running");
-  const completed = tools.filter((tool) => tool.status !== "running");
+  const failed = tools.filter((tool) => tool.status === "error");
+  // 出错的工具不算"已完成"：否则失败的 tool_result 会被显示成"调查完成，正在生成报告"
+  const completed = tools.filter((tool) => tool.status === "completed");
   const steps = tools.reduce((total, tool) => total + tool.steps.length, 0);
 
   if (!state.processing) {
-    return { stage: completed.length > 0 ? 4 : 0, indeterminate: false, runningTools: 0, completedTools: completed.length, label: completed.length > 0 ? "调查已结束" : "", steps };
+    const label = failed.length > 0 ? "调查出错" : completed.length > 0 ? "调查已结束" : "";
+    return { stage: completed.length > 0 ? 4 : 0, indeterminate: false, runningTools: 0, completedTools: completed.length, label, steps };
   }
   if (state.reconnecting) {
     return { stage: 1, indeterminate: true, runningTools: 0, completedTools: completed.length, label: "连接中断，正在恢复调查进度…", steps };
@@ -52,6 +55,10 @@ export function deriveTurnProgress(segments: TurnSegment[], state: { processing:
       ? `${running.length} 项调查并行进行中`
       : stage >= 2 ? "正在整理事件、抽取发现并校验脉络" : "正在知识图谱上探索关系";
     return { stage, indeterminate: waiting, runningTools: running.length, completedTools: completed.length, label, steps };
+  }
+  if (failed.length > 0) {
+    // 工具已出错、外层回复还在生成失败说明
+    return { stage: 2, indeterminate: true, runningTools: 0, completedTools: completed.length, label: "调查出错，正在整理失败说明", steps };
   }
   if (completed.length > 0) {
     // 工具结果已到、外层回复仍在生成
@@ -106,8 +113,13 @@ function isSummary(value: unknown): value is ExplorationSummary {
   return typeof record.goal === "string" && Array.isArray(record.findings) && Array.isArray(record.event_threads);
 }
 
+/** 有效的结果：至少一条有结论且带证据引用的发现，或一条有事件的脉络（空对象不算） */
 function hasResult(summary: ExplorationSummary): boolean {
-  return summary.findings.length > 0 || summary.event_threads.length > 0;
+  const findingOk = summary.findings.some((finding) =>
+    !!finding && typeof finding.statement === "string" && finding.statement.trim().length > 0
+    && Array.isArray(finding.evidence) && finding.evidence.length > 0);
+  const threadOk = summary.event_threads.some((thread) => !!thread && Array.isArray(thread.thread_events) && thread.thread_events.length > 0);
+  return findingOk || threadOk;
 }
 
 /** 本轮的消息切片：从带 turn_id 的用户消息起，到下一轮（不同 turn_id）的首条消息止 */
@@ -122,6 +134,7 @@ export function turnMessages(messages: ChatMessage[], turnId?: string): ChatMess
 /**
  * 用持久化结果判定本轮结局：已完成 / 部分完成 / 失败 / 取消 / 无调查。
  * 先看是否有有效的 graph_explore 结果，再看终止文案；有结果后被打断算部分完成。
+ * 摘要自带的结束原因参与判定：取消的调查即使带着发现也只是部分完成，图谱不可用按失败处理。
  */
 export function classifyTurnOutcome(messages: ChatMessage[], turnId?: string): TurnOutcome {
   const slice = turnMessages(messages, turnId);
@@ -136,6 +149,8 @@ export function classifyTurnOutcome(messages: ChatMessage[], turnId?: string): T
   let errored = false;
   let stopped = false;
   let failedText = false;
+  let cancelledSummary = false;
+  let unavailable = false;
   for (const message of slice) {
     if (typeof message.content === "string") {
       const content: string = message.content;
@@ -150,16 +165,33 @@ export function classifyTurnOutcome(messages: ChatMessage[], turnId?: string): T
       if (block.is_error) { errored = true; continue; }
       try {
         const parsed: unknown = JSON.parse(block.content);
-        if (isSummary(parsed) && hasResult(parsed)) result = true;
+        if (isSummary(parsed)) {
+          const reason = parsed.stats?.completion_reason;
+          if (reason === "cancelled") cancelledSummary = true;
+          if (reason === "mcp_unavailable") unavailable = true;
+          if (hasResult(parsed)) result = true;
+        }
       } catch { /* 非研报结果 */ }
     }
   }
-  if (result) return errored || stopped || failedText ? "partial" : "completed";
+  // 知识图谱不可用：调查没有真正进行，不按完成或部分完成提醒
+  if (unavailable) return "failed";
+  if (result) return errored || stopped || failedText || cancelledSummary ? "partial" : "completed";
+  if (cancelledSummary) return "cancelled";
   if (!exploreSeen && !stopped && !failedText) return "none";
   if (stopped) return "cancelled";
   if (errored || failedText) return "failed";
   return "none";
 }
+
+/** 终态文案：进度条结束后用冻结耗时显示本轮结局 */
+export const TURN_OUTCOME_LABELS: Record<TurnOutcome, string> = {
+  completed: "调查完成",
+  partial: "调查部分完成",
+  failed: "调查失败",
+  cancelled: "调查已停止",
+  none: "",
+};
 
 /** 只对本次被跟踪且成功或部分完成的调查提示；取消、失败、普通回答与另一轮事件不触发 */
 export function shouldNotifyTurn(outcome: TurnOutcome, tracked: boolean): boolean {

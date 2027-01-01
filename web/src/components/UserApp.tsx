@@ -15,7 +15,7 @@ import { intelligenceApi } from "../intelligence/api";
 import { watchLabel } from "../intelligence/format";
 import { useWorkspace } from "../workspace/context";
 import { UserSessionList, type SessionListActions } from "./UserSessionList";
-import { turnStartedAt, classifyTurnOutcome, shouldNotifyTurn, TurnNotifyLedger, announceTurnComplete } from "../turn-progress";
+import { turnStartedAt, classifyTurnOutcome, shouldNotifyTurn, TurnNotifyLedger, announceTurnComplete, type TurnOutcome } from "../turn-progress";
 // 聊天区按需加载：它带 Markdown 渲染与调查工作台，分块约 200 kB。只在聊天路由首次显示时下载，
 // 之后保持挂载（外壳隐藏而非卸载），工作台弹层与追问草稿的状态都不丢。
 const ChatView = lazy(() => import("./ChatView").then((m) => ({ default: m.ChatView })));
@@ -42,7 +42,8 @@ interface Props {
   /** 深链 /app/research/:id 指定的会话 */
   requestedSessionId?: string | null;
   /** 活跃会话变化（仅聊天路由下由外壳同步地址栏） */
-  onSessionChange?: (sessionId: string) => void;
+  /** 活动会话变化；null 表示没有活动会话（最后一个会话被归档 / 删除后不再自动新建） */
+  onSessionChange?: (sessionId: string | null) => void;
   /** 情报工作空间开启时，在会话栏提供"返回情报"入口 */
   workspaceBack?: { label: string; onClick: () => void };
   /** 当前是否处于聊天路由。首次为 true 时才加载并挂载聊天区，之后保持挂载 */
@@ -60,6 +61,8 @@ interface SessionData extends ChatDelivery {
   finishedAt: number | null;
   /** 本轮由本客户端发起（提醒只对跟踪中的调查） */
   tracked: boolean;
+  /** 上一轮结局（终态行显示用）：完成 / 部分 / 失败 / 取消 / 无调查；新一轮发送时清空 */
+  outcome: TurnOutcome | null;
 }
 
 export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ requestedSessionId, onSessionChange, workspaceBack, active, onDrawerClose }: Props, ref) {
@@ -89,6 +92,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const [viewProcessing, setViewProcessing] = useState(false);
   const [viewSegments, setViewSegments] = useState<TurnSegment[]>([]);
   const [viewTurn, setViewTurn] = useState<{ startedAt: number | null; finishedAt: number | null }>({ startedAt: null, finishedAt: null });
+  const [viewOutcome, setViewOutcome] = useState<TurnOutcome | null>(null);
   const [reconnectingBanner, setReconnectingBanner] = useState(false);
   const [failure, setFailure] = useState<SendFailure>();
   // 来自情报页的调查草稿：只预填输入框，确认发送才扣次数
@@ -109,7 +113,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   }, [active]);
 
   function createSessionData(): SessionData {
-    return { messages: [], isProcessing: false, segments: [], es: null, reconnecting: false, reconnectTimer: null, startedAt: null, finishedAt: null, tracked: false };
+    return { messages: [], isProcessing: false, segments: [], es: null, reconnecting: false, reconnectTimer: null, startedAt: null, finishedAt: null, tracked: false, outcome: null };
   }
 
   const syncView = useCallback((sessionId: string) => {
@@ -121,6 +125,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     setViewProcessing(data.isProcessing);
     setViewSegments([...data.segments]);
     setViewTurn({ startedAt: data.startedAt, finishedAt: data.finishedAt });
+    setViewOutcome(data.outcome);
     setReconnectingBanner(!!data.reconnecting);
   }, []);
 
@@ -149,18 +154,23 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const finishTurn = useCallback((sessionId: string) => {
     const d = sessionsRef.current.get(sessionId);
     if (!d) return;
+    // releaseDelivery 会清掉 turnId / tracked：先记下本轮标识，结局判定与提醒去重都要用
+    const turnId = d.turnId;
+    const tracked = d.tracked;
     releaseDelivery(d);
     if (d.reconnectTimer) { clearTimeout(d.reconnectTimer); d.reconnectTimer = null; }
     d.isProcessing = false;
     d.reconnecting = false;
     d.segments = [];
     if (d.startedAt !== null && d.finishedAt === null) d.finishedAt = Date.now();
+    // 结局按持久化结果判定，供终态行（冻结耗时）与提醒共用
+    d.outcome = turnId ? classifyTurnOutcome(d.messages, turnId) : null;
     syncView(sessionId);
     // 终态提醒：只对本次跟踪、成功或部分完成的调查；按用户 / 会话 / 轮次去重
-    if (d.tracked && d.turnId) {
-      const outcome = classifyTurnOutcome(d.messages, d.turnId);
-      if (shouldNotifyTurn(outcome, d.tracked) && notifyLedger.claim(TurnNotifyLedger.key(userRef.current?.id ?? null, sessionId, d.turnId))) {
-        announceTurnComplete({ sessionId, turnId: d.turnId, outcome, title: sessionsStateRef.current.find((s) => s.id === sessionId)?.title ?? "调查" });
+    if (tracked && turnId && d.outcome) {
+      const outcome = d.outcome;
+      if (shouldNotifyTurn(outcome, tracked) && notifyLedger.claim(TurnNotifyLedger.key(userRef.current?.id ?? null, sessionId, turnId))) {
+        announceTurnComplete({ sessionId, turnId, outcome, title: sessionsStateRef.current.find((s) => s.id === sessionId)?.title ?? "调查" });
       }
     }
     d.tracked = false;
@@ -216,6 +226,19 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const connectSSE = useCallback((sessionId: string, sending?: string): EventSource => {
     const target = sending ?? sessionsRef.current.get(sessionId)?.turnId;
     if (!target) throw new Error("缺少调查轮次");
+    // 把 step / finalize 事件追加到对应调查工具的步骤列表（找不到工具时忽略）
+    const appendStep = (sid: string, ev: StepEvent) => {
+      const d = sessionsRef.current.get(sid);
+      const tid = ev.tool_use_id;
+      if (!d || !tid) return;
+      d.segments = d.segments.map((s) => {
+        if (s.type === "tool" && s.tool_use_id === tid) {
+          return { ...s, steps: [...s.steps, ev] };
+        }
+        return s;
+      });
+      syncView(sid);
+    };
     const es = createUserSSEConnection(sessionId, {
       onTextDelta: (t) => {
         const d = sessionsRef.current.get(sessionId);
@@ -254,21 +277,9 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
         });
         syncView(sessionId);
       },
-      onStep: (e) => {
-        const d = sessionsRef.current.get(sessionId);
-        if (!d) return;
-        const ev = e as StepEvent;
-        const tid = ev.tool_use_id;
-        if (!tid) return;
-        d.segments = d.segments.map((s) => {
-          if (s.type === "tool" && s.tool_use_id === tid) {
-            return { ...s, steps: [...s.steps, ev] };
-          }
-          return s;
-        });
-        syncView(sessionId);
-      },
-      onFinalize: () => {},
+      onStep: (e) => appendStep(sessionId, e as StepEvent),
+      // finalize 与 step 同形（带 tool_use_id / phase）：也落到对应工具的 steps，进度条才能进入"整理与校验"
+      onFinalize: (e) => appendStep(sessionId, e as StepEvent),
       onCancelled: () => finishStopped(sessionId),
       onMessageComplete: (payload) => {
         const d = sessionsRef.current.get(sessionId);
@@ -366,6 +377,10 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   // 清理函数会在加载完成前取消本次初始化并重跑，聊天路由永远停在「加载中」。
   const connectSSERef = useRef(connectSSE);
   useEffect(() => { connectSSERef.current = connectSSE; }, [connectSSE]);
+  const loadedRef = useRef(false);
+  // 初始化完成前收到的「用此公司发起调查」：先记下草稿，初始化后再建会话并回填，避免被初始化覆盖
+  const pendingResearchRef = useRef<{ draft: string; title?: string } | null>(null);
+  const runStartResearchRef = useRef<(draft: string, title?: string) => Promise<void>>(async () => {});
   useEffect(() => {
     let cancelled = false;
     async function init() {
@@ -374,13 +389,8 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       if (!me) { window.location.href = "/login"; return; }
       setUser(me.user);
 
-      let list = me.sessions;
-      if (list.length === 0) {
-        try {
-          const created = await createUserSession();
-          list = [{ id: created.id, title: created.title, created_at: created.created_at, updated_at: created.created_at, message_count: 0 }];
-        } catch { if (!cancelled) setLoaded(true); return; }
-      }
+      // 活动会话为空就是空态：不再自动新建会话，由用户点击「新会话」或从情报页发起调查时创建
+      const list = me.sessions;
       if (cancelled) return;
       setSessions(list);
 
@@ -402,11 +412,15 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
         }
       }));
       if (cancelled) return;
-      const firstId = list[0].id;
+      const firstId = list[0]?.id ?? null;
       activeIdRef.current = firstId;
       setActiveSessionId(firstId);
-      syncView(firstId);
+      if (firstId) syncView(firstId);
       setLoaded(true);
+      loadedRef.current = true;
+      const pending = pendingResearchRef.current;
+      pendingResearchRef.current = null;
+      if (pending) await runStartResearchRef.current(pending.draft, pending.title);
     }
     void init();
     return () => { cancelled = true; };
@@ -430,6 +444,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     data.tracked = true;
     data.startedAt = Date.now();
     data.finishedAt = null;
+    data.outcome = null;
 
     sendTurn(data, text,
       (turn) => connectSSE(sessionId, turn),
@@ -525,20 +540,31 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
     }
   }, []);
 
+  /** 没有活动会话时的显式空态：不自动新建，等用户点「新会话」或从情报页发起调查 */
+  const clearActiveSession = useCallback(async () => {
+    activeIdRef.current = null;
+    setActiveSessionId(null);
+    setFailure(undefined);
+    setViewMessages([]);
+    setViewProcessing(false);
+    setViewSegments([]);
+    setViewTurn({ startedAt: null, finishedAt: null });
+    setViewOutcome(null);
+    setReconnectingBanner(false);
+    onSessionChange?.(null);
+  }, [onSessionChange]);
+
   const handleArchive = useCallback(async (sessionId: string) => {
     await archiveUserSession(sessionId);
     setArchived(null); // 归档列表下次打开时重新读取
     const remaining = sessions.filter((s) => s.id !== sessionId);
     setSessions(remaining);
     if (activeIdRef.current === sessionId) {
-      // 归档当前会话：切到下一个活动会话；没有则新建一个，不让用户停在只读会话上
-      if (remaining.length > 0) {
-        await switchToSession(remaining[0].id);
-      } else {
-        await handleCreateSession();
-      }
+      // 归档当前会话：切到下一个活动会话；没有则停在空态，不再自动新建
+      if (remaining.length > 0) await switchToSession(remaining[0].id);
+      else await clearActiveSession();
     }
-  }, [sessions, switchToSession, handleCreateSession]);
+  }, [sessions, switchToSession, clearActiveSession]);
 
   const handleRestore = useCallback(async (sessionId: string) => {
     await restoreUserSession(sessionId);
@@ -557,13 +583,14 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       await deleteUserSessionApi(sessionId);
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setSessions(remaining);
-      if (activeIdRef.current === sessionId && remaining.length > 0) {
-        await switchToSession(remaining[0].id);
+      if (activeIdRef.current === sessionId) {
+        if (remaining.length > 0) await switchToSession(remaining[0].id);
+        else await clearActiveSession();
       }
     } catch (err) {
       console.error("[user] delete session:", err);
     }
-  }, [sessions, switchToSession]);
+  }, [sessions, switchToSession, clearActiveSession]);
 
   const listActions = useMemo<SessionListActions>(() => ({
     onSelect: (id) => { if (id !== activeSessionId) void switchToSession(id); },
@@ -575,30 +602,42 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   }), [activeSessionId, switchToSession, handleCreateSession, handleRename, handleArchive, handleRestore, handleDeleteSession]);
 
   // ─── 情报 → 调查草稿（T14：新建会话、只预填、不自动发送、不扣次） ───
+  const runStartResearch = useCallback(async (draft: string, title?: string) => {
+    // 当前会话仍为空且未在运行时复用它（改标题、换草稿），避免连续点"深入调查"堆出一串空会话
+    const currentId = activeIdRef.current;
+    const current = currentId ? sessionsRef.current.get(currentId) : undefined;
+    // 只信 sessionsRef（init/switch 时由服务端加载）：这里若读 sessions state 会拿到挂载时的空数组（闭包过期）
+    const reusable = !!currentId && !!current && !current.isProcessing && current.messages.length === 0;
+    if (currentId && reusable) {
+      if (title) {
+        try {
+          await renameUserSession(currentId, title);
+          setSessions((prev) => prev.map((s) => (s.id === currentId ? { ...s, title } : s)));
+        } catch { /* 改名失败不影响草稿填充 */ }
+      }
+      setExternalDraft(draft);
+      // 冷启动时地址栏还停在 /app/research（初始化选定首个会话不同步地址）：复用的会话也要能深链
+      onSessionChange?.(currentId);
+      return;
+    }
+    const s = await createUserSession(title);
+    sessionsRef.current.set(s.id, createSessionData());
+    setSessions((prev) => [...prev, {
+      id: s.id, title: s.title, created_at: s.created_at, updated_at: s.created_at, message_count: 0,
+    }]);
+    setExternalDraft(draft);
+    await switchToSession(s.id);
+  }, [switchToSession, onSessionChange]);
+  useEffect(() => { runStartResearchRef.current = runStartResearch; }, [runStartResearch]);
+
   useImperativeHandle(ref, () => ({
     async startResearch(draft: string, title?: string) {
-      // 当前会话仍为空且未在运行时复用它（改标题、换草稿），避免连续点"深入调查"堆出一串空会话
-      const currentId = activeIdRef.current;
-      const current = currentId ? sessionsRef.current.get(currentId) : undefined;
-      // 只信 sessionsRef（init/switch 时由服务端加载）：这里若读 sessions state 会拿到挂载时的空数组（闭包过期）
-      const reusable = !!currentId && !!current && !current.isProcessing && current.messages.length === 0;
-      if (currentId && reusable) {
-        if (title) {
-          try {
-            await renameUserSession(currentId, title);
-            setSessions((prev) => prev.map((s) => (s.id === currentId ? { ...s, title } : s)));
-          } catch { /* 改名失败不影响草稿填充 */ }
-        }
-        setExternalDraft(draft);
+      // 首次从公司档案进入时聊天区刚挂载、初始化未完成：先排队，初始化后再执行，避免被初始化结果覆盖
+      if (!loadedRef.current) {
+        pendingResearchRef.current = { draft, title };
         return;
       }
-      const s = await createUserSession(title);
-      sessionsRef.current.set(s.id, createSessionData());
-      setSessions((prev) => [...prev, {
-        id: s.id, title: s.title, created_at: s.created_at, updated_at: s.created_at, message_count: 0,
-      }]);
-      setExternalDraft(draft);
-      await switchToSession(s.id);
+      await runStartResearch(draft, title);
     },
     openSidebar() {
       setSidebarOpen(true);
@@ -611,7 +650,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
       setExternalDraft(prompt);
       await switchToSession(sessionId);
     },
-  }), [switchToSession, sessions, handleRestore]);
+  }), [runStartResearch, sessions, handleRestore, switchToSession]);
 
   // ─── 深链：/app/research/:id ───
   useEffect(() => {
@@ -645,6 +684,9 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   const remaining = user?.remaining ?? 0;
   const exhausted = user !== null && remaining === 0;
   const lowQuota = !exhausted && remaining > 0 && remaining <= 3;
+  // 活动会话不在活动列表里 = 归档会话（深链 / 报告页追问直达）：只读展示，恢复后才能继续对话
+  const activeArchived = activeSessionId !== null && !sessions.some((s) => s.id === activeSessionId);
+  const noActiveSession = activeSessionId === null;
 
   return (
     <div className="flex-1 min-h-0 flex">
@@ -676,6 +718,22 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
 
       {/* 右侧聊天区域 */}
       <main className="flex-1 flex flex-col min-w-0 min-h-0">
+        {noActiveSession ? (
+          <div className="flex-1 flex items-center justify-center px-6" data-testid="no-active-session" role="status">
+            <div className="text-center space-y-3 max-w-sm">
+              <p className="text-base font-medium text-gray-700">还没有进行中的调查</p>
+              <p className="text-sm text-gray-500">点击「新会话」开始调查；已归档的会话可在会话列表的「归档」标签中恢复。</p>
+              <button
+                type="button"
+                onClick={() => void handleCreateSession()}
+                disabled={creating}
+                className="inline-flex min-h-11 items-center rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                {creating ? "正在新建…" : "新会话"}
+              </button>
+            </div>
+          </div>
+        ) : (
         <Suspense fallback={<ChatLoading />}>
           <ChatView
             // 按会话重挂载：输入框草稿、工作台弹层不跨会话残留
@@ -692,9 +750,16 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
             onDraftConsumed={consumeExternalDraft}
             watchedCompanies={watchedCompanies}
             turnTiming={viewTurn}
+            outcome={viewOutcome}
+            locked={activeArchived && activeSessionId ? {
+              message: "该会话已归档，只能阅读历史记录；恢复后可以继续对话。",
+              actionLabel: "恢复会话",
+              onAction: () => handleRestore(activeSessionId),
+            } : undefined}
             onOpenReport={(reportRef: ReportRef) => { if (reportRef) openReport(reportRef.sessionId, reportRef.toolUseId); }}
           />
         </Suspense>
+        )}
         {exhausted && (
           <div className="border-t border-gray-200 bg-white p-4 shrink-0">
             <div className="max-w-3xl mx-auto text-center space-y-2">
@@ -715,7 +780,7 @@ export const UserApp = forwardRef<UserAppHandle, Props>(function UserApp({ reque
   );
 });
 
-/** 聊天区分块加载期间（以及尚未进入过聊天路由时）的占位 */
+/** 聊天区分块加载期间的占位 */
 function ChatLoading() {
   return (
     <div className="flex-1 flex items-center justify-center text-sm text-gray-400">

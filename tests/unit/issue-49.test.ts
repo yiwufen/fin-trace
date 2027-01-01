@@ -344,6 +344,8 @@ test("账户、分享、A2A 与 MCP 的真实路由中止同一个内层信号",
     await lateReader.cancel();
     const history = await (await request(shared ? path : path + "/messages", undefined, "GET")).json();
     assert.equal(history.messages[0].turn_id, "A");
+    // 同一轮的回复与工具结果带上与提问相同的 turn_id（#74 阶段 2 P3：三处切片以"下一轮"为界）
+    for (const message of history.messages) assert.equal(message.turn_id, "A", "同轮回复落盘时带 turn_id");
     assert.equal(history.messages[1].content, "阶段内容");
     assert.equal(history.messages[2].content[0].type, "tool_use");
     assert.equal(history.messages[3].content[0].is_error, true);

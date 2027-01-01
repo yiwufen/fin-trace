@@ -148,13 +148,17 @@ test("快照规模上限：长文本截断、超量记录截断并在 notes 说�
   const many = {
     ...base,
     goal: "很".repeat(2000),
-    findings: Array.from({ length: 40 }, (_, i) => ({ ...base.findings[0], id: `f_${i}`, statement: "s".repeat(3000), entities_involved: Array.from({ length: 20 }, (_, j) => `实体${j}`) })),
+    findings: Array.from({ length: 40 }, (_, i) => ({ ...base.findings[0], id: `f_${i}`, statement: "s".repeat(3000), entities_involved: Array.from({ length: 20 }, (_, j) => `实体${j}`), evidence: Array.from({ length: 12 }, (_, j) => `fku_${i}_${j}`) })),
     event_threads: Array.from({ length: 25 }, (_, i) => ({
       ...base.event_threads[0], id: `t_${i}`,
       thread_events: Array.from({ length: 20 }, (_, j) => ({ ku_id: `ku_${i}_${j}`, entity: "e", event_type: "x", timestamp: "2026-01-01", description: "d".repeat(500) })),
       relationships: Array.from({ length: 50 }, (_, j) => ({ from_idx: 0, to_idx: Math.min(11, j % 12), type: "causal", reasoning: "r" })),
     })),
-    evidence_records: Array.from({ length: 300 }, (_, i) => ({ ku_id: `ev_${i}`, entity: "e", event_type: "x", timestamp: "2026-01-01", description: "d" })),
+    // 被剪裁后保留的发现引用 30 × 12 = 360 条证据，超过 150 上限；ev_* 未被任何发现或脉络引用
+    evidence_records: [
+      ...Array.from({ length: 480 }, (_, i) => ({ ku_id: `fku_${Math.floor(i / 12)}_${i % 12}`, entity: "e", event_type: "x", timestamp: "2026-01-01", description: "d" })),
+      ...Array.from({ length: 300 }, (_, i) => ({ ku_id: `ev_${i}`, entity: "e", event_type: "x", timestamp: "2026-01-01", description: "d" })),
+    ],
   };
   const snapshot = projectReportSnapshot(many);
   assert.equal(snapshot.goal.length, SNAPSHOT_LIMITS.goal);
@@ -165,7 +169,9 @@ test("快照规模上限：长文本截断、超量记录截断并在 notes 说�
   assert.equal(snapshot.event_threads[0].thread_events.length, SNAPSHOT_LIMITS.eventsPerThread);
   assert.equal(snapshot.event_threads[0].relationships.length, SNAPSHOT_LIMITS.relationsPerThread);
   assert.ok(snapshot.event_threads[0].relationships.every((r) => r.to_idx < SNAPSHOT_LIMITS.eventsPerThread), "引用已截断事件的关系不再成立");
-  assert.ok(snapshot.evidence_records.length <= SNAPSHOT_LIMITS.evidence);
+  assert.equal(snapshot.evidence_records.length, SNAPSHOT_LIMITS.evidence, "被引用的证据超过上限时截断");
+  assert.ok(snapshot.evidence_records.every((r) => r.ku_id.startsWith("fku_")), "未被引用的证据记录不随快照分享");
+  assert.ok(snapshot.notes.some((note) => /证据记录过多/.test(note)), "证据截断有说明");
   for (const note of snapshot.notes) assert.match(note, /分享时只保留前若干/);
   assert.ok(snapshot.notes.length >= 4, "各类截断都有说明");
   assert.ok(snapshotBytes(snapshot) <= SNAPSHOT_LIMITS.bytes, "截断后的快照总体积在上限内");
@@ -203,6 +209,38 @@ test("旧报告缺 reliability_note / evidence_records 或含 null 事件时沿�
   assert.equal(remapped.event_threads[0].thread_events.length, 2, "null 事件被剔除");
   assert.deepEqual(remapped.event_threads[0].relationships, [{ from_idx: 0, to_idx: 1, type: "causal", reasoning: "r" }], "关系按新下标重排，引用被剔除事件的关系丢弃");
   assert.ok(validateReportSnapshot(remapped));
+});
+
+test("证据引用校验：只收录发现与脉络实际引用的证据；证据不是字符串 KU 的发现按坏数据剔除，无可用内容时不可分享（阶段 2 审查 P2）", () => {
+  const base = findSessionReport([mixedMessage(resultWithContent)], "toolu_1")!.summary;
+  const firstKu = base.findings[0].evidence[0];
+
+  // 摘要里未被引用的证据记录不进入快照（预览与公开页都看不到）
+  const withExtra = {
+    ...base,
+    evidence_records: [
+      { ku_id: firstKu, entity: "x", event_type: "other", timestamp: "2026-05-28", description: "被引用" },
+      { ku_id: "ku_unreferenced", entity: "y", event_type: "other", timestamp: "2026-05-28", description: "未被引用" },
+    ],
+  };
+  const referenced = projectReportSnapshot(withExtra);
+  assert.deepEqual(referenced.evidence_records.map((r) => r.ku_id), [firstKu]);
+  assert.ok(validateReportSnapshot(referenced));
+
+  // 证据数组含数值 / null：只保留字符串 KU
+  const mixedKu = { ...base, findings: [{ ...base.findings[0], evidence: [firstKu, 123, null, ""] }] };
+  assert.deepEqual(projectReportSnapshot(mixedKu).findings[0].evidence, [firstKu]);
+
+  // 证据全是数值的发现是坏数据：剔除后没有可用内容 → 预览与创建端一致判定不可分享，而不是"创建成功"后读取 404
+  const invalid = { ...base, findings: [{ ...base.findings[0], evidence: [123] }], event_threads: [] };
+  const invalidReport = { toolUseId: "x", turnId: null, toolUse: { messageIndex: 0, blockIndex: 0 }, toolResult: { messageIndex: 0, blockIndex: 0 }, summary: invalid, isError: false };
+  const check = checkShareable(invalidReport as never);
+  assert.equal(check.ok, false);
+  assert.match(check.reason!, /没有可用的发现或事件证据/);
+  const projected = projectReportSnapshot(invalid);
+  assert.deepEqual(projected.findings, []);
+  assert.deepEqual(projected.evidence_records, []);
+  assert.equal(projected.notes.some((note) => /未纳入分享/.test(note)), true, "剔除有说明");
 });
 
 test("读取校验拒绝：版本不符、未声明根键 / 嵌套键、规模超限", () => {

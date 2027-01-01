@@ -48,11 +48,12 @@ export interface ChatDelivery {
 }
 
 // 重读会话时，另一标签页可能已发出下一轮，当前视图只补回原轮终态。
+// 与 turnMessages / previousChat 同一规则：同一轮的回复带相同 turn_id，结束点是下一轮（不同 turn_id）的首条消息。
 export function historyThroughTurn(messages: ChatMessage[], turn?: string): ChatMessage[] | undefined {
   if (!turn) return undefined;
   const start = messages.findIndex((message) => message.turn_id === turn);
   if (start < 0) return undefined;
-  const end = messages.findIndex((message, index) => index > start && !!message.turn_id);
+  const end = messages.findIndex((message, index) => index > start && !!message.turn_id && message.turn_id !== turn);
   return end < 0 ? messages : messages.slice(0, end);
 }
 
@@ -96,7 +97,8 @@ export async function recoverTurn(
       const messages = historyThroughTurn(snapshot, original || turn);
       if (!current()) return;
       // 只有提问而没有任何回复时，接单可能刚好发生在两次查询之间。
-      if (messages && !messages.at(-1)?.turn_id) {
+      // 切片以提问开头、到下一轮为止：切片里提问之后还有消息，就是本轮回复已落盘（回复带不带 turn_id 都成立）。
+      if (messages && messages.length > 1) {
         data.messages = messages;
         finish();
         return;
@@ -177,7 +179,8 @@ export function sendTurn(
   data.requestId = requestId;
   data.turnId = turn;
   const request = data.request = new AbortController();
-  const message: ChatMessage = { role: "user", content: text.trim(), created_at: new Date().toISOString() };
+  // 与服务端落盘的提问同形（turn_id / request_id）：结局判定、耗时起点与恢复切片都按 turn_id 找本轮
+  const message: ChatMessage = { role: "user", content: text.trim(), created_at: new Date().toISOString(), turn_id: turn, request_id: requestId };
   data.messages.push(message);
   data.failure = undefined;
   function failed(reason: string) {

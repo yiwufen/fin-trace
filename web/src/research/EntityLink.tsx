@@ -34,16 +34,21 @@ export function EntityLink({ name, className = "", textClassName = "" }: Props) 
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelId = useId();
+  // 请求序号：关闭、换路由、卸载都会让它前进，迟到的响应一律丢弃，不能改写用户已经切到的下一页
+  const requestSeq = useRef(0);
 
   // 上下文切换（离开工作区）时丢弃未完成的候选
   useEffect(() => {
+    requestSeq.current += 1;
     setState({ status: "idle" });
     setAnchor(null);
   }, [ctx.from, ctx.enabled]);
+  useEffect(() => () => { requestSeq.current += 1; }, []);
 
   if (!ctx.enabled || !name?.trim()) return <span className={textClassName}>{name}</span>;
 
   function close() {
+    requestSeq.current += 1;
     setAnchor(null);
     setState({ status: "idle" });
   }
@@ -51,10 +56,12 @@ export function EntityLink({ name, className = "", textClassName = "" }: Props) 
   async function activate() {
     if (state.status === "loading") return;
     if (anchor) { close(); return; }
+    const seq = ++requestSeq.current;
     setState({ status: "loading" });
     setAnchor(triggerRef.current?.getBoundingClientRect() ?? null);
     try {
       const search = await cache.lookup(name, (): Promise<EntitySearchResponse> => intelligenceApi.searchEntities(name));
+      if (seq !== requestSeq.current) return;
       const resolution = resolveEntitySearch(search, name);
       if (resolution.kind === "unique") {
         close();
@@ -63,6 +70,7 @@ export function EntityLink({ name, className = "", textClassName = "" }: Props) 
       }
       setState({ status: "done", resolution });
     } catch (err) {
+      if (seq !== requestSeq.current) return;
       setState({ status: "done", error: errorMessage(err, "搜索公司失败，请稍后重试") });
     }
   }

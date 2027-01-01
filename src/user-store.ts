@@ -131,6 +131,8 @@ export function disableUser(id: string, disabled: boolean): User | null {
   if (!u) return null;
   u.disabled = disabled;
   writeStore(store);
+  // 停用即永久淘汰该账号已发出的只读链接：重新启用不会让旧链接复活
+  if (disabled) deleteResearchSharesForOwner(id);
   return u;
 }
 

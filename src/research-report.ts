@@ -76,11 +76,11 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
-/** 校验一条 Finding 的结构；缺 statement / evidence 时视为坏数据 */
+/** 校验一条 Finding 的结构；缺 statement / 证据引用（至少一条字符串 KU 编号）时视为坏数据 */
 export function isValidFinding(value: unknown): value is Finding {
   if (!isRecord(value)) return false;
   if (typeof value.statement !== "string" || !value.statement.trim()) return false;
-  if (!Array.isArray(value.evidence) || value.evidence.length === 0) return false;
+  if (stringList(value.evidence).length === 0) return false;
   if (!FINDING_CATEGORIES.has(text(value.category))) return false;
   if (!CONFIDENCE.has(text(value.confidence))) return false;
   return true;
@@ -217,7 +217,8 @@ function projectFinding(raw: Finding, notes: Set<string>): Finding | null {
   }
   const entities = stringList(raw.entities_involved).map((item) => clip(item, 200)).slice(0, SNAPSHOT_LIMITS.entitiesPerFinding);
   if (stringList(raw.entities_involved).length > SNAPSHOT_LIMITS.entitiesPerFinding) notes.add("部分发现涉及的实体过多，分享时只保留前若干个。");
-  const evidence = stringList(raw.evidence).map((item) => clip(item, 200)).slice(0, SNAPSHOT_LIMITS.kuPerFinding);
+  // 只保留非空字符串 KU；数值 / null 等异常引用在投影时剔除
+  const evidence = stringList(raw.evidence).map((item) => clip(item, 200)).filter(Boolean).slice(0, SNAPSHOT_LIMITS.kuPerFinding);
   if (stringList(raw.evidence).length > SNAPSHOT_LIMITS.kuPerFinding) notes.add("部分发现引用的证据过多，分享时只保留前若干条。");
   const finding: Finding = {
     id: clip(text(raw.id), 120) || "finding",
@@ -325,10 +326,16 @@ export function projectReportSnapshot(summary: ExplorationSummary, generatedAt =
   if (validThreads.length > SNAPSHOT_LIMITS.threads) notes.add("事件脉络过多，分享时只保留前若干条。");
   const threads = validThreads.slice(0, SNAPSHOT_LIMITS.threads);
 
+  // 只收录剪裁后的发现与脉络实际引用的证据：摘要里未被引用的证据记录不随快照分享
+  const referenced = new Set<string>();
+  for (const finding of findings) for (const kuId of finding.evidence) referenced.add(kuId);
+  for (const thread of threads) for (const event of thread.thread_events) referenced.add(event.ku_id);
+
   const rawEvidence = Array.isArray(summary.evidence_records) ? summary.evidence_records : [];
   const seen = new Set<string>();
   const evidence: EvidenceRecord[] = [];
   for (const item of rawEvidence) {
+    if (!isRecord(item) || typeof item.ku_id !== "string" || !referenced.has(item.ku_id)) continue;
     const record = projectEvidence(item, notes);
     if (!record || seen.has(record.ku_id)) continue;
     seen.add(record.ku_id);
@@ -430,7 +437,9 @@ export function checkShareable(report: SessionReport | null): ShareableCheck {
   const hasFindings = Array.isArray(report.summary.findings) && report.summary.findings.some(isValidFinding);
   const hasEvidence = Array.isArray(report.summary.event_threads) && report.summary.event_threads.some(isValidThread);
   if (!hasFindings && !hasEvidence) return { ok: false, reason: "报告没有可用的发现或事件证据，无法分享。" };
+  // 与写入 / 读取端使用同一份投影与校验：预览说能分享，生成的链接就必须能读
   const snapshot = projectReportSnapshot(report.summary);
+  if (!validateReportSnapshot(snapshot)) return { ok: false, reason: "报告内容无法生成可读取的快照，无法分享。" };
   if (snapshotBytes(snapshot) > SNAPSHOT_LIMITS.bytes) return { ok: false, reason: "报告内容过大，无法生成分享快照。" };
   return { ok: true };
 }

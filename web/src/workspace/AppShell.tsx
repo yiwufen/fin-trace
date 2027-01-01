@@ -60,6 +60,8 @@ export function AppShell(): ReactNode {
   const [researchBusy, setResearchBusy] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const userAppRef = useRef<UserAppHandle>(null);
+  // 聊天区尚未挂载时收到的调查草稿：等 UserApp 挂载后再交给它（它会在初始化完成后建会话并回填）
+  const [pendingResearch, setPendingResearch] = useState<{ draft: string; title?: string } | null>(null);
 
   const refreshMe = useCallback(async () => {
     const next = await getMe();
@@ -71,15 +73,40 @@ export function AppShell(): ReactNode {
     if (!isKnownAppPath(pathname, intelligenceOn)) navigate("/app", { replace: true });
   }, [pathname, intelligenceOn]);
 
+  // 聊天区与报告路由都需要常驻 UserApp：首次进入聊天 / 报告路由才挂载，之后保持挂载（隐藏而非卸载），SSE 与会话状态不丢
+  const isChat = route.name === "chat";
+  const isReport = route.name === "report";
+  const [chatMounted, setChatMounted] = useState(isChat || isReport);
+  useEffect(() => {
+    if (isChat || isReport) setChatMounted(true);
+  }, [isChat, isReport]);
+
   const startResearch = useCallback(async (draft: string, title?: string) => {
     setResearchBusy(true);
-    try {
-      await userAppRef.current?.startResearch(draft, title);
-      navigate("/app/research");
-    } finally {
-      setResearchBusy(false);
+    const handle = userAppRef.current;
+    if (handle) {
+      try {
+        await handle.startResearch(draft, title);
+        navigate("/app/research");
+      } finally {
+        setResearchBusy(false);
+      }
+      return;
     }
+    // 首次从公司档案发起调查：聊天区还没挂载，不能跳过草稿 — 先记下，挂载后冲刷
+    setPendingResearch({ draft, title });
+    setChatMounted(true);
+    navigate("/app/research");
   }, []);
+
+  useEffect(() => {
+    const pending = pendingResearch;
+    const handle = userAppRef.current;
+    if (!pending || !handle) return;
+    setPendingResearch(null);
+    void handle.startResearch(pending.draft, pending.title).finally(() => setResearchBusy(false));
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- chatMounted 只用于在挂载后触发一次冲刷
+  }, [pendingResearch, chatMounted]);
 
   const fillDraft = useCallback((sessionId: string, prompt: string) => {
     userAppRef.current?.fillDraft(sessionId, prompt);
@@ -95,10 +122,15 @@ export function AppShell(): ReactNode {
     window.location.replace("/");
   }, []);
 
-  const onSessionChange = useCallback((sessionId: string) => {
+  const onSessionChange = useCallback((sessionId: string | null) => {
     // 仅在聊天路由下同步地址栏，避免从情报页发起调查时污染历史记录
     const { pathname, search } = window.location;
     if (!pathname.startsWith("/app/research")) return;
+    // 最后一个活动会话被归档 / 删除：回到没有会话的聊天首页（显式空态），不自动新建
+    if (sessionId === null) {
+      navigate("/app/research", { replace: true });
+      return;
+    }
     // 报告路由下 UserApp 会把活动会话同步为报告所属会话：同一会话必须保留 ?report=，否则报告页会被切回对话
     if (reportIdOf(pathname + search) && decodeURIComponent(pathname.slice("/app/research/".length)) === sessionId) return;
     navigate(`/app/research/${encodeURIComponent(sessionId)}`, { replace: true });
@@ -114,13 +146,6 @@ export function AppShell(): ReactNode {
     intelligenceEnabled: intelligenceOn, openReport, fillDraft, logout,
   }), [startResearch, researchBusy, refreshMe, intelligenceOn, openReport, fillDraft, logout]);
 
-  // 聊天区与报告路由都需要常驻 UserApp：首次进入聊天 / 报告路由才挂载，之后保持挂载（隐藏而非卸载），SSE 与会话状态不丢
-  const isChat = route.name === "chat";
-  const isReport = route.name === "report";
-  const [chatMounted, setChatMounted] = useState(isChat || isReport);
-  useEffect(() => {
-    if (isChat || isReport) setChatMounted(true);
-  }, [isChat, isReport]);
   const requestedSessionId = isChat ? route.sessionId : (isReport ? route.sessionId : null);
   const fill = isChat || isReport;
 

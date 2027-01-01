@@ -153,16 +153,18 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
   const partial: ChatMessage[] = [];
   let text = "";
   const tools = new Map<string, { name: string; input: Record<string, unknown> }>();
+  // 聊天轮次：同轮回复与工具结果带上与提问相同的 turn_id（取消 / 失败收尾路径也落盘这些消息）
+  const tag = (message: ChatMessage): ChatMessage => (chat ? { ...message, turn_id: explorationId } : message);
   function flushText() {
-    if (text) partial.push({ role: "assistant", content: text, created_at: new Date().toISOString() });
+    if (text) partial.push(tag({ role: "assistant", content: text, created_at: new Date().toISOString() }));
     text = "";
   }
   function recordTool(id: string, content: string, isError: boolean) {
     flushText();
     const created_at = new Date().toISOString();
     partial.push(
-      { role: "assistant", created_at, content: [{ type: "tool_use", id, ...(tools.get(id) ?? { name: "graph_explore", input: {} }) }] },
-      { role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] },
+      tag({ role: "assistant", created_at, content: [{ type: "tool_use", id, ...(tools.get(id) ?? { name: "graph_explore", input: {} }) }] }),
+      tag({ role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] }),
     );
     tools.delete(id);
   }
@@ -184,7 +186,7 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
       flushText();
       for (const id of tools.keys()) recordTool(id, message, true);
       if (run.committing) partial.length = 0;
-      partial.push({ role: "assistant", content: message, created_at: new Date().toISOString() });
+      partial.push(tag({ role: "assistant", content: message, created_at: new Date().toISOString() }));
       return partial.slice();
     },
     onCancel() {
@@ -1099,6 +1101,8 @@ export async function handleChat(
 
   if (signal.aborted) return;
   // 回复落盘后再通知完成，避免下一轮读到旧历史。
+  // 同一轮的回复与工具结果带上与提问相同的 turn_id：通知切片、断线恢复与重放都以"下一轮（不同 turn_id）"为界
+  const tagTurn = (list: ChatMessage[]) => list.map((item) => (item.turn_id ? item : { ...item, turn_id: turn }));
   handleUserMessage(history, message.trim(), (eventType, data) => {
     if (signal.aborted || eventType === "message_complete") return;
     run.capture(eventType, data);
@@ -1107,7 +1111,7 @@ export async function handleChat(
     .then(async (messages) => {
       if (signal.aborted) return;
       run.committing = true;
-      await appendChatMessages(sessionId, messages);
+      await appendChatMessages(sessionId, tagTurn(messages));
       if (!signal.aborted) broadcastSSE(sessionId, "message_complete", { messages });
     })
     .catch(async (err) => {
@@ -1118,7 +1122,7 @@ export async function handleChat(
       const reason = payload.kind ? "当前模型不可用：" + payload.error.replace(/^当前模型不可用：/, "") : "处理出错：" + payload.error;
       const terminal = run.terminal(reason);
       run.committing = true;
-      await appendChatMessages(sessionId, terminal)
+      await appendChatMessages(sessionId, tagTurn(terminal))
         .catch((error) => log.warn({ error, sessionId }, "保存聊天错误失败"));
       if (!signal.aborted) broadcastSSE(sessionId, "error", payload);
     })

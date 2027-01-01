@@ -7,7 +7,7 @@ import { ChatInput } from "./ChatInput";
 import { StreamingText } from "./StreamingText";
 import { StepProgress } from "./StepProgress";
 import { TurnProgress } from "./TurnProgress";
-import { deriveTurnProgress } from "../turn-progress";
+import { deriveTurnProgress, type TurnOutcome } from "../turn-progress";
 import { ResearchWorkbench } from "../research/ResearchWorkbench";
 import { buildChatSuggestions, type ChatSuggestion } from "./chatSuggestions";
 
@@ -30,6 +30,10 @@ interface Props {
   onOpenReport?: (ref: ReportRef) => void;
   /** 本轮计时（起点 / 终态），由 UserApp 维护 */
   turnTiming?: { startedAt: number | null; finishedAt: number | null };
+  /** 只读锁（归档会话）：禁止输入与发送，给出恢复入口 */
+  locked?: { message: string; actionLabel?: string; onAction?: () => void | Promise<void> };
+  /** 本轮结局：完成后显示冻结耗时的终态行（见 classifyTurnOutcome） */
+  outcome?: TurnOutcome | null;
 }
 
 export function ChatView({
@@ -46,6 +50,8 @@ export function ChatView({
   watchedCompanies,
   onOpenReport,
   turnTiming,
+  locked,
+  outcome,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   // 流式结果（尚未落盘）的只读弹层：可阅读、复制、打印，不能分享
@@ -88,8 +94,31 @@ export function ChatView({
 
   const hasMessages = messages.length > 0;
 
+  // 归档会话的恢复入口放在消息区顶部：深链打开长会话时停在历史开头，放在输入区会落到首屏之外
+  const [restoring, setRestoring] = useState(false);
+  const handleLockedAction = async () => {
+    if (!locked?.onAction) return;
+    setRestoring(true);
+    try { await locked.onAction(); } finally { setRestoring(false); }
+  };
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
+      {locked && (
+        <div role="status" data-testid="chat-locked" className="max-w-3xl w-full mx-auto mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 shadow-sm">
+          <span className="flex-1 min-w-0">{locked.message}</span>
+          {locked.actionLabel && locked.onAction && (
+            <button
+              type="button"
+              onClick={() => void handleLockedAction()}
+              disabled={restoring}
+              className="min-h-9 rounded-lg border border-amber-300 bg-white px-3 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-60 shrink-0"
+            >
+              {restoring ? "正在恢复…" : locked.actionLabel}
+            </button>
+          )}
+        </div>
+      )}
       <div ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain scrollbar-none">
         {!hasMessages && !isProcessing ? (
           <EmptyState suggestions={suggestions} personalized={personalized} onPick={pickSuggestion} />
@@ -136,8 +165,8 @@ export function ChatView({
         )}
       </div>
 
-      <TurnProgress progress={progress} startedAt={turnTiming?.startedAt ?? null} finishedAt={turnTiming?.finishedAt ?? null} processing={isProcessing} />
-      <ChatInput failure={failure} onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} draftKey={draftSeq} onDraftConsumed={consumeResearchDraft} />
+      <TurnProgress progress={progress} startedAt={turnTiming?.startedAt ?? null} finishedAt={turnTiming?.finishedAt ?? null} processing={isProcessing} outcome={outcome ?? null} />
+      <ChatInput failure={failure} onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} draftKey={draftSeq} onDraftConsumed={consumeResearchDraft} locked={locked} />
       {researchSummary && (
         <ResearchWorkbench
           summary={researchSummary}
