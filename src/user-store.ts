@@ -9,8 +9,8 @@
 //   - 两套体系各自维护自己的 session_ids，互不干扰
 //   - session 文件通过 owner_id 字段标记归属（user-store 创建时写入）
 
-import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { randomUUID, randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   createSession, getSession, deleteSession, appendChatMessages, updateSession,
@@ -88,21 +88,51 @@ function readStoreForWrite(): StoreShape {
   return parsed as StoreShape;
 }
 
+/** 严格查询（删除等写入口的前置检查用）：存储故障抛 UserStoreError，而不是把"读不到"当成"不存在" */
+export function getUserStrict(id: string): User | null {
+  return readStoreForWrite().users.find((u) => u.id === id) ?? null;
+}
+
+/** 严格按邮箱查询（登录用）：存储故障抛 UserStoreError，而不是报"邮箱或密码错误" */
+export function findUserByEmailStrict(email: string): User | null {
+  const normalized = email.trim().toLowerCase();
+  return readStoreForWrite().users.find((u) => u.email === normalized) ?? null;
+}
+
 function writeStore(store: StoreShape): void {
   if (!existsSync(DATA_DIR)) {
     mkdirSync(DATA_DIR, { recursive: true });
   }
-  writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), "utf-8");
+  // 先写临时文件再替换：写入失败（权限 / 磁盘满 / 进程中断）不会留下半写的账号表，旧文件保持完整
+  const tmp = `${STORE_PATH}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(store, null, 2), "utf-8");
+  // Windows 下并发读取或杀毒扫描可能短暂占用目标文件，按 EPERM/EBUSY 线性退避重试
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(tmp, STORE_PATH);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === "EPERM" || code === "EBUSY") && attempt < 5) {
+        const until = Date.now() + 20 * (attempt + 1);
+        while (Date.now() < until) { /* 同步短暂等待，单进程内无其他账号表写入 */ }
+        continue;
+      }
+      try { unlinkSync(tmp); } catch { /* 忽略清理失败 */ }
+      throw err;
+    }
+  }
 }
 
 /**
  * 账号表的唯一写入口：同步的读-改-写，中间不得有 await。
  * 会话文件等 I/O 必须在调用之前完成——带着读到的整份账号表跨过 await 再写回，会覆盖期间提交的
  * 停用状态、分享失效边界（shares_epoch）以及同一存储里的其他并发更新（包括其他账号的更新）。
+ * mutate 返回 false 表示没有状态变化（如额度不足的拒绝、账号不存在），此时不写文件。
  */
-function mutateStore(mutate: (store: StoreShape) => void): void {
+function mutateStore(mutate: (store: StoreShape) => boolean | void): void {
   const store = readStoreForWrite();
-  mutate(store);
+  if (mutate(store) === false) return;
   writeStore(store);
 }
 
@@ -111,9 +141,10 @@ function updateUser(id: string, mutate: (user: User) => void): User | null {
   let updated: User | null = null;
   mutateStore((store) => {
     const user = store.users.find((x) => x.id === id);
-    if (!user) return;
+    if (!user) return false;
     mutate(user);
     updated = user;
+    return true;
   });
   return updated;
 }
@@ -200,22 +231,28 @@ export function setUserPassword(id: string, passwordHash: string): User | null {
   return u;
 }
 
-/** 原子地 +1 使用次数并返回更新后的 user；停用或额度用完时不写入 */
+/** 原子地 +1 使用次数并返回更新后的 user；停用或额度用完时不写入（无状态变化的拒绝不重写账号表） */
 export function incrementUserUsage(id: string): User | null {
   let charged: User | null = null;
   mutateStore((store) => {
     const user = store.users.find((x) => x.id === id);
-    if (!user || user.disabled || user.usage_count >= user.usage_limit) return;
+    if (!user || user.disabled || user.usage_count >= user.usage_limit) return false;
     user.usage_count += 1;
     user.last_active_at = new Date().toISOString();
     charged = user;
+    return true;
   });
   return charged;
 }
 
 // 会话文件写入失败时，只退回本次计数，不覆盖其他会话的并发更新。
 export function refundUserUsage(id: string): void {
-  updateUser(id, (user) => { if (user.usage_count > 0) user.usage_count--; });
+  mutateStore((store) => {
+    const user = store.users.find((x) => x.id === id);
+    if (!user || user.usage_count <= 0) return false;
+    user.usage_count--;
+    return true;
+  });
 }
 
 /** 非关键的活跃时间戳：账号表暂不可写时只告警 */
@@ -242,15 +279,18 @@ export async function createUserSession(userId: string, title?: string): Promise
     mutateStore((store) => {
       const user = store.users.find((x) => x.id === userId);
       // 等待期间账号被删除：会话不挂到任何账号下
-      if (!user) return;
+      if (!user) return false;
       if (!user.session_ids.includes(session.id)) user.session_ids.push(session.id);
       attached = user;
+      return true;
     });
   } catch (err) {
-    log.warn({ err, userId, sessionId: session.id }, "账号表暂不可写，新建会话未登记");
+    // 账号表暂不可读等存储故障：登记失败，删掉刚建的会话文件不留孤儿，再把故障交给 HTTP 层映射为 503
+    log.warn({ err, userId, sessionId: session.id }, "账号表不可写，新建会话未登记");
+    void deleteSession(session.id).catch(() => {});
+    throw err;
   }
   if (!attached) {
-    // 登记失败（账号已删除或账号表暂不可读）：不留孤儿会话文件
     void deleteSession(session.id).catch(() => {});
     return null;
   }
@@ -363,7 +403,8 @@ async function cleanShares(sessionId: string): Promise<void> {
  * 用户至少保留 1 个会话（首个不可删，与 ShareView 行为一致）。
  */
 export async function deleteUserSession(userId: string, sessionId: string): Promise<boolean> {
-  const u = getUser(userId);
+  // 前置检查用严格读取：账号表故障要作为存储故障（503）暴露，而不是"会话不存在"
+  const u = getUserStrict(userId);
   if (!u) return false;
   const idx = u.session_ids.indexOf(sessionId);
   if (idx === -1) return false;
@@ -376,16 +417,18 @@ export async function deleteUserSession(userId: string, sessionId: string): Prom
     log.warn({ err, userId, sessionId }, "删除会话文件失败");
   }
   await cleanShares(sessionId);
-  // 文件 I/O 之后再从最新的账号表同步移除，不写回等待期间读到的旧表
+  // 文件 I/O 之后再从最新的账号表同步移除，不写回等待期间读到的旧表。
+  // 若此处遇到存储故障则抛 UserStoreError（HTTP 503）：文件已删，重试删除会幂等地补上账号表的移除
   let removed = false;
   mutateStore((store) => {
     const current = store.users.find((x) => x.id === userId);
-    if (!current) return;
+    if (!current) return false;
     const at = current.session_ids.indexOf(sessionId);
     // 期间若变成首个会话则保持"首个不可删除"
-    if (at <= 0) return;
+    if (at <= 0) return false;
     current.session_ids.splice(at, 1);
     removed = true;
+    return true;
   });
   return removed;
 }
@@ -394,7 +437,8 @@ export async function deleteUserSession(userId: string, sessionId: string): Prom
  * 用户级联清理：删除用户及其所有会话与研报分享快照（admin 操作）
  */
 export async function deleteUser(userId: string): Promise<{ deleted: boolean; sessions_cleaned: number }> {
-  const u = getUser(userId);
+  // 前置检查用严格读取：账号表故障要作为存储故障（503）暴露，而不是"用户不存在"
+  const u = getUserStrict(userId);
   if (!u) return { deleted: false, sessions_cleaned: 0 };
 
   let cleaned = 0;
@@ -415,9 +459,10 @@ export async function deleteUser(userId: string): Promise<{ deleted: boolean; se
   let deleted = false;
   mutateStore((store) => {
     const idx = store.users.findIndex((x) => x.id === userId);
-    if (idx === -1) return;
+    if (idx === -1) return false;
     store.users.splice(idx, 1);
     deleted = true;
+    return true;
   });
   if (deleted) log.info({ userId, cleaned }, "用户已删除，级联清理会话");
   return { deleted, sessions_cleaned: cleaned };

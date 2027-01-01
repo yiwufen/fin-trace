@@ -10,10 +10,10 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
-  findUserByEmail, getUser, createUser, listUsers,
+  findUserByEmail, findUserByEmailStrict, getUser, getUserStrict, createUser, listUsers,
   incrementUserUsage, refundUserUsage, disableUser, setUserQuota, deleteUser,
   createUserSession, listUserSessions, getUserSession, deleteUserSession, renameUserSession,
-  archiveUserSession, restoreUserSession,
+  archiveUserSession, restoreUserSession, UserStoreError,
   type User,
 } from "./user-store.js";
 import { hashPassword, verifyPassword, validatePasswordStrength } from "./auth/password.js";
@@ -32,6 +32,17 @@ import { handleResearchShareManage } from "./research-share-handler.js";
 import { sendJSON, readBody, CORS_HEADERS, handleChat, handleCancel, handleSSE, currentTurn, isExplorationRunning } from "./api.js";
 
 const log = createLogger("account");
+
+/**
+ * 账号表存储故障 → 可处理的 503 响应（服务继续运行，旧文件不被改写）。
+ * 写入口捕获到异常后调用；返回 true 表示已响应。
+ */
+function replyStoreError(res: ServerResponse, err: unknown): boolean {
+  if (!(err instanceof UserStoreError)) return false;
+  log.warn({ err: err.message }, "账号存储不可用，账号写操作未提交");
+  sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+  return true;
+}
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 天，与 auth/session.ts 的 TTL 一致
 
 // ─── 简易 IP 限流（防爆破，验证期内存计数）───
@@ -56,13 +67,13 @@ function getClientIp(req: IncomingMessage): string {
 
 // ─── 鉴权辅助 ───
 
-/** 从请求中解析已登录用户。未登录返回 null */
+/** 从请求中解析已登录用户。未登录返回 null；账号表存储故障抛 UserStoreError（由分发层映射为 503） */
 export function requireUser(req: IncomingMessage): User | null {
   const token = getCookie(req, USER_COOKIE_NAME);
   if (!token) return null;
   const userId = getUserIdFromToken(token);
   if (!userId) return null;
-  const user = getUser(userId);
+  const user = getUserStrict(userId);
   if (!user || user.disabled) return null;
   return user;
 }
@@ -118,7 +129,14 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
   }
 
   // ─── 以下端点需登录 ───
-  const user = requireUser(req);
+  let user: User | null;
+  try {
+    user = requireUser(req);
+  } catch (err) {
+    // 账号表故障按存储故障（503）暴露，而不是误导客户端"会话已过期"去登出
+    if (replyStoreError(res, err)) return;
+    throw err;
+  }
   if (!user) {
     sendJSON(res, 401, { error: "未登录或会话已过期" });
     return;
@@ -163,7 +181,13 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
   if (sessionsListMatch && req.method === "POST") {
     const body = await readBody(req);
     const { title } = JSON.parse(body || "{}");
-    const session = await createUserSession(user.id, typeof title === "string" ? title : undefined);
+    let session;
+    try {
+      session = await createUserSession(user.id, typeof title === "string" ? title : undefined);
+    } catch (err) {
+      if (replyStoreError(res, err)) return;
+      throw err;
+    }
     if (!session) {
       sendJSON(res, 500, { error: "创建会话失败" });
       return;
@@ -178,6 +202,27 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
   if (sessionMatch) {
     const sessionId = sessionMatch[1];
     const sub = sessionMatch[2]; // messages | chat | stream | status | undefined
+
+    // DELETE /api/account/sessions/:id — 删除会话（首个不可删）
+    // 归属只按账号表判断：上一次删除可能已经删掉文件、只差账号表提交（存储故障 503），
+    // 重试必须能补上这一次提交，所以不经过下面"会话文件必须存在"的归属校验
+    if (!sub && req.method === "DELETE") {
+      let ok: boolean;
+      try {
+        ok = await deleteUserSession(user.id, sessionId);
+      } catch (err) {
+        // 账号表故障：会话文件可能已删而账号表未提交，503 让客户端稍后重试（重试幂等）
+        if (replyStoreError(res, err)) return;
+        throw err;
+      }
+      if (!ok) {
+        sendJSON(res, 404, { error: "会话不存在或不可删除" });
+        return;
+      }
+      sendJSON(res, 200, { ok: true });
+      return;
+    }
+
     // 归属校验
     const owned = await getUserSession(user.id, sessionId);
     if (!owned) {
@@ -243,12 +288,19 @@ async function handleRegister(req: IncomingMessage, res: ServerResponse): Promis
   // 创建用户
   const quota = web.user_signup_quota ?? 20;
   const passwordHash = await hashPassword(password);
-  const user = createUser({
-    email,
-    password_hash: passwordHash,
-    display_name: typeof display_name === "string" ? display_name : undefined,
-    usage_limit: quota,
-  });
+  let user: User;
+  try {
+    user = createUser({
+      email,
+      password_hash: passwordHash,
+      display_name: typeof display_name === "string" ? display_name : undefined,
+      usage_limit: quota,
+    });
+  } catch (err) {
+    // 账号表故障：注册未提交，不能让异常越过 HTTP 回调
+    if (replyStoreError(res, err)) return;
+    throw err;
+  }
 
   // 下发会话 token
   const token = createSessionToken(user.id);
@@ -275,7 +327,13 @@ async function handleLogin(req: IncomingMessage, res: ServerResponse): Promise<v
     return;
   }
 
-  const user = findUserByEmail(email);
+  let user: User | null;
+  try {
+    user = findUserByEmailStrict(email);
+  } catch (err) {
+    if (replyStoreError(res, err)) return;
+    throw err;
+  }
   if (!user) {
     sendJSON(res, 401, { error: "邮箱或密码错误" });
     return;
@@ -378,17 +436,6 @@ async function handleSessionAction(
   // GET /api/account/sessions/:id/status — 断线恢复状态查询
   if (sub === "status" && req.method === "GET") {
     sendJSON(res, 200, { running: isExplorationRunning(sessionId), turn_id: currentTurn(sessionId) });
-    return;
-  }
-
-  // DELETE /api/account/sessions/:id — 删除会话（首个不可删）
-  if (!sub && req.method === "DELETE") {
-    const ok = await deleteUserSession(user.id, sessionId);
-    if (!ok) {
-      sendJSON(res, 404, { error: "会话不存在或不可删除" });
-      return;
-    }
-    sendJSON(res, 200, { ok: true });
     return;
   }
 

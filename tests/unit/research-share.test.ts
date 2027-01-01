@@ -579,10 +579,11 @@ test("账号表暂不可读：登记与管理修改都不写回（不把读不�
     const refused = await api(adminUser, "PATCH", { disabled: false });
     assert.equal(refused.status, 503, "账号表不可读时管理修改被拒绝");
     assert.equal(json(refused).code, "user_store_unavailable");
-    // 释放会话写入：登记读到的是故障，不是空表 → 拒绝登记而不是写回
+    // 释放会话写入：登记读到的是故障，不是空表 → 拒绝登记并把存储故障映射为结构化 503，而不是写回
     releaseWrite!();
     const session = await creating;
-    assert.equal(session.status, 500, "账号表不可读时新建会话登记失败");
+    assert.equal(session.status, 503, "账号表不可读时新建会话登记失败（503 user_store_unavailable）");
+    assert.equal(json(session).code, "user_store_unavailable");
   } finally {
     releaseWrite?.();
     usersUnreadable = false;
@@ -682,6 +683,106 @@ test("账号表并发写入防御：删除会话 / 删除账号跨文件 I/O 后
   }
   assert.equal(userStore.disableUser(users.bob.id, false)?.disabled, false, "收尾：重新启用 bob");
   assert.equal(userStore.setUserQuota(users.bob.id, 10)?.usage_limit, 10, "收尾：恢复 bob 额度");
+});
+
+test("账号表故障转换为可处理的 HTTP 响应：注册 / 删除会话 / 管理删除返回 503，旧文件不被改写，删除可安全重试；零额度拒绝不写账号表（复核 P2 / P3）", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalUnlink = fsp.unlink;
+  const originalWriteFileSync = fs.writeFileSync;
+  const usersPath = join(tmp, "data", "users.json");
+  const assertStoreUnchanged = (expected: string, label: string) => assert.equal(readFileSync(usersPath, "utf-8"), expected, label);
+
+  // ── 注册：账号表暂不能解析 → 503，文件保持原样，恢复后可注册 ──
+  const backup = readFileSync(usersPath, "utf-8");
+  writeFileSync(usersPath, "{");
+  let registered;
+  try {
+    registered = await api("/api/account/register", "POST", { email: "fault@example.com", password: "ProbePass123!" });
+    assert.equal(registered.status, 503, "注册在账号表故障时返回 503，而不是让异常越过 HTTP 回调");
+    assert.equal(json(registered).code, "user_store_unavailable");
+    assertStoreUnchanged("{", "故障期间旧文件（哪怕已损坏）没有被改写");
+  } finally {
+    writeFileSync(usersPath, backup);
+  }
+  const afterRestore = await api("/api/account/register", "POST", { email: "fault@example.com", password: "ProbePass123!" });
+  assert.equal(afterRestore.status, 201, "恢复后注册正常");
+  const faultUser = userStore.findUserByEmail("fault@example.com")!;
+  assert.ok(faultUser, "恢复后注册的账号已落盘");
+
+  // ── 管理删除：账号表故障时 503（而不是把"读不到"当成"不存在"的 404）──
+  const latest = readFileSync(usersPath, "utf-8");
+  writeFileSync(usersPath, "{");
+  try {
+    const refused = await api(`/api/admin/users/${faultUser.id}`, "DELETE");
+    assert.equal(refused.status, 503, "账号表故障时管理删除返回 503");
+    assert.equal(json(refused).code, "user_store_unavailable");
+    assertStoreUnchanged("{", "管理删除没有改写故障文件");
+  } finally {
+    writeFileSync(usersPath, latest);
+  }
+  assert.equal(userStore.getUser(faultUser.id)?.email, "fault@example.com", "账号表已恢复");
+
+  // ── 删除会话：文件 unlink 后、提交账号表前发生故障 → 503，重试幂等补上移除 ──
+  const doomed = await userStore.createUserSession(users.alice.id, "故障中删除");
+  assert.ok(doomed);
+  const sessionFile = join(tmp, "data", "sessions", `${doomed.id}.json`);
+  const beforeDelete = readFileSync(usersPath, "utf-8");
+  let corruptOnce = true;
+  fsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
+    const result = await (originalUnlink as (...a: unknown[]) => unknown)(...args);
+    if (corruptOnce && String(args[0]) === sessionFile) {
+      corruptOnce = false;
+      writeFileSync(usersPath, "{");
+    }
+    return result;
+  }) as typeof fsp.unlink;
+  syncBuiltinESMExports();
+  let refusedDelete;
+  try {
+    refusedDelete = await api(`/api/account/sessions/${doomed.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  } finally {
+    fsp.unlink = originalUnlink;
+    syncBuiltinESMExports();
+  }
+  assert.equal(refusedDelete.status, 503, "删除在账号表提交前遇到故障 → 503");
+  assert.equal(json(refusedDelete).code, "user_store_unavailable");
+  assert.equal(existsSync(sessionFile), false, "会话文件已删除");
+  assertStoreUnchanged("{", "故障期间账号表没有被改写");
+  writeFileSync(usersPath, beforeDelete);
+  assert.ok(userStore.getUser(users.alice.id)!.session_ids.includes(doomed.id), "恢复后账号表仍引用该会话（提交未发生）");
+  const retried = await api(`/api/account/sessions/${doomed.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  assert.equal(retried.status, 200, "恢复后重试删除成功（幂等）");
+  assert.equal(userStore.getUser(users.alice.id)!.session_ids.includes(doomed.id), false, "重试补上了账号表的移除");
+
+  // ── 零额度拒绝：没有状态变化就不重写账号表（即使账号表此时拒绝写入也应保持 403）──
+  assert.ok(userStore.setUserQuota(users.bob.id, 0));
+  const bobBefore = userStore.getUser(users.bob.id)!;
+  const messagesBefore = (json(await api(`/api/account/sessions/${sessions.b1.id}`, "GET", undefined, { Cookie: users.bob.cookie })).messages as unknown[]).length;
+  let refuseWrites = true;
+  fs.writeFileSync = ((...args: Parameters<typeof fs.writeFileSync>) => {
+    if (refuseWrites && String(args[0]).includes("users.json")) throw Object.assign(new Error("EACCES: 模拟账号表拒绝写入"), { code: "EACCES" });
+    return (originalWriteFileSync as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fs.writeFileSync;
+  syncBuiltinESMExports();
+  let chat;
+  try {
+    chat = await api(`/api/account/sessions/${sessions.b1.id}/chat`, "POST", { message: "零额度提问", turn_id: "turn_zero_quota", request_id: "req_zero_quota" }, { Cookie: users.bob.cookie });
+  } finally {
+    refuseWrites = false;
+    fs.writeFileSync = originalWriteFileSync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(chat.status, 403, "零额度拒绝保持既有 403 语义，而不是因写账号表失败变成 500");
+  assert.equal(json(chat).remaining, 0);
+  const bobAfter = userStore.getUser(users.bob.id)!;
+  assert.equal(bobAfter.usage_count, bobBefore.usage_count, "没有扣次");
+  assert.equal(bobAfter.usage_limit, 0, "账号表未被重写");
+  const b1 = await api(`/api/account/sessions/${sessions.b1.id}`, "GET", undefined, { Cookie: users.bob.cookie });
+  assert.equal((json(b1).messages as unknown[]).length, messagesBefore, "没有消息落盘");
+  // 收尾：恢复 bob 额度、删除故障测试账号
+  assert.ok(userStore.setUserQuota(users.bob.id, 10));
+  assert.deepEqual(await userStore.deleteUser(faultUser.id), { deleted: true, sessions_cleaned: 0 });
 });
 
 test("坏报告不能分享：预览标记不可分享并给出原因，创建返回 409 而不是写入一条读取 404 的链接（阶段 2 审查 P2）", async () => {
