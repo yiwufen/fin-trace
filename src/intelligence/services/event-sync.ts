@@ -3,9 +3,10 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  countEventsForEntity, deleteSyncCursor, getSyncCursor, getSyncState, listEventsForEntity,
-  listNewEventIdsForEntity, lowerWatchBaselinesToSyncStart, upsertEvent, upsertEventParticipant,
-  upsertIntelligenceItem, upsertSyncCursor, upsertSyncState, listWatchPreferences, type ItemUpsert,
+  countEventsForEntity, deleteEventParticipants, deleteSyncCursor, getEntity, getSyncCursor, getSyncState,
+  listEventEntities, listEventsForEntity, listNewEventIdsForEntity, lowerWatchBaselinesToSyncStart, setParticipantSnapshotAt,
+  upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncCursor, upsertSyncState, listWatchPreferences,
+  type ItemUpsert,
 } from "../db/repositories.js";
 import { recomputeSignalLevelsForEvent } from "./signal.js";
 import type { KgGatewayLike } from "../kg/gateway.js";
@@ -155,50 +156,182 @@ async function fetchWindow(
   return units;
 }
 
+/** persistUnits 的参与方写入行（与 upsertEventParticipant 入参同形） */
+interface ParticipantWrite {
+  mention: string;
+  entity_id: string | null;
+  kg_entity_id: string | null;
+  entity_type: string | null;
+  role: string;
+  resolved: boolean;
+}
+
+/**
+ * 准备权威快照的参与方行：同一 PK（mention + role）的确切重复折叠；若同 PK 却指向两个不同 KG id，
+ * 视为不适合快照替换，返回 null（调用方维持老 V13 兼容行为）。
+ * 解析映射优先用当前身份解析；同一上游 ID 未变且本次没有新解析结果时沿用上一快照已解析的本地 ID，明确不同的 KG ID 不沿用
+ */
+function prepareSnapshotParticipants(
+  db: IntelligenceDatabase, kuId: string, participants: NormalizedUnit["participants"],
+  resolveCache: Map<string, EntityRecord | null>,
+): ParticipantWrite[] | null {
+  const byPk = new Map<string, { participant: NormalizedUnit["participants"][number]; kgId: string | null }>();
+  for (const participant of participants) {
+    const kgId = participant.entity_id ?? null;
+    const key = `${participant.mention}\u0000${participant.role ?? "unknown"}`;
+    const previous = byPk.get(key);
+    if (previous) {
+      if (previous.kgId !== kgId) return null;
+      continue;
+    }
+    byPk.set(key, { participant, kgId });
+  }
+
+  // 上一快照的已解析本地 ID（按 mention 取首行），在删除旧行之前读取
+  const previousResolved = new Map<string, { kgId: string | null; entityId: string | null }>();
+  for (const row of listEventEntities(db, kuId)) {
+    if (!previousResolved.has(row.mention)) previousResolved.set(row.mention, { kgId: row.kg_entity_id, entityId: row.entity_id });
+  }
+
+  const result: ParticipantWrite[] = [];
+  for (const { participant, kgId } of byPk.values()) {
+    const cacheKey = `${kgId ?? ""}|${participant.mention}`;
+    if (!resolveCache.has(cacheKey)) resolveCache.set(cacheKey, resolveParticipant(db, participant));
+    let resolved = resolveCache.get(cacheKey) ?? null;
+    if (!resolved) {
+      const carried = previousResolved.get(participant.mention);
+      if (carried?.entityId && carried.kgId === kgId) {
+        resolved = getEntity(db, carried.entityId) ?? null;
+      }
+    }
+    result.push({
+      mention: participant.mention,
+      entity_id: resolved?.id ?? null,
+      kg_entity_id: kgId,
+      entity_type: participant.entity_type ?? null,
+      role: participant.role ?? "unknown",
+      resolved: !!resolved,
+    });
+  }
+  return result;
+}
+
+export interface PersistUnitsResult {
+  /** 新增事件数（已存在的 KU 更新不计） */
+  newEvents: number;
+  /** 被版本拒绝的 KU（严格较旧的权威快照，整条跳过）：调用方不得再用这些原始单元派生情报、更新主体覆盖状态或触发投递 */
+  staleKuIds: Set<string>;
+}
+
+/** 兼容只需新增事件数的调用（MCP 增量 / 关系链路） */
 export function persistUnits(db: IntelligenceDatabase, units: NormalizedUnit[], now: number): number {
+  return persistUnitsDetailed(db, units, now).newEvents;
+}
+
+/**
+ * 落库一批归一化单元。单条 KU 的版本检查、事件 upsert、参与方写入与 signal 重算在同一短事务内完成；
+ * 严格较旧的权威快照整条跳过并记入 staleKuIds，供 Sync 分发路径剔除对应原始单元
+ * （库中保留的是已更正的事件与参与方，旧单元的 event_type / 参与方 / entity_ids 不得再用于选择跟踪主体和创建条目）
+ */
+export function persistUnitsDetailed(db: IntelligenceDatabase, units: NormalizedUnit[], now: number): PersistUnitsResult {
   let newEvents = 0;
+  const staleKuIds = new Set<string>();
   const resolveCache = new Map<string, EntityRecord | null>();
   for (const unit of units) {
-    const existed = !!db.get<{ ku_id: string }>("SELECT ku_id FROM events WHERE ku_id = ?", unit.ku_id);
-    upsertEvent(db, {
-      ku_id: unit.ku_id,
-      event_type: unit.event_type,
-      summary: unit.summary,
-      description: unit.description,
-      event_time: unit.event_time,
-      published_at: unit.published_at,
-      cluster_id: unit.cluster_id,
-      source_name: unit.source_name,
-      source_url: unit.source_url,
-      source_doc_id: unit.source_doc_id,
-      evidence_texts: unit.evidence_texts,
-      time_resolution: unit.time_resolution,
-      time_grain: unit.time_grain,
-      confidence: unit.confidence,
-      payload: JSON.stringify(unit.raw),
-    }, now);
-    for (const participant of unit.participants) {
-      const key = `${participant.entity_id ?? ""}|${participant.mention}`;
-      if (!resolveCache.has(key)) {
-        resolveCache.set(key, resolveParticipant(db, participant));
+    // 单条 KU 的版本检查、事件 upsert、参与方写入与 signal 重算放在同一短事务（外层有事务时为 savepoint），
+    // 避免检查版本与写入之间被并发写入的新版本覆盖；返回 "new" / "existing" / "stale"
+    const outcome = db.transaction((): "new" | "existing" | "stale" => {
+      const existingRow = db.get<{ ku_id: string; participant_snapshot_at: number | null }>(
+        "SELECT ku_id, participant_snapshot_at FROM events WHERE ku_id = ?", unit.ku_id,
+      );
+      const existed = !!existingRow;
+      const incomingSnapshot = typeof unit.participant_snapshot_at === "number" && Number.isFinite(unit.participant_snapshot_at)
+        ? unit.participant_snapshot_at
+        : null;
+      const currentSnapshot = existingRow?.participant_snapshot_at ?? null;
+
+      // 严格较旧的 Sync 快照：整条跳过（事件字段、参与方、signal 都不动）。
+      // 必须先比较版本再写事件：旧数据一旦 upsert，会把上游已更正的 event_type / 摘要回滚成旧值，
+      // 再经 signal 重算把旧分类传播到情报流与 hidden_low_count。无快照版本的 MCP 增量不受此限制
+      if (incomingSnapshot !== null && currentSnapshot !== null && incomingSnapshot < currentSnapshot) {
+        return "stale";
       }
-      const resolved = resolveCache.get(key) ?? null;
-      upsertEventParticipant(db, unit.ku_id, {
-        mention: participant.mention,
-        entity_id: resolved?.id ?? null,
-        kg_entity_id: participant.entity_id ?? null,
-        entity_type: participant.entity_type ?? null,
-        role: participant.role ?? "unknown",
-        resolved: !!resolved,
-      });
-    }
-    if (existed) {
-      recomputeSignalLevelsForEvent(db, unit.ku_id);
-    } else {
-      newEvents += 1;
-    }
+
+      // 事件其他字段沿用原 upsert 语义；参与方列由下方按快照 / 增量分别处理
+      upsertEvent(db, {
+        ku_id: unit.ku_id,
+        event_type: unit.event_type,
+        summary: unit.summary,
+        description: unit.description,
+        event_time: unit.event_time,
+        published_at: unit.published_at,
+        cluster_id: unit.cluster_id,
+        source_name: unit.source_name,
+        source_url: unit.source_url,
+        source_doc_id: unit.source_doc_id,
+        evidence_texts: unit.evidence_texts,
+        time_resolution: unit.time_resolution,
+        time_grain: unit.time_grain,
+        confidence: unit.confidence,
+        payload: JSON.stringify(unit.raw),
+      }, now);
+
+      // 快照新于当前值才允许替换；显式空数组（有有效时间）走同一分支清空全部参与方
+      if (incomingSnapshot !== null && (currentSnapshot === null || incomingSnapshot > currentSnapshot)) {
+        const prepared = prepareSnapshotParticipants(db, unit.ku_id, unit.participants, resolveCache);
+        if (prepared !== null) {
+          deleteEventParticipants(db, unit.ku_id);
+          for (const row of prepared) upsertEventParticipant(db, unit.ku_id, row);
+          setParticipantSnapshotAt(db, unit.ku_id, incomingSnapshot);
+          recomputeSignalLevelsForEvent(db, unit.ku_id);
+          return existed ? "existing" : "new";
+        }
+      }
+
+      if (incomingSnapshot !== null && currentSnapshot !== null) {
+        // 已有权威版本的 KU 收到同版有效快照：事件字段已按同版本内容刷新，参与方整份跳过（不产生重复行），
+        // 仍按当前 event_type 重算 signal。更旧的快照已在上方整条返回
+        recomputeSignalLevelsForEvent(db, unit.ku_id);
+        return "existing";
+      }
+
+      let participants: NormalizedUnit["participants"] = unit.participants;
+      if (currentSnapshot !== null) {
+        // 已写权威快照的 KU：到达这里的只剩无快照版本的 MCP 增量（或同 PK 冲突而不适合替换的快照），
+        // 不得覆盖快照内已有 mention 的角色，只允许补充快照中没有的新 mention
+        const knownMentions = new Set(listEventEntities(db, unit.ku_id).map((row) => row.mention));
+        participants = participants.filter((participant) => !knownMentions.has(participant.mention));
+      }
+      for (const participant of participants) {
+        const key = `${participant.entity_id ?? ""}|${participant.mention}`;
+        if (!resolveCache.has(key)) {
+          resolveCache.set(key, resolveParticipant(db, participant));
+        }
+        const resolved = resolveCache.get(key) ?? null;
+        upsertEventParticipant(db, unit.ku_id, {
+          mention: participant.mention,
+          entity_id: resolved?.id ?? null,
+          kg_entity_id: participant.entity_id ?? null,
+          entity_type: participant.entity_type ?? null,
+          role: participant.role ?? "unknown",
+          resolved: !!resolved,
+        });
+      }
+      if (existed) {
+        recomputeSignalLevelsForEvent(db, unit.ku_id);
+        return "existing";
+      }
+      return "new";
+    });
+    if (outcome === "new") newEvents += 1;
+    else if (outcome === "stale") staleKuIds.add(unit.ku_id);
   }
-  return newEvents;
+  return { newEvents, staleKuIds };
+}
+
+/** 剔除被版本拒绝的旧快照单元后可供情报分发的单元；没有拒绝时原样返回 */
+function dispatchableUnits(units: NormalizedUnit[], staleKuIds: ReadonlySet<string>): NormalizedUnit[] {
+  return staleKuIds.size === 0 ? units : units.filter((unit) => !staleKuIds.has(unit.ku_id));
 }
 
 function directItem(
@@ -273,7 +406,10 @@ async function syncDirectViaSyncApi(
   let cursorResetRetried = false;
   let calls = 0;
   let totalNewEvents = 0;
+  /** 已读取的单元数：用于游标推进与成功扫描覆盖的判断（被版本拒绝的单元也算已读页） */
   let totalUnits = 0;
+  /** 通过版本校验、可参与业务状态判断的单元数：被拒绝的旧快照对当前主体没有有效事件 */
+  let totalLiveUnits = 0;
   const createdItemIds: string[] = [];
   const limitations = new Set<string>();
   let hasMoreRemaining = false;
@@ -305,20 +441,22 @@ async function syncDirectViaSyncApi(
         ? page.next_cursor
         : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
-      // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传
-      deps.db.transaction(() => {
-        totalNewEvents += persistUnits(deps.db, units, now);
-        if (options.createDirectItems) {
-          const ids = createDirectItems(
+      // 页级单事务：数据、情报与游标原子提交，中断后可直接断点续传。
+      // 事务返回本页结果，提交成功后才累计：游标写入等页内失败回滚后，不得把未提交的事件 / 情报计为已保存的进展
+      const pageResult = deps.db.transaction((): { newEvents: number; liveUnits: number; itemIds: string[] } => {
+        // 被版本拒绝的旧快照不派生情报（库中保留已更正的事件与参与方）；游标照常推进
+        const persisted = persistUnitsDetailed(deps.db, units, now);
+        const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
+        const itemIds = options.createDirectItems
+          ? createDirectItems(
             deps.db,
             entity,
-            units,
+            liveUnits,
             now,
             config.sync.feed_event_types,
             { backfill: isInitial && pageIndex === 0 },
-          );
-          createdItemIds.push(...ids);
-        }
+          )
+          : [];
         upsertSyncCursor(deps.db, {
           scope_key: scopeKey,
           endpoint,
@@ -326,7 +464,11 @@ async function syncDirectViaSyncApi(
           corpus_version: page.corpus_version ?? null,
           last_ingested_at: lastIngestedAt,
         }, now);
+        return { newEvents: persisted.newEvents, liveUnits: liveUnits.length, itemIds };
       });
+      totalNewEvents += pageResult.newEvents;
+      totalLiveUnits += pageResult.liveUnits;
+      createdItemIds.push(...pageResult.itemIds);
 
       totalUnits += units.length;
 
@@ -376,18 +518,19 @@ async function syncDirectViaSyncApi(
     }
   }
 
-  // 首次同步且本轮没有返回事件时，仍按公司档案中已有缓存事件补齐情报
-  if (options.createDirectItems && isInitial && totalUnits === 0 && !failed) {
+  // 首次同步且本轮没有有效事件时（空页或只含被版本拒绝的旧快照），仍按公司档案中已有缓存事件补齐情报
+  if (options.createDirectItems && isInitial && totalLiveUnits === 0 && !failed) {
     const ids = createDirectItems(deps.db, entity, [], now, config.sync.feed_event_types, { backfill: true });
     createdItemIds.push(...ids);
   }
 
+  // 业务状态只看有效单元：仅含被拒绝旧快照的页对当前主体等价于空响应（游标与覆盖区间仍按已读页推进）
   const existingEventCount = countEventsForEntity(deps.db, entity.id);
   const status: SyncStatusKind = failed
-    ? totalUnits > 0 ? "partial" : "failed"
+    ? totalLiveUnits > 0 ? "partial" : "failed"
     : hasMoreRemaining
       ? "partial"
-      : (totalUnits === 0 && existingEventCount === 0) ? "empty" : "ready";
+      : (totalLiveUnits === 0 && existingEventCount === 0) ? "empty" : "ready";
 
   const coverageTo = failed
     ? previous?.coverage_to ?? null
@@ -410,7 +553,7 @@ async function syncDirectViaSyncApi(
     limits: [...limitations],
     next_run_at: nextRunAt,
     message: failed
-      ? totalUnits > 0 ? "同步中断，已保存部分进展，稍后自动续传" : "更新失败，保留上次数据"
+      ? totalLiveUnits > 0 ? "同步中断，已保存部分进展，稍后自动续传" : "更新失败，保留上次数据"
       : hasMoreRemaining
         ? "还有部分事件待拉取，稍后自动断点续传"
         : status === "empty"
@@ -657,11 +800,15 @@ export async function syncWatchedBatchViaFeed(
           ? page.next_cursor
           : (page.sync_cursor ?? page.next_cursor ?? cursor);
 
-        deps.db.transaction(() => {
-          totalNewEvents += persistUnits(deps.db, units, now);
+        // 页级事务返回本页结果，提交成功后才累计：回滚页的事件与情报不计入返回值
+        const pageResult = deps.db.transaction((): { newEvents: number; itemIds: string[] } => {
+          // 被版本拒绝的旧快照不参与分发：旧参与关系不得新增情报、更新错误主体的覆盖状态或触发投递；游标照常推进
+          const persisted = persistUnitsDetailed(deps.db, units, now);
+          const liveUnits = dispatchableUnits(units, persisted.staleKuIds);
+          const pageItemIds: string[] = [];
 
           const hitEntities = new Set<EntityRecord>();
-          for (const unit of units) {
+          for (const unit of liveUnits) {
             const matchedTargets = new Set<EntityRecord>();
             for (const kgId of unit.entity_ids ?? []) {
               const target = byKgId.get(kgId);
@@ -676,7 +823,7 @@ export async function syncWatchedBatchViaFeed(
             for (const target of matchedTargets) {
               hitEntities.add(target);
               const ids = createDirectItems(deps.db, target, [unit], now, deps.config.sync.feed_event_types);
-              createdItemIds.push(...ids);
+              pageItemIds.push(...ids);
             }
           }
 
@@ -702,7 +849,10 @@ export async function syncWatchedBatchViaFeed(
             corpus_version: page.corpus_version ?? null,
             last_ingested_at: lastIngestedAt,
           }, now);
+          return { newEvents: persisted.newEvents, itemIds: pageItemIds };
         });
+        totalNewEvents += pageResult.newEvents;
+        createdItemIds.push(...pageResult.itemIds);
 
         if (cursorStuck) break;
         if (hasNextPage) {

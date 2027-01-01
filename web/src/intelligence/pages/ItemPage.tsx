@@ -12,7 +12,9 @@ import { currentPath, notifyUnreadChanged } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
 import { companyPath, itemPath, withFrom } from "../../workspace/back";
 import { scrollWorkspaceToTop } from "../../workspace/scroll";
+import { FeedbackActions } from "../components/FeedbackActions";
 import { RelatedRecords } from "../components/FeedCard";
+import { SourceLink } from "../components/SourceLink";
 import { Badge, Button, ErrorState, Loading, SectionTitle } from "../components/ui";
 
 /** 时间精度说明：上游按上下文推断时明确告知，避免用户把推断日期当精确时间 */
@@ -20,17 +22,6 @@ function timePrecisionNote(event: EvidenceResponse["event"]): string | null {
   if (!event.event_time || !event.time_resolution || event.time_resolution === "exact") return null;
   const grains: Record<string, string> = { day: "天", hour: "小时", minute: "分钟", month: "月", year: "年" };
   return `上游按上下文推断${event.time_grain ? `，精度到${grains[event.time_grain] ?? event.time_grain}` : ""}`;
-}
-
-function EventLink({ url, name }: { url: string | null; name: string | null }): ReactNode {
-  if (url) {
-    return (
-      <a href={url} target="_blank" rel="noreferrer" className="text-blue-600 underline underline-offset-2 hover:text-blue-800 break-all">
-        {name || "查看原文"}
-      </a>
-    );
-  }
-  return <span className="text-gray-500">{name || "上游未提供"}<span className="text-gray-400">（无原文链接）</span></span>;
 }
 
 export function ItemPage({ itemId, back }: { itemId: string; back?: { label: string; path: string } }): ReactNode {
@@ -217,7 +208,7 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
           </div>
           {event.published_at && <div className="flex gap-2"><dt className="text-gray-400 shrink-0">发布时间</dt><dd className="text-gray-800">{formatDateTime(event.published_at)}</dd></div>}
           <div className="flex gap-2"><dt className="text-gray-400 shrink-0">事件类型</dt><dd className="text-gray-800">{eventTypeLabel(event.event_type)}</dd></div>
-          <div className="flex gap-2"><dt className="text-gray-400 shrink-0">来源</dt><dd><EventLink url={event.source_url} name={event.source_name} /></dd></div>
+          <div className="flex gap-2"><dt className="text-gray-400 shrink-0">来源</dt><dd><SourceLink url={event.source_url} name={event.source_name} missingText="无可用原文链接，仅能核对图谱记录" /></dd></div>
         </dl>
         <div className="mt-3 text-xs">
           <span className="text-gray-400">参与方：</span>
@@ -313,6 +304,8 @@ export function ItemPage({ itemId, back }: { itemId: string; back?: { label: str
           </Button>
         )}
         <Button variant="ghost" onClick={() => navigate(withFrom(companyPath(target.id), currentPath()))}>公司档案</Button>
+        {/* 反馈走会话用户隔离的幂等接口；提交后同步本地 evidence.item.feedback */}
+        <FeedbackActions itemId={itemId} feedback={item.feedback} onStateChange={(states) => setEvidence((prev) => prev ? { ...prev, item: { ...prev.item, feedback: states } } : prev)} />
         <span className="text-[11px] text-gray-400 ml-auto">深入调查只预填草稿，确认发送才扣次数</span>
       </div>
     </div>

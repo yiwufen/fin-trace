@@ -8,7 +8,7 @@ import {
 } from "../db/repositories.js";
 import { isOrganizationType, nameKey } from "../kg/entity-resolver.js";
 import { unreadByEntity } from "../db/repositories.js";
-import type { WatchSettings, WatchlistEntry } from "../types.js";
+import type { EntityRecord, WatchSettings, WatchlistEntry } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
 
 export type WatchErrorCode = "not_found" | "not_subscribable" | "limit_reached";
@@ -76,6 +76,18 @@ export function pickDisplayName(canonicalName: string, aliases: string[], query?
   return alias;
 }
 
+/**
+ * 新建关注时的显示名：Sync 主数据给出的上游短名（如"京东方A"）长度不超过既有 40 字符规则时优先，
+ * 否则沿用 pickDisplayName 的别名规则。只在新建时写入，已有用户显名不随搜索被覆盖
+ */
+export function displayNameForNewWatch(
+  entity: Pick<EntityRecord, "canonical_name" | "master_short_name">, aliases: string[], query?: string,
+): string | null {
+  const shortName = entity.master_short_name?.trim();
+  if (shortName && shortName !== entity.canonical_name && shortName.length <= DISPLAY_NAME_MAX_LENGTH) return shortName;
+  return pickDisplayName(entity.canonical_name, aliases, query);
+}
+
 export function listWatchlist(db: IntelligenceDatabase, userId: string, limit: number) {
   const rows = listWatches(db, userId);
   const unread = unreadByEntity(db, userId);
@@ -122,8 +134,8 @@ export function addWatch(
     const cached = !!state?.last_success_at;
     // 已有缓存时以关注时间建立个人基线；初始化中的档案在首次同步完成后统一补基线
     const baselineAt = cached ? new Date(now).toISOString() : null;
-    // 关注时记下用户搜索命中的名称：合并节点的档案名可能很长或不是用户熟悉的叫法，关注列表与情报流优先显示它
-    insertWatch(db, userId, entityId, { ...DEFAULT_SETTINGS }, now, baselineAt, pickDisplayName(entity.canonical_name, getEntityAliases(db, entityId), query));
+    // 关注时记下显示名：优先 Sync 主数据短名（如"京东方A"），否则用用户搜索命中的别名；合并节点的档案名可能很长或不是用户熟悉的叫法
+    insertWatch(db, userId, entityId, { ...DEFAULT_SETTINGS }, now, baselineAt, displayNameForNewWatch(entity, getEntityAliases(db, entityId), query));
     ensureJob(db, entityId, "direct", now, now);
     if (!state) {
       // sync_states 由同步任务创建；此处仅确保任务已登记

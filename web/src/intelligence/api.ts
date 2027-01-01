@@ -2,7 +2,8 @@
 import type {
   BatchAddResponse, BatchResolveResponse,
   DeliveryLogItem, DigestResult, DismissReason, EntityDetail, EntityEventsQuery, EntityEventsResponse,
-  EntitySearchResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse, IntelligenceStatus,
+  EntitySearchResponse, EvidenceResponse, FeedItem, FeedQuery, FeedResponse, FeedbackLabel, FeedbackPublicState,
+  FeedbackRetryScope, FeedbackSubmitResponse, IntelligenceStatus,
   NotificationChannel, NotificationSettingsPatch, NotificationSettingsResponse, NotificationSettingsView,
   RelationsResponse, SavedResponse, SyncStatus, TestNotificationResponse, UnreadCountResponse,
   WatchlistEntry, WatchlistResponse, WatchSettings,
@@ -11,11 +12,23 @@ import type {
 export class IntelligenceApiError extends Error {
   readonly status: number;
   readonly code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /** 服务端给出的最早可重试时间（epoch ms）；仅 429 / 503 等可重试错误携带 */
+  readonly retryAt?: number | null;
+  /** retry_at 的作用范围；记录级（label）只约束出错的那一个标签，user / service 跨标签生效 */
+  readonly scope?: FeedbackRetryScope;
+  /** 服务端回显的反馈公开投影（反馈接口的错误响应） */
+  readonly feedback?: FeedbackPublicState;
+  constructor(
+    message: string, status: number, code?: string,
+    extra?: { retry_at?: number | null; scope?: FeedbackRetryScope; feedback?: FeedbackPublicState },
+  ) {
     super(message);
     this.name = "IntelligenceApiError";
     this.status = status;
     this.code = code;
+    this.retryAt = extra?.retry_at ?? null;
+    this.scope = extra?.scope;
+    this.feedback = extra?.feedback;
   }
 }
 
@@ -29,8 +42,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-    throw new IntelligenceApiError(body.error ?? `请求失败（HTTP ${res.status}）`, res.status, body.code);
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: string; code?: string; retry_at?: number | null; scope?: FeedbackRetryScope; feedback?: FeedbackPublicState;
+    };
+    throw new IntelligenceApiError(
+      body.error ?? `请求失败（HTTP ${res.status}）`, res.status, body.code,
+      { retry_at: body.retry_at ?? null, scope: body.scope, feedback: body.feedback },
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -155,6 +173,13 @@ export const intelligenceApi = {
       `/feed/${encode(itemId)}/dismiss`,
       { method: "DELETE" },
     ),
+
+  /** #72 对一条情报的 KU 提交三标签反馈；请求体严格为 {"label"}，服务端按 (user, ku, label) 幂等 */
+  submitFeedback: (itemId: string, label: FeedbackLabel) =>
+    request<FeedbackSubmitResponse>(`/feed/${encode(itemId)}/feedback`, {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    }),
 
   /** 把当前关注范围内的全部未读情报标为已读，返回处理的条数与剩余未读数 */
   markAllRead: (entityId?: string | null) =>

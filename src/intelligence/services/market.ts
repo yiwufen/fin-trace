@@ -16,9 +16,11 @@ interface BindingRow {
   name: string | null;
   market_bound_at: number | null;
   market_match_state: "unmatched" | "ambiguous" | "no_results" | "unsupported" | null;
+  /** Sync 主数据明确标记上游不提供支持的代码：有标记且无绑定时跳过按名称 search_stocks */
+  master_no_market: number;
 }
 const bindingSql = `SELECT e.id,e.canonical_name,COALESCE(w.market_override,e.market_secid) secid,
- COALESCE(w.market_override_name,e.market_name) name,e.market_bound_at,e.market_match_state
+ COALESCE(w.market_override_name,e.market_name) name,e.market_bound_at,e.market_match_state,e.master_no_market
  FROM entities e LEFT JOIN watchlists w ON w.entity_id=e.id AND w.user_id=?`;
 
 const oneDay = 86400000;
@@ -138,10 +140,11 @@ export class MarketService {
     return result.changes ? 200 : 403;
   }
   // 启动后串行补齐旧关注。列表请求只读绑定，不触发逐股搜索。
+  // 上游主数据已明确无 A/H 映射的主体不再按名称自动猜测；按 KG ID 校验的 refreshAuthority 仍可更正。
   async backfill() {
     const rows = this.db.all<{ id: string }>(
       `SELECT DISTINCT e.id FROM entities e JOIN watchlists w ON w.entity_id=e.id
-       WHERE w.market_override IS NULL AND e.market_secid IS NULL AND e.resolution_status='verified'`,
+       WHERE w.market_override IS NULL AND e.market_secid IS NULL AND e.resolution_status='verified' AND e.master_no_market=0`,
     );
     for (const row of rows) {
       if (this.stopped) return;
@@ -222,7 +225,8 @@ export class MarketService {
       "",
       id,
     );
-    if (!row || row.secid || Date.now() - (row.market_bound_at ?? 0) < oneDay) return true;
+    // 有标记且无绑定：上游明确无支持的代码，不再按名称调用 search_stocks（报价走"未覆盖"）
+    if (!row || row.secid || row.master_no_market || Date.now() - (row.market_bound_at ?? 0) < oneDay) return true;
     // 别名可能指向上市母公司。仅接受主体名称唯一精确命中的正股。
     const query = row.canonical_name.trim();
     const result = await this.lookup(query);
@@ -237,8 +241,10 @@ export class MarketService {
       else if (candidates.length) state = "unmatched";
       else state = outside ? "unsupported" : "no_results";
     }
+    // 查询飞行期间若已写入主数据标记或较新绑定，本次按名称猜测的结果不得写回
     this.db.run(
-      "UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=?,market_match_state=? WHERE id=? AND canonical_name=? AND market_secid IS NULL",
+      `UPDATE entities SET market_secid=?,market_symbol=?,market_name=?,market_bound_at=?,market_match_state=?
+        WHERE id=? AND canonical_name=? AND market_secid IS NULL AND master_no_market=0`,
       stock?.secid ?? null,
       stock?.symbol ?? null,
       stock?.name ?? null,

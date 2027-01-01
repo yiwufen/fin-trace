@@ -3,7 +3,7 @@ import { useCallback, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { intelligenceApi, errorMessage } from "../api";
 import type { BatchAddResponse, BatchResolveItem, BatchResolveResponse } from "../types";
-import { entityTypeLabel } from "../format";
+import { candidateCodeLabel, candidateFullName, candidateTitle, entityTypeLabel } from "../format";
 import { Badge, Button } from "./ui";
 
 export interface BatchImportModalProps {
@@ -242,12 +242,15 @@ export function BatchImportModal({
                           />
                           <div className="min-w-0 flex-1 text-xs">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-gray-900">{ent.name}</span>
-                              {item.raw !== ent.name && (
+                              {/* 与关注页同一展示规则：Sync 候选优先短名，下一行给全称与已校验证券代码 */}
+                              <span className="font-medium text-gray-900">{candidateTitle(ent)}</span>
+                              {item.raw !== ent.name && item.raw !== candidateTitle(ent) && (
                                 <span className="text-gray-400">（输入：{item.raw}）</span>
                               )}
                               {ent.entity_type && <Badge tone="gray">{entityTypeLabel(ent.entity_type)}</Badge>}
                             </div>
+                            {candidateFullName(ent) && <div className="text-gray-600 break-all">{candidateFullName(ent)}</div>}
+                            {candidateCodeLabel(ent) && <div className="text-gray-500 font-mono">{candidateCodeLabel(ent)}</div>}
                           </div>
                         </label>
                       );
@@ -280,7 +283,9 @@ export function BatchImportModal({
                                   className="mt-0.5 h-4 w-4 border-gray-300 text-blue-600 focus:ring-blue-500"
                                 />
                                 <span className="text-gray-800">
-                                  {cand.name}
+                                  {candidateTitle(cand)}
+                                  {candidateFullName(cand) && <span className="text-gray-500 ml-1">{candidateFullName(cand)}</span>}
+                                  {candidateCodeLabel(cand) && <span className="text-gray-500 font-mono ml-1">{candidateCodeLabel(cand)}</span>}
                                   {cand.aliases.length > 0 && (
                                     <span className="text-gray-400 ml-1">（{cand.aliases.slice(0, 2).join("、")}）</span>
                                   )}

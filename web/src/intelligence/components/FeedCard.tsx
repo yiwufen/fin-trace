@@ -1,12 +1,14 @@
 // 情报卡片 — 顺序：标题 → 关注公司 → 关联依据 → 时间与线索来源 → 同一事件的其余记录 → 操作
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button } from "./ui";
+import { FeedbackActions } from "./FeedbackActions";
+import { SourceLink } from "./SourceLink";
 import {
     eventTypeLabel, feedCompaniesLabel, feedHeadline, formatEventRelative, impactPresentation, kindPresentation,
     relationTypeLabel, relatedSummary, sameText, signalLevelPresentation, verificationPresentation,
 } from "../format";
-import type { FeedItem, FeedRelatedItem } from "../types";
+import type { FeedItem, FeedRelatedItem, FeedbackPublicState } from "../types";
 
 /**
  * 同一事件的其余记录：默认折叠成一行说明，展开后每条可单独查看证据。
@@ -80,6 +82,9 @@ export function FeedCard({
   const path = item.paths?.[0];
   // 上游没有独立标题，长摘要的标题会被截断：此时直接显示完整摘要，不再重复一遍
   const headline = feedHeadline(item);
+  // 反馈状态以服务端回显为准；提交后本地同步，避免整页刷新
+  const [feedback, setFeedback] = useState<FeedbackPublicState[] | undefined>(item.feedback);
+  useEffect(() => { setFeedback(item.feedback); }, [item.feedback]);
 
   const cardSurface = item.kind === "indirect"
     ? signalLevel === "high"
@@ -151,9 +156,10 @@ export function FeedCard({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2.5 text-[11px] text-gray-400">
         <span>{formatEventRelative(item.event, item.created_at)}</span>
         <span>KU {item.event.ku_id}</span>
-        {item.event.source_url
-          ? <span>有原文链接{item.event.source_name ? ` · ${item.event.source_name}` : ""}</span>
-          : <span>{item.event.source_name ? `来源：${item.event.source_name} · 无原文链接` : "上游未提供原文链接"}</span>}
+        {/* 原文链接经渲染端协议白名单：只有 http/https 绝对地址生成 href，否则仍显示来源文字 */}
+        <span>
+          {item.event.source_name ? <SourceLink url={item.event.source_url} name={item.event.source_name} /> : <SourceLink url={item.event.source_url} />}
+        </span>
       </div>
       <RelatedRecords related={item.related} onOpen={onOpen} />
 
@@ -165,6 +171,7 @@ export function FeedCard({
         <Button size="sm" variant="ghost" onClick={() => onToggleSave(item)} disabled={saveBusy}>
           {item.saved_at ? "已收藏" : "收藏"}
         </Button>
+        <FeedbackActions itemId={item.id} feedback={feedback} onStateChange={setFeedback} compact />
         {(onToggleRead || onDismiss) && (
           <div className="sm:ml-auto flex items-center gap-1">
             {onToggleRead && (

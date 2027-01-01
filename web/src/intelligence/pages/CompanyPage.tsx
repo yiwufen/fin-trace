@@ -12,6 +12,7 @@ import {
 } from "../format";
 import { useInterval } from "../hooks";
 import { useWorkspace } from "../../workspace/context";
+import { SourceLink } from "../components/SourceLink";
 import { Badge, Button, Card, EmptyState, ErrorState, Loading, SectionTitle, Toggle } from "../components/ui";
 
 const SYNC_NOTICE = "正在同步，完成后自动更新状态";
@@ -469,9 +470,7 @@ function CompanyProfile({ entityId, back }: CompanyProps): ReactNode {
                           <p className="text-xs text-gray-500">参与方：{event.participants.map(participantLabel).join("、")}</p>
                         )}
                         <p className="text-xs text-gray-400">
-                          来源：{event.source_name ?? "上游未提供"}
-                          {event.source_url && <a href={event.source_url} target="_blank" rel="noreferrer" className="ml-2 text-blue-600 underline underline-offset-2">原文链接</a>}
-                          {!event.source_url && <span className="ml-1">（仅能核对图谱记录）</span>}
+                          来源：<SourceLink url={event.source_url} name={event.source_name} missingText="无可用原文链接，仅能核对图谱记录" />
                         </p>
                         <div className="pt-1">
                           <Button size="sm" variant="secondary" loading={researchBusy} onClick={() => void startResearch(buildEventDraft(companyLabel, event, anchor?.date), `调查：${companyLabel}`)}>

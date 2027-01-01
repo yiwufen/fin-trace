@@ -2,6 +2,7 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import type { DismissReason, FeedTopic, IntelligenceKind, SignalLevel } from "../types.js";
+import { isMentionOnlyRole as isMentionOnlyRoleKey, isUnknownRoleSentinel } from "../kg/entity-role.js";
 
 export type { SignalLevel, FeedTopic, DismissReason };
 
@@ -43,16 +44,29 @@ export const PAN_MENTION_PARTICIPANT_THRESHOLD = 5;
 
 const UNKNOWN_ROLE_PATTERN = /^(?:unknown|none|null|n\/a|未标注|未知)$/i;
 
-/** 判断单个 role 是否视为未标注（与前端 web/src/intelligence/format.ts:participantRoleLabel 同口径） */
+/**
+ * 判断单个 role 是否为未标注哨兵（unknown/none/null/n/a/未标注/未知/空值）。
+ * 含义与 #54 保持一致；web/src/intelligence/format.ts:participantRoleLabel 用同一组哨兵隐藏标签
+ */
 export function isUnknownRole(role: string | null | undefined): boolean {
   const trimmed = (role ?? "").trim();
   return !trimmed || UNKNOWN_ROLE_PATTERN.test(trimmed);
 }
 
-/** 目标公司是否缺少明确角色：没有匹配到任何角色，或所有角色均为 unknown/空值 */
+/** 判断单个 role 是否为"仅提及"：上游七值闭集的 mentioned_only 及其常见精确别名（含旧 MCP 写法） */
+export function isMentionOnlyRole(role: string | null | undefined): boolean {
+  return isMentionOnlyRoleKey(role);
+}
+
+/** 泛提及角色：unknown 哨兵或仅提及，代表目标在该事件中没有可识别的实质角色 */
+export function isPanMentionRole(role: string | null | undefined): boolean {
+  return isUnknownRoleSentinel(role) || isMentionOnlyRoleKey(role);
+}
+
+/** 目标公司是否缺少实质角色：没有匹配到任何角色，或所有角色均为 unknown 哨兵 / mentioned_only（含明确别名） */
 export function isTargetRoleUnknown(targetRoles: readonly string[]): boolean {
   if (targetRoles.length === 0) return true;
-  return targetRoles.every((role) => isUnknownRole(role));
+  return targetRoles.every((role) => isPanMentionRole(role));
 }
 
 /** 独立参与方数去重口径：已解析按 entity_id，未解析按规范化 mention */
@@ -74,7 +88,8 @@ export function countDistinctParticipants(
 /**
  * 确定性三级信号分级（优先级严格为 low > high > normal）：
  * 1. 固有低信号噪音类型（meeting / non_financial） -> low
- * 2. 泛提及场景（目标公司 role=unknown 且独立参与方数 >= 5） -> low
+ * 2. 泛提及场景（目标公司无任何角色，或全部角色为 unknown 哨兵 / 仅提及，且独立参与方数 >= 5） -> low；
+ *    出现任一实质角色（含旧 MCP 的自定义角色文字）则本分支不降
  * 3. 高影响事件类型（12 类） -> high
  * 4. 其余常规与未知类型兜底 -> normal
  */

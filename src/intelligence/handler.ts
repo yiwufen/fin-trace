@@ -21,31 +21,36 @@ import {
 import { isValidDismissReason, isValidFeedTopic, isValidSignalLevel } from "./services/signal.js";
 import { buildUserDigest } from "./services/digest.js";
 import { NotificationWorker } from "./services/notifier.js";
-import { searchEntities } from "./kg/entity-resolver.js";
+import { normalizeSearchQuery, searchEntities } from "./kg/entity-resolver.js";
+import { submitFeedback } from "./services/feedback.js";
+import { isFeedbackLabel } from "./db/feedback-repository.js";
 import type {
   DismissReason, FeedTopic, IntelligenceKind, NotificationChannel, NotificationSettingsPatch, SignalLevel,
 } from "./types.js";
 
 const log = createLogger("intelligence-api");
 const MAX_BODY_BYTES = 1_000_000;
+/** 反馈请求体上限：只接受 {"label": "..."}，远小于此 */
+const FEEDBACK_BODY_MAX_BYTES = 256;
 
-function send(res: ServerResponse, status: number, data: unknown): void {
+function send(res: ServerResponse, status: number, data: unknown, extraHeaders?: Record<string, string>): void {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
     "Cache-Control": "no-store",
+    ...extraHeaders,
   });
   res.end(body);
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > MAX_BODY_BYTES) throw new Error("请求体过大");
+    if (size > maxBytes) throw new Error("请求体过大");
     chunks.push(buffer);
   }
   if (chunks.length === 0) return {};
@@ -244,8 +249,14 @@ export async function handleIntelligenceRequest(
 
   // ─── 实体搜索（固定路径先于动态 ID） ───
   if (path === "/api/account/entities/search" && method === "GET") {
-    const query = parseQuery(req).get("q") ?? "";
-    if (query.trim().length < module.config.search.min_query_length) {
+    // 服务与 handler 共用同一归一与校验：压缩空白、去首尾空白、最短长度（默认 2）、最多 100 个 Unicode 码点
+    const rawQuery = parseQuery(req).get("q") ?? "";
+    const normalized = normalizeSearchQuery(rawQuery, module.config.search.min_query_length);
+    if (normalized.tooLong) {
+      send(res, 400, { error: "搜索关键词过长（最多 100 字）", code: "query_too_long" });
+      return true;
+    }
+    if (normalized.tooShort) {
       send(res, 400, { error: "请输入至少两个字", code: "query_too_short" });
       return true;
     }
@@ -256,7 +267,8 @@ export async function handleIntelligenceRequest(
       maxCandidates: module.config.search.max_candidates,
       minQueryLength: module.config.search.min_query_length,
       cacheTtlMs: module.config.search.cache_ttl_ms,
-    }, query, Date.now());
+      syncClient: module.syncClient ?? null,
+    }, normalized.query, Date.now());
     send(res, 200, result);
     return true;
   }
@@ -289,6 +301,7 @@ export async function handleIntelligenceRequest(
       gateway: module.gateway,
       config: module.config,
       market: module.market ?? null,
+      syncClient: module.syncClient ?? null,
     }, userId, text);
     send(res, 200, resolved);
     return true;
@@ -462,9 +475,16 @@ export async function handleIntelligenceRequest(
     return true;
   }
 
-  const itemMatch = path.match(/^\/api\/account\/feed\/([^/]+)(\/evidence|\/read|\/save|\/dismiss)?$/);
+  const itemMatch = path.match(/^\/api\/account\/feed\/([^/]+)(\/evidence|\/read|\/save|\/dismiss|\/feedback)?$/);
   if (itemMatch) {
-    const itemId = decodeURIComponent(itemMatch[1]);
+    let itemId: string;
+    try {
+      itemId = decodeURIComponent(itemMatch[1]);
+    } catch {
+      // 对反馈等子路由的无效编码按 400 处理，不进入业务逻辑
+      send(res, 400, { error: "情报 ID 编码无效", code: "invalid_item_id" });
+      return true;
+    }
     const sub = itemMatch[2];
     if (!sub && method === "GET") {
       const result = getItemDetail(db, userId, itemId);
@@ -476,6 +496,32 @@ export async function handleIntelligenceRequest(
       const result = getEvidence(db, userId, itemId, module.config);
       if ("error" in result) send(res, result.status, { error: result.error });
       else send(res, 200, result.evidence);
+      return true;
+    }
+    // ─── #72 用户反馈：POST /api/account/feed/:itemId/feedback，请求体只接受 {"label": "..."} ───
+    if (sub === "/feedback" && method === "POST") {
+      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+      if (!contentType.startsWith("application/json")) {
+        send(res, 415, { error: "请求体须为 application/json", code: "unsupported_media_type" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJson(req, FEEDBACK_BODY_MAX_BYTES);
+      } catch {
+        send(res, 413, { error: "请求体过大", code: "payload_too_large" });
+        return true;
+      }
+      const keys = Object.keys(body);
+      if (keys.length !== 1 || !Object.prototype.hasOwnProperty.call(body, "label") || !isFeedbackLabel(body.label)) {
+        send(res, 400, { error: "反馈标签无效", code: "invalid_label" });
+        return true;
+      }
+      const result = await submitFeedback(
+        { db, syncClient: module.syncClient ?? null }, userId, itemId, body.label,
+      );
+      const retryAfter = result.retryAfterSec !== null ? { "Retry-After": String(result.retryAfterSec) } : undefined;
+      send(res, result.status, result.body, retryAfter);
       return true;
     }
     if (sub === "/read" && method === "POST") {

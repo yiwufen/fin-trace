@@ -4,16 +4,17 @@
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
   countHiddenLowFeed, countUnread, countUnreadBreakdown, dismissItem, getEntity, getEventsByKuIds,
-  getItemVisibleToUser, getRelation, isDirectSyncActive, listPaths, listSiblingRows, listWatches,
+  getItemVisibleToUser, getRelation, isDirectSyncActive, listEventEntitiesByKuIds, listPaths, listSiblingRows, listWatches,
   markAllItemsRead, markItemRead, markItemUnread, queryEntityEvents, queryFeed, querySaved, setItemSaved,
   undismissItem, type EntityEventsCursor, type FeedCursor, type FeedItemRow, type UnreadCountBreakdown,
 } from "../db/repositories.js";
 import type {
   DismissReason, EntityEventItem, EntityEventsResponse, EventRecord, EvidenceResponse, FeedItem,
-  FeedRelatedItem, FeedResponse, FeedTopic, IndirectAlertMeta, IntelligenceKind, IntelligenceItemRecord, RelationRecord,
+  FeedRelatedItem, FeedResponse, FeedTopic, FeedbackPublicState, IndirectAlertMeta, IntelligenceKind, IntelligenceItemRecord, RelationRecord,
   SignalLevel, SyncStatus,
 } from "../types.js";
 import type { IntelligenceConfig } from "../config.js";
+import { feedbackForKus } from "./feedback.js";
 import {
   classifySignal, countDistinctParticipants, eventTypesForTopics, highestSignalLevel,
 } from "./signal.js";
@@ -87,7 +88,9 @@ export function parseAlertMeta(
 }
 
 /** 优先使用完整事件记录（含原文证据句与时间精度）；缺失时回落到联表字段 */
-function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: EventRecord | null): FeedItem {
+function toFeedItem(
+  row: FeedItemRow, paths: FeedItem["paths"], eventRecord: EventRecord | null, feedback: FeedbackPublicState[] = [],
+): FeedItem {
   const event: FeedItem["event"] = eventRecord ?? {
     ku_id: row.ku_id,
     event_type: row.event_type,
@@ -127,17 +130,24 @@ function toFeedItem(row: FeedItemRow, paths: FeedItem["paths"], eventRecord: Eve
     dismiss_reason: (row.dismiss_reason as DismissReason | null) ?? null,
     is_unwatched: row.is_unwatched === 1,
     ...(alertMeta ? { alert_meta: alertMeta } : {}),
+    // 当前用户对该 KU 的反馈回显；传入 userId 时按已授权返回的 KU 批量读取
+    ...(feedback ? { feedback } : {}),
     paths,
     event,
   };
 }
 
-/** 补齐参与方与完整事件记录；列表、详情、证据共用同一组装逻辑 */
-function attachParticipants(db: IntelligenceDatabase, rows: FeedItemRow[]): FeedItem[] {
+/** 补齐参与方、完整事件记录与当前用户的反馈状态；列表、详情、证据、收藏共用同一组装逻辑 */
+function attachParticipants(
+  db: IntelligenceDatabase, rows: FeedItemRow[], userId?: string | null, now = Date.now(),
+): FeedItem[] {
   const events = getEventsByKuIds(db, rows.map((r) => r.ku_id));
   const eventMap = new Map(events.map((e) => [e.ku_id, e]));
   const pathMap = listPaths(db, rows.map((r) => r.id));
-  return rows.map((row) => toFeedItem(row, pathMap.get(row.id) ?? [], eventMap.get(row.ku_id) ?? null));
+  const feedbackMap = userId ? feedbackForKus(db, userId, rows.map((r) => r.ku_id), now) : null;
+  return rows.map((row) => toFeedItem(
+    row, pathMap.get(row.id) ?? [], eventMap.get(row.ku_id) ?? null, feedbackMap?.get(row.ku_id) ?? [],
+  ));
 }
 
 export interface FeedQueryInput {
@@ -206,7 +216,7 @@ export function getFeed(
 
   return {
     response: {
-      items: buildFeedItems(db, groups),
+      items: buildFeedItems(db, groups, userId),
       next_cursor: hasMore && page.length > 0 ? encodeCursor(page[page.length - 1]) : null,
       hidden_low_count: hiddenLowCount,
       coverage: {
@@ -279,7 +289,7 @@ function attachRelated(item: FeedItem, rows: FeedItemRow[]): FeedItem {
  * 每组生成一张卡片：代表条目取摘要最长的一条（上游重复收录时它通常信息最全），其余记录放入 related。
  * 摘要等长时依次按事件时间最新、首次发现最新、KU ID 决胜：item ID 是随机 UUID，用它决胜会让同一事件每次加载显示不同标题
  */
-function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][]): FeedItem[] {
+function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][], userId?: string | null): FeedItem[] {
   const representatives = groups.map((rows) => {
     // 同一 cluster 同时存在 direct 与 indirect 时，由 direct 覆盖呈现，压制重复间接预警
     const directRows = rows.filter((r) => r.kind === "direct");
@@ -291,7 +301,7 @@ function buildFeedItems(db: IntelligenceDatabase, groups: FeedItemRow[][]): Feed
         || (a.ku_id < b.ku_id ? -1 : 1),
     )[0];
   });
-  return attachParticipants(db, representatives).map((item, index) => {
+  return attachParticipants(db, representatives, userId).map((item, index) => {
     const rows = groups[index];
     const readTimes = rows.flatMap((row) => (row.read_at === null ? [] : [row.read_at]));
     // 组内只要有一条没读过，卡片就按未读显示
@@ -322,7 +332,7 @@ export function getItemDetail(
 ): { item: FeedItem } | { error: string; status: number } {
   const row = getItemVisibleToUser(db, userId, itemId);
   if (!row) return { error: "情报不存在或无权查看", status: 404 };
-  return { item: attachParticipants(db, [row])[0] };
+  return { item: attachParticipants(db, [row], userId)[0] };
 }
 
 export function getEvidence(
@@ -331,7 +341,7 @@ export function getEvidence(
   const row = getItemVisibleToUser(db, userId, itemId);
   if (!row) return { error: "情报不存在或无权查看", status: 404 };
   // 详情页与情报流卡片的归并结果一致：同一事件的其余记录一并列出，从任一条进入都能看到全貌
-  const item = attachRelated(attachParticipants(db, [row])[0], listSiblingRows(db, userId, itemId));
+  const item = attachRelated(attachParticipants(db, [row], userId)[0], listSiblingRows(db, userId, itemId));
   const paths = item.paths;
   const relation = paths[0]?.relation_id ? getRelation(db, paths[0].relation_id) : null;
   const target = getEntity(db, row.target_entity_id);
@@ -488,9 +498,13 @@ export function getEntityEvents(
     eventTypes: effectiveEventTypes,
   });
 
+  // 信号判定用 event_entities 的全量原始行（含同身份多角色），与入库时的 computeSignalLevelForItem 口径一致；
+  // 返回给前端的 event.participants 仍是按身份收敛后的展示列表
+  const signalRows = listEventEntitiesByKuIds(db, queried.events.map((event) => event.ku_id));
   const items: EntityEventItem[] = queried.events.map((event) => {
-    const participantCount = countDistinctParticipants(event.participants);
-    const targetRoles = event.participants
+    const rawRows = signalRows.get(event.ku_id) ?? [];
+    const participantCount = countDistinctParticipants(rawRows.map((p) => ({ entity_id: p.entity_id, mention: p.mention })));
+    const targetRoles = rawRows
       .filter((p) => p.entity_id === entityId)
       .map((p) => p.role);
     const signalLevel = classifySignal({
@@ -535,7 +549,7 @@ export function getSaved(
   const hasMore = rows.length > capped;
   const page = hasMore ? rows.slice(0, capped) : rows;
   return {
-    items: attachParticipants(db, page),
+    items: attachParticipants(db, page, userId),
     next_cursor: hasMore && page.length > 0 ? Buffer.from(`${page[page.length - 1].saved_at}:${page[page.length - 1].id}`).toString("base64url") : null,
   };
 }
@@ -586,6 +600,7 @@ export function itemRecordFromFeed(item: FeedItem): IntelligenceItemRecord {
     dismiss_reason: item.dismiss_reason,
     is_unwatched: item.is_unwatched,
     ...(item.alert_meta ? { alert_meta: item.alert_meta } : {}),
+    ...(item.feedback ? { feedback: item.feedback } : {}),
     paths: item.paths,
   };
 }

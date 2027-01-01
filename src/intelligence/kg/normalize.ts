@@ -6,6 +6,7 @@
 //   4. 来源名称、文档 ID、原文证据句、时间精度与置信度按上游原样保留，缺失即为空，不补写
 
 import type { ToolResult } from "../../agent/state.js";
+import { isEntityRole } from "./entity-role.js";
 import type { SyncEventItem } from "./sync-client.js";
 
 /** 每条事件最多保留的原文证据句数量 */
@@ -39,6 +40,11 @@ export interface NormalizedUnit {
   /** 上游抽取置信度 0–1 */
   confidence: number | null;
   participants: NormalizedParticipant[];
+  /**
+   * 参与方权威快照时间（epoch ms）：上游 entities 为完整闭集角色列表时才有；
+   * 有值时 persistUnits 以整份列表替换该 KU 的 event_entities，缺省 / null 走旧增量兼容
+   */
+  participant_snapshot_at?: number | null;
   /** Sync API 游标推进与状态判断用（旧 MCP 链路可缺省） */
   ingested_at?: string | null;
   status?: string | null;
@@ -94,7 +100,7 @@ function parseTime(time: unknown): ParsedTime {
   };
 }
 
-function parseParticipants(entities: unknown): NormalizedParticipant[] {
+function parseParticipants(entities: unknown, options: { canonicalRoles?: boolean } = {}): NormalizedParticipant[] {
   if (!Array.isArray(entities)) return [];
   const result: NormalizedParticipant[] = [];
   for (const entry of entities) {
@@ -113,10 +119,42 @@ function parseParticipants(entities: unknown): NormalizedParticipant[] {
       mention,
       entity_id: asString(entry.entity_id) ?? asString(entry.id) ?? undefined,
       entity_type: asString(entry.entity_type) ?? asString(entry.type) ?? undefined,
-      role: asString(entry.role) ?? undefined,
+      role: normalizeParticipantRole(entry.role, options.canonicalRoles === true),
     });
   }
   return result;
+}
+
+/**
+ * 参与方角色：旧 MCP 链路原样透传；Sync 链路对闭集成员保留精确值，null / 空值按 unknown，
+ * 非闭集的旧值不强行归一（陌生值视作实质角色，由快照校验决定是否走旧增量兼容）
+ */
+function normalizeParticipantRole(value: unknown, canonicalRoles: boolean): string | undefined {
+  if (canonicalRoles && (value === null || value === undefined)) return "unknown";
+  if (canonicalRoles && typeof value === "string" && !value.trim()) return "unknown";
+  return asString(value) ?? undefined;
+}
+
+/**
+ * 参与方权威快照时间：entities 必须是数组——显式空数组视为"该事件无参与方"的权威清空（上游列表字段允许空数组，
+ * 事件仓储回传完整 unit.entities）；非空时每项都通过标准对象 / mention 检查且 role 为闭集成员或显式 null，
+ * 取可解析的 updated_at，否则 ingested_at；必须得到有限毫秒数。字段缺失、非数组、字符串列表、缺 role、非闭集或不完整响应返回 null
+ */
+function parseParticipantSnapshotAt(item: SyncEventItem): number | null {
+  const entities = item.entities;
+  if (!Array.isArray(entities)) return null;
+  for (const entry of entities) {
+    if (!isRecord(entry)) return null;
+    if (!asString(entry.mention)) return null;
+    // role 是契约必填键（EntityRole | null）：缺失（undefined）视为不完整响应，不算权威快照
+    const role = entry.role;
+    if (role !== null && !(typeof role === "string" && isEntityRole(role))) return null;
+  }
+  const updated = asString(item.updated_at);
+  const ingested = asString(item.ingested_at);
+  const updatedMs = updated ? Date.parse(updated) : Number.NaN;
+  const ms = Number.isFinite(updatedMs) ? updatedMs : (ingested ? Date.parse(ingested) : Number.NaN);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 interface ParsedSource {
@@ -280,6 +318,8 @@ export function normalizeSyncEventItem(item: SyncEventItem): NormalizedUnit | nu
   const entityIds = Array.isArray(item.entity_ids)
     ? item.entity_ids.filter((id): id is string => typeof id === "string" && !!id.trim()).map((id) => id.trim())
     : undefined;
+  // Sync 链路的参与方角色按七值闭集处理；快照时间只有整份列表都合格才有值
+  const participantSnapshotAt = parseParticipantSnapshotAt(item);
 
   return {
     ku_id: kuId,
@@ -296,7 +336,8 @@ export function normalizeSyncEventItem(item: SyncEventItem): NormalizedUnit | nu
     time_resolution: time.resolution,
     time_grain: time.grain,
     confidence: parseConfidence(item),
-    participants: parseParticipants(item.entities),
+    participants: parseParticipants(item.entities, { canonicalRoles: true }),
+    participant_snapshot_at: participantSnapshotAt,
     ingested_at: asString(item.ingested_at),
     status: asString(item.status),
     ...(entityIds ? { entity_ids: entityIds } : {}),

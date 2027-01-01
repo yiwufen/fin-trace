@@ -4,7 +4,7 @@ import { createLogger } from "../logger.js";
 import { getIntelligenceConfig, type IntelligenceConfig } from "./config.js";
 import { openIntelligenceDatabase, type IntelligenceDatabase } from "./db/database.js";
 import { IntelligenceKgGateway, type KgGatewayLike } from "./kg/gateway.js";
-import { IntelligenceSyncClient, type SyncApiClientLike } from "./kg/sync-client.js";
+import { IntelligenceSyncClient, type IntelligenceSyncClientLike } from "./kg/sync-client.js";
 import { IntelligenceScheduler } from "./jobs/scheduler.js";
 import { MarketService } from "./services/market.js";
 import { NotificationWorker } from "./services/notifier.js";
@@ -17,7 +17,8 @@ export interface IntelligenceModule {
   config: IntelligenceConfig;
   db: IntelligenceDatabase | null;
   gateway: KgGatewayLike | null;
-  syncClient?: SyncApiClientLike | null;
+  /** 同一个客户端实例：旧 GET 接口必有，实体搜索 / 反馈回流能力可选（缺失视作未配置对应能力） */
+  syncClient?: IntelligenceSyncClientLike | null;
   market?: MarketService;
   scheduler: IntelligenceScheduler | null;
   notifier?: NotificationWorker | null;

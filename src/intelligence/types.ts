@@ -10,6 +10,8 @@ export interface EntityRecord {
   resolution_status: EntityResolutionStatus;
   created_at: string;
   updated_at: string;
+  /** Sync 主数据给出的上游短名（如"京东方A"）；未经 Sync 回写的实体缺省 */
+  master_short_name?: string | null;
 }
 
 export interface EntityCandidate {
@@ -22,6 +24,30 @@ export interface EntityCandidate {
   subscribable: boolean;
   /** 不能关注时的用户可读原因；可关注时省略 */
   blocked_reason?: string;
+  /** 以下为 Sync 主数据候选的可选字段（旧 local / kg 候选缺省）；name 仍为 canonical_name */
+  short_name?: string | null;
+  display_name?: string | null;
+  /** 已校验的证券代码（东财 secid，如 0.000725）；三元组不自洽时为 null */
+  secid?: string | null;
+  /** 上游 ticker，保留前导零，只作身份辨识 */
+  symbol?: string | null;
+  market?: number | null;
+  is_listed?: boolean | null;
+  match_reason?: string | null;
+  identifiers?: Record<string, string>;
+}
+
+// ─── #72 用户反馈（KU 级、按用户隔离、幂等） ───
+
+export type FeedbackLabel = "useful" | "noise" | "wrong_attribution";
+export type FeedbackState = "sending" | "sent" | "retryable" | "rejected";
+
+/** 浏览器可见的公开投影：不含 external_id、上游反馈 ID、凭据或上游原始错误 */
+export interface FeedbackPublicState {
+  label: FeedbackLabel;
+  status: FeedbackState;
+  retry_at: number | null;
+  code: string | null;
 }
 
 export interface WatchlistEntry {
@@ -139,6 +165,8 @@ export interface IntelligenceItemRecord {
   is_unwatched: boolean;
   /** 间接关联预警三段式结构化元数据（直接情报或存量旧记录为 null/undefined） */
   alert_meta?: IndirectAlertMeta | null;
+  /** 当前用户对这条情报 KU 的各标签反馈状态（服务端回显；没有记录为空数组，旧响应可缺省） */
+  feedback?: FeedbackPublicState[];
   paths: IntelligencePathRecord[];
 }
 

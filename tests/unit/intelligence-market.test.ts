@@ -4,7 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import { IntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import { MIGRATIONS, runMigrations } from "../../src/intelligence/db/migrations.js";
 import {
+  applySyncMasterData,
   ensureEntity,
+  isExplicitNoMappingTriple,
+  isSupportedListedTriple,
   nextProfileOrder,
   insertWatch,
   deleteWatch,
@@ -413,4 +416,166 @@ assert.equal(snapshot.quote?.stale, true);
 assert.equal(snapshot.quote?.price, 12);
 assert.equal(snapshot.history_stale, true);
 db.close();
-console.log("行情迁移、账户、分批、交易日与降级测试通过");
+
+// ─── #72 Sync 主数据绑定：有效三元组直接绑定且不再按名称搜索；明确无映射不再尝试；个人校准优先 ───
+{
+  const syncDb = new IntelligenceDatabase(new DatabaseSync(":memory:"));
+  runMigrations(syncDb);
+  let nameSearches = 0;
+  const quoteCalls: string[][] = [];
+  const gateway = marketGateway(async (name, args) => {
+    if (name === "search_stocks") {
+      nameSearches += 1;
+      return { candidates: [a, hk] };
+    }
+    if (name === "get_stock_quotes") {
+      quoteCalls.push(args.symbols as string[]);
+      return { quotes: (args.symbols as string[]).map((secid) => ({ secid, price: 10, change_pct: 1.5 })) };
+    }
+    return { adjust: "qfq", secid: args.symbol as string, bars: [] };
+  });
+  const market = new MarketService(syncDb, gateway);
+  const triple = (t: unknown) => t as Parameters<typeof isSupportedListedTriple>[0];
+
+  // 三元组校验：只接受自洽且落在支持市场的代码
+  assert.equal(isSupportedListedTriple(triple({ is_listed: true, secid: "0.000725", symbol: "000725", market: 0 })), true);
+  assert.equal(isSupportedListedTriple(triple({ is_listed: true, secid: "1.600519", symbol: "600519", market: 1 })), true);
+  assert.equal(isSupportedListedTriple(triple({ is_listed: true, secid: "116.00700", symbol: "00700", market: 116 })), true);
+  for (const bad of [
+    { is_listed: true, secid: "0.725", symbol: "725", market: 0 },              // 丢前导零
+    { is_listed: true, secid: "116.007000", symbol: "007000", market: 116 },   // 港股 6 位
+    { is_listed: true, secid: "0.00072", symbol: "00072", market: 0 },         // 沪深 5 位
+    { is_listed: true, secid: "1.600519", symbol: "600519", market: 0 },       // market 与 secid 矛盾
+    { is_listed: true, secid: "1.600519", symbol: "600519", market: "1" },     // market 非数字
+    { is_listed: true, secid: "105.TSLA", symbol: "TSLA", market: 105 },       // 美股不在支持范围
+    { is_listed: true, secid: "105.SPY", symbol: "SPY", market: 105 },         // 指数不在支持范围
+    { is_listed: true, secid: null, symbol: null, market: null },              // 字段缺失
+    { is_listed: false, secid: "0.000725", symbol: "000725", market: 0 },      // 未上市却带代码：矛盾
+    { is_listed: "true", secid: "0.000725", symbol: "000725", market: 0 },     // 类型错误
+  ]) {
+    assert.equal(isSupportedListedTriple(triple(bad)), false, JSON.stringify(bad));
+  }
+  // 明确无映射：is_listed=false 且三字段全空，或自洽的非 0/1/116 三元组；部分字段缺失不算
+  assert.equal(isExplicitNoMappingTriple(triple({ is_listed: false, secid: null, symbol: null, market: null })), true);
+  assert.equal(isExplicitNoMappingTriple(triple({ is_listed: false, secid: "105.TSLA", symbol: "TSLA", market: 105 })), true);
+  assert.equal(isExplicitNoMappingTriple(triple({ is_listed: false, secid: null, symbol: "600519", market: null })), false);
+  assert.equal(isExplicitNoMappingTriple(triple({ is_listed: false, secid: "1.600519", symbol: "600519", market: 1 })), false);
+  assert.equal(isExplicitNoMappingTriple(triple({ is_listed: true, secid: null, symbol: null, market: null })), false);
+
+  // 上市主体：有效三元组直接绑定，报价按绑定代码取，不再按名称 search_stocks
+  const boe = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_boe", requestOrder: nextProfileOrder(syncDb), canonicalName: "京东方科技集团股份有限公司", shortName: "京东方A",
+    aliases: ["BOE"], entity_type: "Company", triple: { is_listed: true, secid: "0.000725", symbol: "000725", market: 0 },
+  });
+  assert.equal(boe.binding?.secid, "0.000725");
+  assert.equal(boe.skipped, false);
+  assert.equal(boe.entity.master_short_name, "京东方A");
+  insertWatch(syncDb, "boe_user", boe.entity.id, settings);
+  const boeProfile = await market.profile("boe_user", boe.entity.id, "30d", now);
+  assert.equal(boeProfile.status, "bound");
+  assert.deepEqual(boeProfile.status === "bound" ? boeProfile.stock : null, { secid: "0.000725", name: "京东方A", symbol: "000725" });
+  assert.deepEqual(quoteCalls.at(-1), ["0.000725"]);
+  // 未上市主体（特斯拉）：上游明确无 A/H 映射 → 标记 no_market，状态 unsupported，不调用 search_stocks
+  const tesla = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_tesla", requestOrder: nextProfileOrder(syncDb), canonicalName: "Tesla, Inc.", shortName: "Tesla",
+    aliases: ["TSLA"], entity_type: "Company", triple: { is_listed: false, secid: "105.TSLA", symbol: "TSLA", market: 105 },
+  });
+  assert.equal(tesla.binding, null);
+  const teslaRow = syncDb.get<{ master_no_market: number; state: string | null }>("SELECT master_no_market, market_match_state AS state FROM entities WHERE id=?", tesla.entity.id);
+  assert.deepEqual({ no_market: teslaRow?.master_no_market, state: teslaRow?.state }, { no_market: 1, state: "unsupported" });
+  insertWatch(syncDb, "ev_user", tesla.entity.id, settings);
+  assert.equal((await market.profile("ev_user", tesla.entity.id, "30d", now)).status, "unsupported");
+  assert.equal((await market.profile("ev_user", tesla.entity.id, "90d", now)).status, "unsupported");
+  const evList = await market.watchlist("ev_user");
+  assert.equal(evList.items[0]?.secid, null);
+  assert.equal(evList.items[0]?.quote, null);
+  // backfill 只补尚未绑定且未被标记的主体：特斯拉被排除，京东方已绑定，零次名称搜索
+  await market.backfill();
+  assert.equal(nameSearches, 0, "主数据已给出绑定 / 无映射的主体不得再按名称搜索");
+  // 旧配置（没有 Sync 主数据）的主体仍走名称精确命中链路
+  const legacyName = ensureEntity(syncDb, { kg_entity_id: "kg_legacy_name", canonical_name: "贵州茅台", entity_type: "Company" });
+  insertWatch(syncDb, "legacy_user", legacyName.id, settings);
+  assert.equal((await market.profile("legacy_user", legacyName.id, "30d", now)).status, "bound");
+  assert.equal(nameSearches, 1);
+
+  // 有效主数据覆盖旧的名称猜测（非权威），但不动个人校准；空字符串解绑后对该用户仍是 unbound
+  const guess = ensureEntity(syncDb, { kg_entity_id: "kg_guess", canonical_name: "京东方科技集团股份有限公司（猜测）", entity_type: "Company" });
+  syncDb.run("UPDATE entities SET market_secid='1.601318', market_symbol='601318', market_name='中国平安', market_authoritative=0, market_match_state='unmatched' WHERE id=?", guess.id);
+  for (const user of ["u_a", "u_b"]) insertWatch(syncDb, user, guess.id, settings);
+  assert.equal(await market.calibrate("u_a", guess.id, hk.secid, "腾讯控股"), 200);
+  const overridden = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_guess", requestOrder: nextProfileOrder(syncDb), canonicalName: "京东方科技集团股份有限公司（猜测）", shortName: null,
+    aliases: [], entity_type: "Company", triple: { is_listed: true, secid: "1.600519", symbol: "600519", market: 1 },
+  });
+  assert.equal(overridden.binding?.secid, "1.600519", "有效三元组覆盖旧猜测");
+  assert.equal(syncDb.get<{ authoritative: number }>("SELECT market_authoritative AS authoritative FROM entities WHERE id=?", guess.id)?.authoritative, 1);
+  assert.equal((await market.watchlist("u_a")).items[0]?.secid, hk.secid, "个人校准不被全局主数据覆盖");
+  assert.equal((await market.watchlist("u_b")).items[0]?.secid, "1.600519");
+  assert.equal(await market.calibrate("u_a", guess.id, null, ""), 200);
+  assert.equal((await market.profile("u_a", guess.id, "30d", now)).status, "unbound");
+  assert.equal((await market.watchlist("u_b")).items[0]?.secid, "1.600519", "一人解绑不影响他人");
+
+  // 明确无映射只清非权威猜测，保留权威绑定
+  const staleGuess = ensureEntity(syncDb, { kg_entity_id: "kg_stale_guess", canonical_name: "比亚迪股份", entity_type: "Company" });
+  syncDb.run("UPDATE entities SET market_secid='0.002594', market_symbol='002594', market_name='比亚迪', market_authoritative=0 WHERE id=?", staleGuess.id);
+  applySyncMasterData(syncDb, {
+    kgEntityId: "kg_stale_guess", requestOrder: nextProfileOrder(syncDb), canonicalName: "比亚迪股份", shortName: "比亚迪",
+    aliases: [], entity_type: "Company", triple: { is_listed: false, secid: null, symbol: null, market: null },
+  });
+  const clearedRow = syncDb.get<{ secid: string | null; no_market: number; state: string | null }>("SELECT market_secid AS secid, master_no_market AS no_market, market_match_state AS state FROM entities WHERE id=?", staleGuess.id);
+  assert.deepEqual({ secid: clearedRow?.secid, no_market: clearedRow?.no_market, state: clearedRow?.state }, { secid: null, no_market: 1, state: "unsupported" });
+  const authoritative = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_boe", requestOrder: nextProfileOrder(syncDb) + 1, canonicalName: "京东方科技集团股份有限公司", shortName: "京东方A",
+    aliases: ["BOE"], entity_type: "Company", triple: { is_listed: false, secid: null, symbol: null, market: null },
+  });
+  assert.equal(authoritative.binding?.secid, "0.000725", "权威绑定不被后来的无映射清掉");
+
+  // 查询飞行期间写入主数据标记：晚到的按名称猜测结果不写回
+  const inflight = ensureEntity(syncDb, { kg_entity_id: "kg_inflight", canonical_name: "英伟达", entity_type: "Company" });
+  insertWatch(syncDb, "flight_user", inflight.id, settings);
+  let release!: () => void;
+  const pause = new Promise<void>((done) => { release = done; });
+  const sent = Promise.withResolvers<void>();
+  const slow = new MarketService(syncDb, marketGateway(async (name) => {
+    if (name === "search_stocks") { sent.resolve(); await pause; return { candidates: [a] }; }
+    return { quotes: [] };
+  }));
+  const pendingProfile = slow.profile("flight_user", inflight.id, "30d", now);
+  await sent.promise;
+  applySyncMasterData(syncDb, {
+    kgEntityId: "kg_inflight", requestOrder: nextProfileOrder(syncDb), canonicalName: "英伟达", shortName: "NVIDIA",
+    aliases: [], entity_type: "Company", triple: { is_listed: false, secid: "105.NVDA", symbol: "NVDA", market: 105 },
+  });
+  release();
+  assert.equal((await pendingProfile).status, "unsupported");
+  assert.equal(syncDb.get<{ secid: string | null }>("SELECT market_secid AS secid FROM entities WHERE id=?", inflight.id)?.secid, null, "晚到的猜测不写回");
+
+  // 旧 Sync 回复不覆盖较新的画像；更新的 Sync 回复才能覆盖
+  const raced = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_race", requestOrder: 10, canonicalName: "竞态主体", shortName: "竞态", aliases: [], entity_type: "Company",
+    triple: { is_listed: true, secid: "0.000725", symbol: "000725", market: 0 },
+  });
+  ensureEntity(syncDb, { kg_entity_id: "kg_race", canonical_name: "竞态主体", secid: a.secid, profileOrder: 20 });
+  const older = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_race", requestOrder: 15, canonicalName: "竞态主体", shortName: "竞态旧", aliases: [], entity_type: "Company",
+    triple: { is_listed: true, secid: hk.secid, symbol: "00700", market: 116 },
+  });
+  assert.equal(older.skipped, false, "主体信息仍更新（master_search_order 10 < 15）");
+  assert.equal(older.binding?.secid, a.secid, "请求号 15 不覆盖画像序号 20 的绑定");
+  assert.equal(older.entity.master_short_name, "竞态旧");
+  const newer = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_race", requestOrder: 25, canonicalName: "竞态主体", shortName: "竞态新", aliases: [], entity_type: "Company",
+    triple: { is_listed: true, secid: hk.secid, symbol: "00700", market: 116 },
+  });
+  assert.equal(newer.skipped, false);
+  assert.equal(newer.binding?.secid, hk.secid);
+  const replay = applySyncMasterData(syncDb, {
+    kgEntityId: "kg_race", requestOrder: 25, canonicalName: "重复回复", shortName: null, aliases: [], entity_type: "Company",
+    triple: { is_listed: true, secid: "0.000725", symbol: "000725", market: 0 },
+  });
+  assert.equal(replay.skipped, true, "同一请求号的重放被跳过");
+  assert.equal(replay.entity.canonical_name, "竞态主体");
+  assert.equal(raced.binding?.secid, "0.000725");
+  syncDb.close();
+}
+console.log("行情迁移、账户、分批、交易日、降级与 Sync 主数据绑定测试通过");
