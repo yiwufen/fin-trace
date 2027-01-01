@@ -63,7 +63,7 @@ import {
   getAllTokenSessions,
   clearTokenSessions,
 } from "./share-store.js";
-import { listUsers, disableUser, setUserQuota, deleteUser, setUserPassword } from "./user-store.js";
+import { listUsers, disableUser, setUserQuota, deleteUser, setUserPassword, UserStoreError } from "./user-store.js";
 import { hashPassword } from "./auth/password.js";
 import { handleAccount } from "./account-handler.js";
 import { handlePublicResearchReport } from "./research-share-handler.js";
@@ -1471,15 +1471,25 @@ async function handleAdminUsers(
       const body = await readBody(req);
       const { disabled, usage_limit, new_password } = JSON.parse(body || "{}");
       let updated = null;
-      if (typeof disabled === "boolean") {
-        updated = disableUser(userId, disabled);
-      }
-      if (typeof usage_limit === "number") {
-        updated = setUserQuota(userId, usage_limit);
-      }
-      if (typeof new_password === "string" && new_password.length >= 8) {
-        const passwordHash = await hashPassword(new_password);
-        updated = setUserPassword(userId, passwordHash);
+      try {
+        if (typeof disabled === "boolean") {
+          updated = disableUser(userId, disabled);
+        }
+        if (typeof usage_limit === "number") {
+          updated = setUserQuota(userId, usage_limit);
+        }
+        if (typeof new_password === "string" && new_password.length >= 8) {
+          const passwordHash = await hashPassword(new_password);
+          updated = setUserPassword(userId, passwordHash);
+        }
+      } catch (err) {
+        // 账号表暂不可读：不做任何改写，也不能把"读不到"当成空表
+        if (err instanceof UserStoreError) {
+          log.warn({ err, userId }, "账号表不可用，管理修改未写入");
+          sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+          return;
+        }
+        throw err;
       }
       if (!updated) {
         sendJSON(res, 404, { error: "用户不存在" });
@@ -1498,7 +1508,17 @@ async function handleAdminUsers(
       return;
     }
     if (req.method === "DELETE") {
-      const result = await deleteUser(userId);
+      let result: { deleted: boolean; sessions_cleaned: number };
+      try {
+        result = await deleteUser(userId);
+      } catch (err) {
+        if (err instanceof UserStoreError) {
+          log.warn({ err, userId }, "账号表不可用，用户未删除");
+          sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+          return;
+        }
+        throw err;
+      }
       if (!result.deleted) {
         sendJSON(res, 404, { error: "用户不存在" });
         return;

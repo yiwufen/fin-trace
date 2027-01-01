@@ -436,6 +436,254 @@ test("快照存储暂不可读时停用：删除失败不能让旧链接在重�
   assert.equal((await api(shareUrl(sessions.a1), "DELETE", { expected_share_id: fresh.share.id }, { Cookie: users.alice.cookie })).status, 200);
 });
 
+test("账号表并发写入防御：停用期间完成的同账号 / 跨账号新建会话不能回退停用状态与分享失效边界；显式启用只恢复账号（复核 P1）", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalWriteFile = fsp.writeFile;
+  const originalReadFileSync = fs.readFileSync;
+  const adminUser = `/api/admin/users/${users.alice.id}`;
+  const me = (cookie: string) => api("/api/account/me", "GET", undefined, { Cookie: cookie });
+  const sharesPath = join("data", "research-shares.json");
+
+  for (const [label, writer] of [["同账号", "alice"], ["跨账号", "bob"]] as const) {
+    assert.equal((await me(users.alice.cookie)).status, 200, `${label}：前置 alice 可用`);
+    const status = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+    assert.equal(status.shared, false, `${label}：前置 a1 未分享`);
+    const created = json(await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status.report.version }, { Cookie: users.alice.cookie }));
+    const token: string = created.token;
+    assert.equal((await publicRead(token)).status, 200, `${label}：前置旧链接可读`);
+
+    // 新建会话停在会话文件写入处（账号表尚未登记）
+    let holdSessionWrite = true;
+    let releaseWrite: (() => void) | null = null;
+    let markHeld: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => { markHeld = resolve; });
+    fsp.writeFile = (async (...args: Parameters<typeof fsp.writeFile>) => {
+      if (holdSessionWrite && String(args[0]).includes(join("data", "sessions"))) {
+        holdSessionWrite = false;
+        markHeld!();
+        await new Promise<void>((resolve) => { releaseWrite = resolve; });
+      }
+      return (originalWriteFile as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fsp.writeFile;
+    syncBuiltinESMExports();
+    const creating = api("/api/account/sessions", "POST", { title: `${label}停用期间新建` }, { Cookie: users[writer].cookie });
+    let epoch: string | null | undefined;
+    try {
+      await Promise.race([held, new Promise((_, reject) => setTimeout(() => reject(new Error("会话文件写入未被扣住")), 5000).unref())]);
+      // 快照存储暂不可读：停用时的清理失败，旧记录留在磁盘上
+      let sharesUnreadable = true;
+      fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+        if (sharesUnreadable && String(args[0]).endsWith(sharesPath)) throw new Error("EACCES: 模拟快照文件暂不可读");
+        return (originalReadFileSync as (...a: unknown[]) => unknown)(...args);
+      }) as typeof fs.readFileSync;
+      syncBuiltinESMExports();
+      try {
+        assert.equal((await api(adminUser, "PATCH", { disabled: true })).status, 200, `${label}：会话写入悬挂期间管理停用`);
+        epoch = userStore.getUser(users.alice.id)?.shares_epoch;
+        assert.ok(epoch, `${label}：停用写入失效边界`);
+        assert.equal((await me(users.alice.cookie)).status, 401, `${label}：停用后 /me 401`);
+        assert.equal((await publicRead(token)).status, 404, `${label}：停用期间旧链接 404`);
+      } finally {
+        sharesUnreadable = false;
+        fs.readFileSync = originalReadFileSync;
+        syncBuiltinESMExports();
+      }
+      const onDisk = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { id: string }[] };
+      assert.ok(onDisk.shares.some((s) => s.id === created.share.id), `${label}：前置：清理失败，旧记录仍在磁盘上`);
+
+      // 释放会话写入：登记必须基于最新账号表，不能把停用前读到的旧表写回
+      releaseWrite!();
+      const session = await creating;
+      assert.equal(session.status, 201, `${label}：悬挂的新建会话随后完成`);
+      const afterWrite = userStore.getUser(users.alice.id);
+      assert.equal(afterWrite?.disabled, true, `${label}：会话写入完成后仍处于停用`);
+      assert.equal(afterWrite?.shares_epoch, epoch, `${label}：失效边界未被回退`);
+      assert.equal((await me(users.alice.cookie)).status, 401, `${label}：显式启用前 /me 持续 401`);
+      assert.equal((await publicRead(token)).status, 404, `${label}：显式启用前旧链接 404`);
+
+      // 显式重新启用：只恢复账号，不恢复旧快照
+      assert.equal((await api(adminUser, "PATCH", { disabled: false })).status, 200, `${label}：管理启用`);
+      assert.equal((await me(users.alice.cookie)).status, 200, `${label}：启用后 /me 200`);
+      assert.equal(userStore.getUser(users.alice.id)?.shares_epoch, epoch, `${label}：启用不改写失效边界`);
+      assert.equal((await publicRead(token)).status, 404, `${label}：启用后旧链接仍 404`);
+      const status2 = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+      assert.equal(status2.shared, false, `${label}：管理端显示未分享`);
+      const renewed = await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status2.report.version }, { Cookie: users.alice.cookie });
+      assert.equal(renewed.status, 200, `${label}：新建分享 200`);
+      const fresh = json(renewed);
+      assert.equal((await publicRead(fresh.token)).status, 200, `${label}：新链接可读`);
+      assert.equal((await publicRead(token)).status, 404, `${label}：旧链接仍 404`);
+      assert.equal((await api(shareUrl(sessions.a1), "DELETE", { expected_share_id: fresh.share.id }, { Cookie: users.alice.cookie })).status, 200, `${label}：收尾撤销`);
+      // 收尾：删除本轮新建的会话（归发起写入的账号所有），后续场景依赖 alice 只剩 a1
+      const createdSessionId = json(session).id as string;
+      assert.ok(createdSessionId, `${label}：响应带会话 id`);
+      assert.equal((await api(`/api/account/sessions/${createdSessionId}`, "DELETE", undefined, { Cookie: users[writer].cookie })).status, 200, `${label}：收尾删除新建会话`);
+    } finally {
+      releaseWrite?.();
+      fsp.writeFile = originalWriteFile;
+      syncBuiltinESMExports();
+    }
+  }
+});
+
+test("账号表暂不可读：登记与管理修改都不写回（不把读不到当成空表），停用状态、失效边界与其他账号全部保留（复核 P1）", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalWriteFile = fsp.writeFile;
+  const originalReadFileSync = fs.readFileSync;
+  const usersPath = join("data", "users.json");
+  const adminUser = `/api/admin/users/${users.alice.id}`;
+  const me = (cookie: string) => api("/api/account/me", "GET", undefined, { Cookie: cookie });
+
+  assert.equal((await me(users.alice.cookie)).status, 200, "前置：alice 可用");
+  const status = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  const created = json(await api(shareUrl(sessions.a1), "POST", { expected_share_id: status.shared ? status.share.id : null, report_version: status.report.version }, { Cookie: users.alice.cookie }));
+  const token: string = created.token;
+  assert.equal((await publicRead(token)).status, 200, "前置：旧链接可读");
+  const sessionsBefore = json(await api("/api/account/sessions", "GET", undefined, { Cookie: users.alice.cookie })) as unknown[];
+  const aliceBefore = userStore.getUser(users.alice.id)!;
+
+  // 新建会话停在会话文件写入处
+  let holdSessionWrite = true;
+  let releaseWrite: (() => void) | null = null;
+  let markHeld: (() => void) | null = null;
+  const held = new Promise<void>((resolve) => { markHeld = resolve; });
+  fsp.writeFile = (async (...args: Parameters<typeof fsp.writeFile>) => {
+    if (holdSessionWrite && String(args[0]).includes(join("data", "sessions"))) {
+      holdSessionWrite = false;
+      markHeld!();
+      await new Promise<void>((resolve) => { releaseWrite = resolve; });
+    }
+    return (originalWriteFile as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fsp.writeFile;
+  syncBuiltinESMExports();
+  const creating = api("/api/account/sessions", "POST", { title: "账号表不可读期间新建" }, { Cookie: users.alice.cookie });
+  let usersUnreadable = false;
+  let epoch: string | null | undefined;
+  try {
+    await Promise.race([held, new Promise((_, reject) => setTimeout(() => reject(new Error("会话文件写入未被扣住")), 5000).unref())]);
+    // 会话写入悬挂期间：管理停用正常提交
+    assert.equal((await api(adminUser, "PATCH", { disabled: true })).status, 200, "管理停用");
+    epoch = userStore.getUser(users.alice.id)?.shares_epoch;
+    assert.ok(epoch);
+    assert.equal((await me(users.alice.cookie)).status, 401, "停用后 /me 401");
+    // 账号表随后暂不可读
+    usersUnreadable = true;
+    fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+      if (usersUnreadable && String(args[0]).endsWith(usersPath)) throw new Error("EACCES: 模拟账号表暂不可读");
+      return (originalReadFileSync as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.readFileSync;
+    syncBuiltinESMExports();
+    // 账号表不可读时的管理修改：503，且绝不写回
+    const refused = await api(adminUser, "PATCH", { disabled: false });
+    assert.equal(refused.status, 503, "账号表不可读时管理修改被拒绝");
+    assert.equal(json(refused).code, "user_store_unavailable");
+    // 释放会话写入：登记读到的是故障，不是空表 → 拒绝登记而不是写回
+    releaseWrite!();
+    const session = await creating;
+    assert.equal(session.status, 500, "账号表不可读时新建会话登记失败");
+  } finally {
+    releaseWrite?.();
+    usersUnreadable = false;
+    fs.readFileSync = originalReadFileSync;
+    fsp.writeFile = originalWriteFile;
+    syncBuiltinESMExports();
+  }
+  const onDisk = JSON.parse(readFileSync(join(tmp, "data", "users.json"), "utf-8")) as { users: { id: string; disabled?: boolean; shares_epoch?: string | null; session_ids?: string[] }[] };
+  const alice = onDisk.users.find((u) => u.id === users.alice.id);
+  assert.ok(onDisk.users.some((u) => u.id === users.bob.id), "其他账号全部保留，没有被空表覆盖");
+  assert.equal(alice?.disabled, true, "停用状态保留");
+  assert.equal(alice?.shares_epoch, epoch, "失效边界保留");
+  assert.deepEqual(alice?.session_ids, aliceBefore.session_ids, "登记失败的新建会话不挂在账号下");
+  assert.equal((await me(users.alice.cookie)).status, 401, "恢复可读后仍是停用");
+  assert.equal((await publicRead(token)).status, 404, "旧链接 404");
+  // 显式启用：只恢复账号
+  assert.equal((await api(adminUser, "PATCH", { disabled: false })).status, 200);
+  assert.equal((await me(users.alice.cookie)).status, 200);
+  assert.equal(userStore.getUser(users.alice.id)?.shares_epoch, epoch, "启用不改写失效边界");
+  assert.equal(json(await api("/api/account/sessions", "GET", undefined, { Cookie: users.alice.cookie })).length, sessionsBefore.length, "启用后 alice 会话列表不变（登记失败的新建会话未挂载）");
+  assert.equal((await publicRead(token)).status, 404, "启用后旧链接仍 404");
+  const status2 = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  assert.equal(status2.shared, false);
+  const renewed = await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status2.report.version }, { Cookie: users.alice.cookie });
+  assert.equal(renewed.status, 200, "新建分享 200");
+  const fresh = json(renewed);
+  assert.equal((await publicRead(fresh.token)).status, 200, "新链接可读");
+  assert.equal((await publicRead(token)).status, 404, "旧链接仍 404");
+  assert.equal((await api(shareUrl(sessions.a1), "DELETE", { expected_share_id: fresh.share.id }, { Cookie: users.alice.cookie })).status, 200, "收尾撤销");
+});
+
+test("账号表并发写入防御：删除会话 / 删除账号跨文件 I/O 后只改最新账号表，期间的其他账号更新与停用状态不被覆盖", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const originalUnlink = fsp.unlink;
+  const holdNextUnlink = () => {
+    let hold = true;
+    let release: (() => void) | null = null;
+    let markHeld: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => { markHeld = resolve; });
+    fsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
+      if (hold && String(args[0]).includes(join("data", "sessions"))) {
+        hold = false;
+        markHeld!();
+        await new Promise<void>((resolve) => { release = resolve; });
+      }
+      return (originalUnlink as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fsp.unlink;
+    syncBuiltinESMExports();
+    return { held, release: () => release?.(), restore: () => { fsp.unlink = originalUnlink; syncBuiltinESMExports(); } };
+  };
+
+  // 删除会话：停在会话文件删除处，期间停用本人并修改另一账号的额度
+  const doomed = await userStore.createUserSession(users.alice.id, "并发删除样本");
+  assert.ok(doomed);
+  const aliceLimit = userStore.getUser(users.alice.id)!.usage_limit;
+  const gate = holdNextUnlink();
+  try {
+    const deleting = userStore.deleteUserSession(users.alice.id, doomed.id);
+    await Promise.race([gate.held, new Promise((_, reject) => setTimeout(() => reject(new Error("会话文件删除未被扣住")), 5000).unref())]);
+    assert.ok(userStore.disableUser(users.alice.id, true), "删除悬挂期间停用 alice");
+    const epoch = userStore.getUser(users.alice.id)?.shares_epoch;
+    assert.equal(userStore.setUserQuota(users.bob.id, 77)?.usage_limit, 77, "删除悬挂期间修改 bob 额度");
+    gate.release();
+    assert.equal(await deleting, true);
+    const alice = userStore.getUser(users.alice.id)!;
+    assert.equal(alice.disabled, true, "停用状态未被删除会话的写回覆盖");
+    assert.equal(alice.shares_epoch, epoch, "失效边界未被覆盖");
+    assert.equal(alice.session_ids.includes(doomed.id), false, "会话已从最新账号表移除");
+    assert.equal(userStore.getUser(users.bob.id)?.usage_limit, 77, "其他账号的更新未被整表写回覆盖");
+    assert.equal(alice.usage_limit, aliceLimit, "本人的其他字段不变");
+  } finally {
+    gate.release();
+    gate.restore();
+  }
+  assert.equal(userStore.disableUser(users.alice.id, false)?.disabled, false, "收尾：重新启用 alice");
+
+  // 删除账号：停在级联删除会话处，期间停用另一账号
+  const carol = userStore.createUser({ email: "carol@example.com", password_hash: "x:y", usage_limit: 3 });
+  const carolSession = await userStore.createUserSession(carol.id, "待级联删除");
+  assert.ok(carolSession);
+  const gate2 = holdNextUnlink();
+  try {
+    const removing = userStore.deleteUser(carol.id);
+    await Promise.race([gate2.held, new Promise((_, reject) => setTimeout(() => reject(new Error("级联删除未被扣住")), 5000).unref())]);
+    assert.ok(userStore.disableUser(users.bob.id, true), "删除悬挂期间停用 bob");
+    const bobEpoch = userStore.getUser(users.bob.id)?.shares_epoch;
+    gate2.release();
+    assert.deepEqual(await removing, { deleted: true, sessions_cleaned: 1 });
+    assert.equal(userStore.getUser(carol.id), null, "carol 已删除");
+    const bob = userStore.getUser(users.bob.id)!;
+    assert.equal(bob.disabled, true, "删除账号的写回没有覆盖期间对 bob 的停用");
+    assert.equal(bob.shares_epoch, bobEpoch, "bob 的失效边界未被覆盖");
+    assert.equal(userStore.getUser(users.alice.id)?.disabled, false, "alice 保持启用");
+  } finally {
+    gate2.release();
+    gate2.restore();
+  }
+  assert.equal(userStore.disableUser(users.bob.id, false)?.disabled, false, "收尾：重新启用 bob");
+  assert.equal(userStore.setUserQuota(users.bob.id, 10)?.usage_limit, 10, "收尾：恢复 bob 额度");
+});
+
 test("坏报告不能分享：预览标记不可分享并给出原因，创建返回 409 而不是写入一条读取 404 的链接（阶段 2 审查 P2）", async () => {
   const broken = await userStore.createUserSession(users.alice.id, "证据引用损坏的会话");
   const parsed = JSON.parse(reportContent) as { findings: unknown[] };

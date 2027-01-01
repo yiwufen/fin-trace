@@ -50,6 +50,15 @@ const STORE_PATH = resolve(DATA_DIR, "users.json");
 
 // ─── 读写（兼容初始化）───
 
+/** 账号表存在但无法读取 / 解析：写入必须中止，不能把"读不到"当成空表写回 */
+export class UserStoreError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UserStoreError";
+  }
+}
+
+/** 读取（查询用）：文件缺失或损坏按空表处理 */
 function readStore(): StoreShape {
   try {
     if (existsSync(STORE_PATH)) {
@@ -64,11 +73,49 @@ function readStore(): StoreShape {
   return { users: [] };
 }
 
+/** 写入前的读取：文件存在但读不到 / 解析失败时抛错，由调用方决定如何处理 */
+function readStoreForWrite(): StoreShape {
+  if (!existsSync(STORE_PATH)) return { users: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(STORE_PATH, "utf-8"));
+  } catch (err) {
+    throw new UserStoreError(`users.json 无法读取或解析：${(err as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as StoreShape).users)) {
+    throw new UserStoreError("users.json 格式无效");
+  }
+  return parsed as StoreShape;
+}
+
 function writeStore(store: StoreShape): void {
   if (!existsSync(DATA_DIR)) {
     mkdirSync(DATA_DIR, { recursive: true });
   }
   writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), "utf-8");
+}
+
+/**
+ * 账号表的唯一写入口：同步的读-改-写，中间不得有 await。
+ * 会话文件等 I/O 必须在调用之前完成——带着读到的整份账号表跨过 await 再写回，会覆盖期间提交的
+ * 停用状态、分享失效边界（shares_epoch）以及同一存储里的其他并发更新（包括其他账号的更新）。
+ */
+function mutateStore(mutate: (store: StoreShape) => void): void {
+  const store = readStoreForWrite();
+  mutate(store);
+  writeStore(store);
+}
+
+/** 按账号修改：账号不存在时不写入；返回修改后的账号或 null */
+function updateUser(id: string, mutate: (user: User) => void): User | null {
+  let updated: User | null = null;
+  mutateStore((store) => {
+    const user = store.users.find((x) => x.id === id);
+    if (!user) return;
+    mutate(user);
+    updated = user;
+  });
+  return updated;
 }
 
 /** 启动时初始化（index.ts 调用） */
@@ -106,7 +153,6 @@ export interface CreateUserInput {
 }
 
 export function createUser(input: CreateUserInput): User {
-  const store = readStore();
   const email = input.email.trim().toLowerCase();
   const now = new Date().toISOString();
 
@@ -122,24 +168,21 @@ export function createUser(input: CreateUserInput): User {
     last_active_at: null,
     disabled: false,
   };
-  store.users.push(user);
-  writeStore(store);
+  mutateStore((store) => { store.users.push(user); });
   log.info({ userId: user.id, email }, "新用户注册");
   return user;
 }
 
-// ─── 更新 ───
+// ─── 更新（全部经 updateUser / mutateStore 同步读-改-写）───
 
 export function disableUser(id: string, disabled: boolean): User | null {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === id);
-  if (!u) return null;
-  u.disabled = disabled;
-  // 停用即永久淘汰该账号已发出的只读链接：失效边界与 disabled 同一次落盘，
-  // 不依赖快照文件的删除结果（文件暂不可读时重新启用也不能让旧链接变回可读）
-  if (disabled) u.shares_epoch = randomUUID();
-  writeStore(store);
-  if (disabled) {
+  const u = updateUser(id, (user) => {
+    user.disabled = disabled;
+    // 停用即永久淘汰该账号已发出的只读链接：失效边界与 disabled 同一次落盘，
+    // 不依赖快照文件的删除结果（文件暂不可读时重新启用也不能让旧链接变回可读）
+    if (disabled) user.shares_epoch = randomUUID();
+  });
+  if (u && disabled) {
     void deleteResearchSharesForOwner(id).catch((err) => log.warn({ err, userId: id }, "清理停用账号的分享快照失败"));
   }
   return u;
@@ -147,67 +190,70 @@ export function disableUser(id: string, disabled: boolean): User | null {
 
 /** 调整用户额度（admin） */
 export function setUserQuota(id: string, newLimit: number): User | null {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === id);
-  if (!u) return null;
-  u.usage_limit = Math.max(0, Math.floor(newLimit));
-  writeStore(store);
-  return u;
+  return updateUser(id, (user) => { user.usage_limit = Math.max(0, Math.floor(newLimit)); });
 }
 
 /** 重置用户密码（admin）。passwordHash 已是哈希值。 */
 export function setUserPassword(id: string, passwordHash: string): User | null {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === id);
-  if (!u) return null;
-  u.password_hash = passwordHash;
-  writeStore(store);
-  log.info({ userId: id }, "admin 重置用户密码");
+  const u = updateUser(id, (user) => { user.password_hash = passwordHash; });
+  if (u) log.info({ userId: id }, "admin 重置用户密码");
   return u;
 }
 
-/** 原子地 +1 使用次数并返回更新后的 user */
+/** 原子地 +1 使用次数并返回更新后的 user；停用或额度用完时不写入 */
 export function incrementUserUsage(id: string): User | null {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === id);
-  if (!u || u.disabled || u.usage_count >= u.usage_limit) return null;
-  u.usage_count += 1;
-  u.last_active_at = new Date().toISOString();
-  writeStore(store);
-  return u;
+  let charged: User | null = null;
+  mutateStore((store) => {
+    const user = store.users.find((x) => x.id === id);
+    if (!user || user.disabled || user.usage_count >= user.usage_limit) return;
+    user.usage_count += 1;
+    user.last_active_at = new Date().toISOString();
+    charged = user;
+  });
+  return charged;
 }
 
 // 会话文件写入失败时，只退回本次计数，不覆盖其他会话的并发更新。
 export function refundUserUsage(id: string): void {
-  const store = readStore();
-  const record = store.users.find((x) => x.id === id);
-  if (!record || record.usage_count <= 0) return;
-  record.usage_count--;
-  writeStore(store);
+  updateUser(id, (user) => { if (user.usage_count > 0) user.usage_count--; });
 }
 
+/** 非关键的活跃时间戳：账号表暂不可写时只告警 */
 export function touchUser(id: string): void {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === id);
-  if (!u) return;
-  u.last_active_at = new Date().toISOString();
-  writeStore(store);
+  try {
+    updateUser(id, (user) => { user.last_active_at = new Date().toISOString(); });
+  } catch (err) {
+    log.warn({ err, userId: id }, "更新活跃时间失败");
+  }
 }
 
 // ─── 用户会话管理 ───
 
 /**
  * 为用户创建新会话。
- * session 文件写入 owner_id 标记归属。
+ * session 文件写入 owner_id 标记归属。会话文件先落盘，账号表最后同步追加：
+ * 不能带着读到的整份账号表跨过文件写入再写回（会覆盖期间提交的停用状态与其他更新）。
  */
 export async function createUserSession(userId: string, title?: string): Promise<Session | null> {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === userId);
-  if (!u) return null;
-
-  const session = await createSession(title ?? `会话`, u.id);
-  u.session_ids.push(session.id);
-  writeStore(store);
+  if (!getUser(userId)) return null;
+  const session = await createSession(title ?? `会话`, userId);
+  let attached: User | null = null;
+  try {
+    mutateStore((store) => {
+      const user = store.users.find((x) => x.id === userId);
+      // 等待期间账号被删除：会话不挂到任何账号下
+      if (!user) return;
+      if (!user.session_ids.includes(session.id)) user.session_ids.push(session.id);
+      attached = user;
+    });
+  } catch (err) {
+    log.warn({ err, userId, sessionId: session.id }, "账号表暂不可写，新建会话未登记");
+  }
+  if (!attached) {
+    // 登记失败（账号已删除或账号表暂不可读）：不留孤儿会话文件
+    void deleteSession(session.id).catch(() => {});
+    return null;
+  }
   log.info({ userId, sessionId: session.id }, "用户创建新会话");
   return session;
 }
@@ -317,8 +363,7 @@ async function cleanShares(sessionId: string): Promise<void> {
  * 用户至少保留 1 个会话（首个不可删，与 ShareView 行为一致）。
  */
 export async function deleteUserSession(userId: string, sessionId: string): Promise<boolean> {
-  const store = readStore();
-  const u = store.users.find((x) => x.id === userId);
+  const u = getUser(userId);
   if (!u) return false;
   const idx = u.session_ids.indexOf(sessionId);
   if (idx === -1) return false;
@@ -331,20 +376,27 @@ export async function deleteUserSession(userId: string, sessionId: string): Prom
     log.warn({ err, userId, sessionId }, "删除会话文件失败");
   }
   await cleanShares(sessionId);
-  u.session_ids.splice(idx, 1);
-  writeStore(store);
-  return true;
+  // 文件 I/O 之后再从最新的账号表同步移除，不写回等待期间读到的旧表
+  let removed = false;
+  mutateStore((store) => {
+    const current = store.users.find((x) => x.id === userId);
+    if (!current) return;
+    const at = current.session_ids.indexOf(sessionId);
+    // 期间若变成首个会话则保持"首个不可删除"
+    if (at <= 0) return;
+    current.session_ids.splice(at, 1);
+    removed = true;
+  });
+  return removed;
 }
 
 /**
  * 用户级联清理：删除用户及其所有会话与研报分享快照（admin 操作）
  */
 export async function deleteUser(userId: string): Promise<{ deleted: boolean; sessions_cleaned: number }> {
-  const store = readStore();
-  const idx = store.users.findIndex((u) => u.id === userId);
-  if (idx === -1) return { deleted: false, sessions_cleaned: 0 };
+  const u = getUser(userId);
+  if (!u) return { deleted: false, sessions_cleaned: 0 };
 
-  const u = store.users[idx];
   let cleaned = 0;
   for (const sid of u.session_ids) {
     try {
@@ -359,10 +411,16 @@ export async function deleteUser(userId: string): Promise<{ deleted: boolean; se
   } catch (err) {
     log.warn({ err, userId }, "清理用户分享快照失败");
   }
-  store.users.splice(idx, 1);
-  writeStore(store);
-  log.info({ userId, cleaned }, "用户已删除，级联清理会话");
-  return { deleted: true, sessions_cleaned: cleaned };
+  // 级联 I/O 之后再从最新的账号表同步删除，不覆盖期间其他账号的更新
+  let deleted = false;
+  mutateStore((store) => {
+    const idx = store.users.findIndex((x) => x.id === userId);
+    if (idx === -1) return;
+    store.users.splice(idx, 1);
+    deleted = true;
+  });
+  if (deleted) log.info({ userId, cleaned }, "用户已删除，级联清理会话");
+  return { deleted, sessions_cleaned: cleaned };
 }
 
 export { appendChatMessages };
