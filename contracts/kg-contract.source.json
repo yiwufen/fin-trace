@@ -1,0 +1,24 @@
+{
+  "repository": "yiwufen/news",
+  "ref": "refs/heads/master",
+  "paths": {
+    "kg": "contracts/v1/kg-contract.json",
+    "openapi": "contracts/v1/sync-openapi.json"
+  },
+  "consumer": {
+    "sha": "4bc6178a9a7bb346536e195d5cb72fc1b214de42",
+    "kg": { "version": "1.3.0", "sha256": "cc834e39893609cad0e599bf5019ab8776e04368836b29e03abc1252e003ab3b" },
+    "openapi": { "version": "1.3.0", "sha256": "42e0212e49c4ebe49e6dfa14a96f51b2fe23b9bb18114f90d6010c454c6dd2e1" }
+  },
+  "reviewed": {
+    "sha": "3b28727be13d37376beb5de4a8395aa70ae0901f",
+    "kg": { "version": "1.4.0", "sha256": "9b9e7088c09d81e9962040a9046b3e8d52c6f0451b643b26eb069ac46c2e4c8c" },
+    "openapi": { "version": "1.3.0", "sha256": "42e0212e49c4ebe49e6dfa14a96f51b2fe23b9bb18114f90d6010c454c6dd2e1" },
+    "extension": {
+      "from": "1.3.0",
+      "to": "1.4.0",
+      "pointer": "/marketdata",
+      "description": "News #38 新增美股及 ETF 的市场、证券标识、资产类型、币种、单位和历史行情约定。FinTrace 的 A/H 股行情消费范围保持 1.3.0。"
+    }
+  }
+}
