@@ -34,6 +34,11 @@ export interface User {
   created_at: string;
   last_active_at: string | null;
   disabled: boolean;         // admin 可禁用
+  /**
+   * 分享失效边界：每次停用改写；分享记录创建时快照该值，与当前值不一致即失效。
+   * 重新启用不改写，所以旧链接不复活；删除快照只是尽力而为，存储异常不影响停用的撤销结果。
+   */
+  shares_epoch?: string | null;
 }
 
 interface StoreShape {
@@ -130,9 +135,13 @@ export function disableUser(id: string, disabled: boolean): User | null {
   const u = store.users.find((x) => x.id === id);
   if (!u) return null;
   u.disabled = disabled;
+  // 停用即永久淘汰该账号已发出的只读链接：失效边界与 disabled 同一次落盘，
+  // 不依赖快照文件的删除结果（文件暂不可读时重新启用也不能让旧链接变回可读）
+  if (disabled) u.shares_epoch = randomUUID();
   writeStore(store);
-  // 停用即永久淘汰该账号已发出的只读链接：重新启用不会让旧链接复活
-  if (disabled) deleteResearchSharesForOwner(id);
+  if (disabled) {
+    void deleteResearchSharesForOwner(id).catch((err) => log.warn({ err, userId: id }, "清理停用账号的分享快照失败"));
+  }
   return u;
 }
 

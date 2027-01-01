@@ -35,6 +35,8 @@ export interface ResearchShareRecord {
   token_digest: string;
   /** 只对外展示的快照；创建后不随聊天、重命名或归档变化 */
   snapshot: ResearchReportSnapshot;
+  /** 创建时所有者的分享失效边界（user.shares_epoch）；与当前值不一致即失效（旧记录缺省视为 null） */
+  owner_epoch?: string | null;
 }
 
 interface StoreShape {
@@ -153,6 +155,8 @@ export interface CreateResearchShareInput {
   snapshot: ResearchReportSnapshot;
   /** 客户端上次看到的分享记录 ID：无链接时为 null；与服务端不一致视为冲突 */
   expectedShareId: string | null;
+  /** 所有者当前的分享失效边界，由调用方在读完请求体后重新读取 */
+  ownerEpoch: string | null;
 }
 
 export interface CreateResearchShareResult {
@@ -163,12 +167,19 @@ export interface CreateResearchShareResult {
   rotated: boolean;
 }
 
+/** 记录是否仍在其所有者的当前失效边界内（停用前留下、删除失败的记录视为不存在） */
+function withinEpoch(record: ResearchShareRecord, ownerEpoch: string | null): boolean {
+  return (record.owner_epoch ?? null) === ownerEpoch;
+}
+
 export function createResearchShare(input: CreateResearchShareInput): Promise<CreateResearchShareResult> {
   return ordered(() => {
     const store = readStore();
     if (corrupt) throw new ResearchShareStoreError("分享存储不可用");
     const idx = store.shares.findIndex((s) => s.owner_id === input.ownerId && s.session_id === input.sessionId && s.tool_use_id === input.toolUseId);
-    const existing = idx >= 0 ? store.shares[idx] : null;
+    const found = idx >= 0 ? store.shares[idx] : null;
+    // 停用前留下、快照删除失败的记录已经失效：当作不存在，直接覆盖而不是报冲突
+    const existing = found && withinEpoch(found, input.ownerEpoch) ? found : null;
     const expected = input.expectedShareId;
     if ((existing?.id ?? null) !== expected) {
       throw new ResearchShareConflictError(existing ? "分享链接已变更，请重新加载后再试" : "分享链接已被撤销，请重新加载后再试");
@@ -186,6 +197,7 @@ export function createResearchShare(input: CreateResearchShareInput): Promise<Cr
       updated_at: now,
       token_digest: digestToken(token),
       snapshot: input.snapshot,
+      owner_epoch: input.ownerEpoch,
     };
     if (idx >= 0) store.shares[idx] = record;
     else store.shares.push(record);
@@ -203,14 +215,21 @@ export type RevokeResult = "revoked" | "absent";
  *   - 与当前记录一致 → 删除并返回 revoked
  *   - 已无记录 → 幂等返回 absent
  *   - 与当前记录不一致（期间已换链）→ 抛冲突，旧弹层不能误撤销新链接
+ *   - 记录已不在所有者当前失效边界内（停用前留下、删除失败）→ 当作不存在：顺手清理，不报冲突
  */
-export function revokeResearchShare(ownerId: string, sessionId: string, toolUseId: string, expectedShareId: string | null): Promise<RevokeResult> {
+export function revokeResearchShare(ownerId: string, sessionId: string, toolUseId: string, expectedShareId: string | null, ownerEpoch: string | null = null): Promise<RevokeResult> {
   return ordered(() => {
     const store = readStore();
     if (corrupt) throw new ResearchShareStoreError("分享存储不可用");
     const idx = store.shares.findIndex((s) => s.owner_id === ownerId && s.session_id === sessionId && s.tool_use_id === toolUseId);
     if (idx < 0) return "absent";
-    if (store.shares[idx].id !== expectedShareId) throw new ResearchShareConflictError("分享链接已变更，请重新加载后再试");
+    const found = store.shares[idx];
+    if (!withinEpoch(found, ownerEpoch)) {
+      store.shares.splice(idx, 1);
+      writeStore(store);
+      return expectedShareId === found.id ? "revoked" : "absent";
+    }
+    if (found.id !== expectedShareId) throw new ResearchShareConflictError("分享链接已变更，请重新加载后再试");
     store.shares.splice(idx, 1);
     writeStore(store);
     log.info({ shareId: expectedShareId }, "研报分享链接已撤销");

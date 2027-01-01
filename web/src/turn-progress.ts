@@ -32,16 +32,24 @@ function toolStage(tool: ToolSegment): TurnStage {
   return reachedFinalize ? 2 : 1;
 }
 
+/** 图谱不可用的调查以摘要返回而不是 is_error：进度上按出错计，与结局判定（全部不可用才失败）一致 */
+function isUnavailable(tool: ToolSegment): boolean {
+  const result = tool.result as { stats?: { completion_reason?: string } } | null;
+  return !!result && result.stats?.completion_reason === "mcp_unavailable";
+}
+
 export function deriveTurnProgress(segments: TurnSegment[], state: { processing: boolean; reconnecting?: boolean }): TurnProgress {
   const tools = segments.filter(isExploreTool);
   const running = tools.filter((tool) => tool.status === "running");
-  const failed = tools.filter((tool) => tool.status === "error");
   // 出错的工具不算"已完成"：否则失败的 tool_result 会被显示成"调查完成，正在生成报告"
-  const completed = tools.filter((tool) => tool.status === "completed");
+  const failed = tools.filter((tool) => tool.status === "error" || (tool.status === "completed" && isUnavailable(tool)));
+  const completed = tools.filter((tool) => tool.status === "completed" && !isUnavailable(tool));
   const steps = tools.reduce((total, tool) => total + tool.steps.length, 0);
 
   if (!state.processing) {
-    const label = failed.length > 0 ? "调查出错" : completed.length > 0 ? "调查已结束" : "";
+    const label = failed.length > 0
+      ? completed.length > 0 ? "部分调查出错" : "调查出错"
+      : completed.length > 0 ? "调查已结束" : "";
     return { stage: completed.length > 0 ? 4 : 0, indeterminate: false, runningTools: 0, completedTools: completed.length, label, steps };
   }
   if (state.reconnecting) {
@@ -56,13 +64,14 @@ export function deriveTurnProgress(segments: TurnSegment[], state: { processing:
       : stage >= 2 ? "正在整理事件、抽取发现并校验脉络" : "正在知识图谱上探索关系";
     return { stage, indeterminate: waiting, runningTools: running.length, completedTools: completed.length, label, steps };
   }
-  if (failed.length > 0) {
+  if (failed.length > 0 && completed.length === 0) {
     // 工具已出错、外层回复还在生成失败说明
-    return { stage: 2, indeterminate: true, runningTools: 0, completedTools: completed.length, label: "调查出错，正在整理失败说明", steps };
+    return { stage: 2, indeterminate: true, runningTools: 0, completedTools: 0, label: "调查出错，正在整理失败说明", steps };
   }
   if (completed.length > 0) {
-    // 工具结果已到、外层回复仍在生成
-    return { stage: 3, indeterminate: true, runningTools: 0, completedTools: completed.length, label: "调查完成，正在生成报告", steps };
+    // 工具结果已到、外层回复仍在生成；并行调查里另有不可用的子调查时如实说明，但不压过有效结果
+    const label = failed.length > 0 ? "部分调查出错，正在生成报告" : "调查完成，正在生成报告";
+    return { stage: 3, indeterminate: true, runningTools: 0, completedTools: completed.length, label, steps };
   }
   // 尚无调查工具：普通回答或首字未到
   const hasMarket = segments.some((segment) => segment.type === "tool" && segment.tool_name !== "graph_explore");
@@ -134,7 +143,8 @@ export function turnMessages(messages: ChatMessage[], turnId?: string): ChatMess
 /**
  * 用持久化结果判定本轮结局：已完成 / 部分完成 / 失败 / 取消 / 无调查。
  * 先看是否有有效的 graph_explore 结果，再看终止文案；有结果后被打断算部分完成。
- * 摘要自带的结束原因参与判定：取消的调查即使带着发现也只是部分完成，图谱不可用按失败处理。
+ * 摘要自带的结束原因参与判定：取消的调查即使带着发现也只是部分完成；
+ * 图谱全部不可用按失败处理，不可用的子调查与同轮有效结果并存时保留结果并算部分完成。
  */
 export function classifyTurnOutcome(messages: ChatMessage[], turnId?: string): TurnOutcome {
   const slice = turnMessages(messages, turnId);
@@ -168,15 +178,20 @@ export function classifyTurnOutcome(messages: ChatMessage[], turnId?: string): T
         if (isSummary(parsed)) {
           const reason = parsed.stats?.completion_reason;
           if (reason === "cancelled") cancelledSummary = true;
-          if (reason === "mcp_unavailable") unavailable = true;
+          // 图谱不可用的子调查没有真正进行：它自带的发现不算有效结果，同轮其他工具的有效结果另行计算
+          if (reason === "mcp_unavailable") {
+            unavailable = true;
+            continue;
+          }
           if (hasResult(parsed)) result = true;
         }
       } catch { /* 非研报结果 */ }
     }
   }
-  // 知识图谱不可用：调查没有真正进行，不按完成或部分完成提醒
-  if (unavailable) return "failed";
-  if (result) return errored || stopped || failedText || cancelledSummary ? "partial" : "completed";
+  // 并行调查可能同时有可用报告与不可用的子调查：图谱不可用不能压过同轮的有效结果。
+  // 全部不可用：调查没有真正进行，按失败处理；有有效结果：保留并标为部分完成
+  if (unavailable && !result) return "failed";
+  if (result) return errored || stopped || failedText || cancelledSummary || unavailable ? "partial" : "completed";
   if (cancelledSummary) return "cancelled";
   if (!exploreSeen && !stopped && !failedText) return "none";
   if (stopped) return "cancelled";

@@ -109,7 +109,9 @@ export async function handleResearchShareManage(
     return true;
   }
   const report = findSessionReport(owned.messages ?? [], reportId);
-  const current = getResearchShare(user.id, sessionId, reportId);
+  // 停用前留下、快照删除失败的记录已经失效：管理端也按"未分享"显示，重新创建时直接覆盖
+  const stored = getResearchShare(user.id, sessionId, reportId);
+  const current = stored && liveRecord(stored, user.id) ? stored : null;
 
   if (method === "GET") {
     const preview = new URL(url, "http://localhost").searchParams.get("preview") === "1";
@@ -133,6 +135,11 @@ export async function handleResearchShareManage(
       return true;
     }
     const body = await readJson(req);
+    // 请求体可能晚于一次停用到达：入口鉴权通过不代表现在仍可分享
+    if (disabledOwner(user.id)) {
+      send(res, 403, { error: "账号已停用，无法分享", code: "account_disabled" }, NO_STORE_HEADERS);
+      return true;
+    }
     // 客户端只提交条件版本：报告内容版本必须与服务端重新读取的持久化结果一致
     const clientReportVersion = typeof body.report_version === "string" ? body.report_version : null;
     if (clientReportVersion !== reportVersion(report.summary)) {
@@ -158,6 +165,7 @@ export async function handleResearchShareManage(
       return true;
     }
     try {
+      const ownerNow = getUser(user.id);
       const result = await createResearchShare({
         ownerId: user.id,
         sessionId,
@@ -165,7 +173,18 @@ export async function handleResearchShareManage(
         reportVersion: clientReportVersion!,
         snapshot,
         expectedShareId,
+        ownerEpoch: ownerNow?.shares_epoch ?? null,
       });
+      // 写入后复核：停用若恰好落在复核与写入之间，这条链接已经失效，不能当作创建成功返回凭据
+      if (!liveShare(result.token)) {
+        void revokeResearchShare(user.id, sessionId, reportId, result.record.id, result.record.owner_epoch ?? null).catch(() => {});
+        if (disabledOwner(user.id)) {
+          send(res, 403, { error: "账号已停用，无法分享", code: "account_disabled" }, NO_STORE_HEADERS);
+        } else {
+          send(res, 503, { error: "分享存储不可用，请稍后再试", code: "share_store_unavailable" }, NO_STORE_HEADERS);
+        }
+        return true;
+      }
       // 原始凭据只随本响应返回一次
       send(res, 200, {
         shared: true,
@@ -191,7 +210,7 @@ export async function handleResearchShareManage(
     const body = await readJson(req);
     const expectedShareId = typeof body.expected_share_id === "string" && body.expected_share_id ? body.expected_share_id : null;
     try {
-      const result = await revokeResearchShare(user.id, sessionId, reportId, expectedShareId);
+      const result = await revokeResearchShare(user.id, sessionId, reportId, expectedShareId, getUser(user.id)?.shares_epoch ?? null);
       send(res, 200, { shared: false, revoked: result }, NO_STORE_HEADERS);
       return true;
     } catch (err) {
@@ -223,12 +242,24 @@ export function bearerToken(req: IncomingMessage): string | null {
  * 当前凭据对应的生效链接与所有者状态（同步、无 await）。
  * 公开读取在发送前必须用同一函数再确认一次：期间可能有撤销 / 换链 / 停用 / 删除提交。
  */
+/** 记录是否仍在所有者的当前失效边界内且所有者未停用（同步、无 await） */
+function liveRecord(record: NonNullable<ReturnType<typeof findResearchShareByToken>>, ownerId: string) {
+  const owner = getUser(ownerId);
+  if (!owner || owner.disabled || !owner.session_ids.includes(record.session_id)) return false;
+  // 失效边界：停用会改写所有者的 shares_epoch；记录创建时快照的值与当前不一致，说明链接早于最近一次停用
+  return (record.owner_epoch ?? null) === (owner.shares_epoch ?? null);
+}
+
 function liveShare(token: string | null) {
   const record = token ? findResearchShareByToken(token) : null;
   if (!record) return null;
-  const owner = getUser(record.owner_id);
-  if (!owner || owner.disabled || !owner.session_ids.includes(record.session_id)) return null;
-  return record;
+  return liveRecord(record, record.owner_id) ? record : null;
+}
+
+/** 请求体读完后重新读取所有者：入口鉴权时的身份可能已过时（期间被停用） */
+function disabledOwner(userId: string): boolean {
+  const owner = getUser(userId);
+  return !owner || owner.disabled;
 }
 
 /**

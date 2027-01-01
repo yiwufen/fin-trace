@@ -61,6 +61,18 @@ export function matchesTurn(data: ChatDelivery, status: { running: boolean; turn
   return status.running && !!data.turnId && data.turnId === status.turn_id;
 }
 
+/**
+ * 本轮提问之后是否已有回复落盘。提问按 turn_id（或 request_id）定位，回复到下一轮（不同 turn_id）为止，
+ * 回复带不带 turn_id 都算。只看本轮切片：前缀里可能只有上一轮的问答，不能据此判定本轮已回复。
+ */
+export function turnReplied(messages: ChatMessage[], turn?: string, requestId?: string): boolean {
+  if (!turn) return false;
+  const start = messages.findIndex((message) => message.turn_id === turn || (!!requestId && message.request_id === requestId));
+  if (start < 0) return false;
+  const end = messages.findIndex((message, index) => index > start && !!message.turn_id && message.turn_id !== turn);
+  return (end < 0 ? messages.length : end) - start > 1;
+}
+
 // 另一标签的历史不能证明当前 POST 已结束。只等原请求，不重发；
 // 接单后重新读取状态，避免用接单前的快照收尾。
 export async function recoverTurn(
@@ -96,9 +108,9 @@ export async function recoverTurn(
       const original = data.requestId && snapshot.find((m) => m.request_id === data.requestId)?.turn_id;
       const messages = historyThroughTurn(snapshot, original || turn);
       if (!current()) return;
-      // 只有提问而没有任何回复时，接单可能刚好发生在两次查询之间。
-      // 切片以提问开头、到下一轮为止：切片里提问之后还有消息，就是本轮回复已落盘（回复带不带 turn_id 都成立）。
-      if (messages && messages.length > 1) {
+      // 提问尚未接单，或接单刚好发生在两次查询之间：只有本轮提问之后确有回复才算已落盘，
+      // 前缀里只有上一轮问答时不能收尾，要复查状态并在运行中时重连
+      if (messages && turnReplied(messages, original || turn, data.requestId)) {
         data.messages = messages;
         finish();
         return;

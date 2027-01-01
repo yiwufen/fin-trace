@@ -365,6 +365,77 @@ test("并发撤销：DELETE 已返回 200 后，先启动且尚未响应的公�
   assert.equal((await api(shareUrl(sessions.a1), "DELETE", { expected_share_id: fresh.share.id }, { Cookie: users.alice.cookie })).status, 200);
 });
 
+test("创建与停用交错：入口鉴权通过后、请求体到达前账号被停用，POST 必须 403 且不留下任何链接（复核 P1）", async () => {
+  const status = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  assert.equal(status.shared, false, "前置：a1 当前未分享");
+  // POST 请求体延迟投递：处理器已完成入口鉴权与归属检查，停在 readJson 等待
+  const post = makeReq(shareUrl(sessions.a1), "POST", undefined, { Cookie: users.alice.cookie }, false);
+  const { res, captured } = makeRes();
+  const creating = handleApi(post, res).then(() => captured);
+  const deadline = Date.now() + 5000;
+  while (post.listenerCount("end") === 0) {
+    if (Date.now() > deadline) throw new Error("POST 未进入请求体读取");
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal((await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: true })).status, 200, "请求体到达前停用已生效");
+  post.push(Buffer.from(JSON.stringify({ expected_share_id: null, report_version: status.report.version })));
+  post.push(null);
+  const result = await creating;
+  assert.equal(result.status, 403, "用过期身份创建分享被拒绝");
+  assert.equal(json(result).code, "account_disabled");
+  assert.equal(json(result).token, undefined, "不返回凭据");
+  const onDisk = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { owner_id: string }[] };
+  assert.equal(onDisk.shares.filter((s) => s.owner_id === users.alice.id).length, 0, "停用后到达的创建请求不落盘");
+  assert.equal((await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: false })).status, 200);
+  const after = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  assert.equal(after.shared, false, "重新启用后也没有链接");
+});
+
+test("快照存储暂不可读时停用：删除失败不能让旧链接在重新启用后复活，失效记录按未分享处理（复核 P1）", async () => {
+  const status = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  const created = json(await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status.report.version }, { Cookie: users.alice.cookie }));
+  const token: string = created.token;
+  const shareId: string = created.share.id;
+  assert.equal((await publicRead(token)).status, 200, "前置：链接有效");
+
+  // 快照文件暂不可读：同步 readFileSync 对该路径抛错（存储按损坏处理，停用时的删除静默失败）
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalReadFileSync = fs.readFileSync;
+  const sharesPath = join("data", "research-shares.json");
+  let unreadable = true;
+  fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+    if (unreadable && String(args[0]).endsWith(sharesPath)) throw new Error("EACCES: 模拟快照文件暂不可读");
+    return (originalReadFileSync as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fs.readFileSync;
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: true })).status, 200, "停用不受快照存储异常影响");
+    assert.equal((await publicRead(token)).status, 404, "停用期间 404");
+    assert.equal((await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: false })).status, 200, "管理端重新启用");
+  } finally {
+    unreadable = false;
+    fs.readFileSync = originalReadFileSync;
+    syncBuiltinESMExports();
+  }
+  const onDisk = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { id: string; owner_epoch?: string | null }[] };
+  const stale = onDisk.shares.find((s) => s.id === shareId);
+  assert.ok(stale, "前置：删除确实失败，停用前的记录还在磁盘上");
+  assert.notEqual(stale?.owner_epoch, userStore.getUser(users.alice.id)?.shares_epoch, "记录的失效边界早于最近一次停用");
+  assert.equal((await publicRead(token)).status, 404, "文件恢复、账号重新启用后，停用前的链接仍失效");
+  const after = json(await api(shareUrl(sessions.a1), "GET", undefined, { Cookie: users.alice.cookie }));
+  assert.equal(after.shared, false, "失效记录按未分享显示");
+  const renewed = await api(shareUrl(sessions.a1), "POST", { expected_share_id: null, report_version: status.report.version }, { Cookie: users.alice.cookie });
+  assert.equal(renewed.status, 200, "失效记录不阻碍重新创建（不报冲突）");
+  const fresh = json(renewed);
+  assert.notEqual(fresh.token, token);
+  assert.equal((await publicRead(fresh.token)).status, 200, "新链接可读");
+  assert.equal((await publicRead(token)).status, 404, "旧链接仍失效");
+  const replaced = JSON.parse(readFileSync(join(tmp, "data", "research-shares.json"), "utf-8")) as { shares: { id: string }[] };
+  assert.equal(replaced.shares.filter((s) => s.id === shareId).length, 0, "重新创建覆盖了失效记录");
+  // 收尾：撤销，不影响后续场景
+  assert.equal((await api(shareUrl(sessions.a1), "DELETE", { expected_share_id: fresh.share.id }, { Cookie: users.alice.cookie })).status, 200);
+});
+
 test("坏报告不能分享：预览标记不可分享并给出原因，创建返回 409 而不是写入一条读取 404 的链接（阶段 2 审查 P2）", async () => {
   const broken = await userStore.createUserSession(users.alice.id, "证据引用损坏的会话");
   const parsed = JSON.parse(reportContent) as { findings: unknown[] };
