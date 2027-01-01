@@ -36,7 +36,8 @@ import {
   getSession,
   listSessions,
   updateSession,
-  deleteSession,
+  deleteSessionStrict,
+  SessionFileError,
   archiveSession,
   restoreSession,
   listArchivedSessions,
@@ -458,8 +459,17 @@ export async function handleApiRequest(
         return true;
       }
       if (req.method === "DELETE") {
-        // 删除前先取消正在运行的任务
-        await deleteSession(match.sessionId);
+        // 删除前先取消正在运行的任务；区分"文件删不掉"（503，文件保留可重试）与已删除 / 已不存在（204）
+        try {
+          await deleteSessionStrict(match.sessionId);
+        } catch (err) {
+          if (err instanceof SessionFileError) {
+            log.warn({ err: err.message, sessionId: match.sessionId }, "会话文件暂无法删除");
+            sendJSON(res, 503, { error: "会话文件暂无法删除，请稍后重试", code: "session_file_unavailable" });
+            return true;
+          }
+          throw err;
+        }
         res.writeHead(204, CORS_HEADERS);
         res.end();
         return true;

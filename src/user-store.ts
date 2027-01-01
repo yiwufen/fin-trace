@@ -13,7 +13,7 @@ import { randomUUID, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  createSession, getSession, deleteSession, deleteSessionStrict, appendChatMessages, updateSession,
+  createSession, getSession, deleteSession, deleteSessionIfOwned, appendChatMessages, updateSession,
   archiveSession, restoreSession,
 } from "./session-store.js";
 import type { Session } from "./session-store.js";
@@ -414,10 +414,11 @@ async function cleanShares(sessionId: string): Promise<void> {
  * 删除用户指定会话。
  * 用户至少保留 1 个会话（首个不可删，与 ShareView 行为一致）。
  *
- * 归属校验分两种情况（阶段 0B：账号表 session_ids 与会话文件 owner_id 一致，兼容无 owner_id 的旧文件）：
+ * 归属校验分三种情况（阶段 0B：账号表 session_ids 与会话文件 owner_id 一致，兼容无 owner_id 的旧文件）：
  *   - 会话文件存在：owner_id 明确标记为他人 → 拒绝并保留文件与索引（即使账号索引不一致也不能删别人的文件）
- *   - 会话文件已不存在：只差账号表提交（上次删除在提交前遇到存储故障）→ 允许幂等补提交
- * 文件删除失败（权限 / I/O）抛 SessionFileError：不改账号索引，稍后可重试。
+ *   - 会话文件读取 / 解析失败（所有者无法可靠核对）→ 抛 SessionFileError（HTTP 503），文件、索引与分享快照都保留
+ *   - 会话文件确实不存在（ENOENT）：只差账号表提交（上次删除在提交前遇到存储故障）→ 允许幂等补提交
+ * 文件删除失败（权限 / I/O）同样抛 SessionFileError：不改账号索引，稍后可重试。
  */
 export async function deleteUserSession(userId: string, sessionId: string): Promise<boolean> {
   // 前置检查用严格读取：账号表故障要作为存储故障（503）暴露，而不是"会话不存在"
@@ -428,14 +429,12 @@ export async function deleteUserSession(userId: string, sessionId: string): Prom
   // 首个会话（默认会话）不可删除
   if (idx === 0) return false;
 
-  // 文件存在时必须与本人一致：索引不一致也不能删到明确标记为他人所有的文件
-  const existing = await getSession(sessionId);
-  if (existing && !ownsSession(u, existing)) {
-    log.warn({ userId, sessionId, ownerId: existing.owner_id }, "会话文件归属与账号索引不一致，拒绝删除");
+  // 严格读取 → 归属校验 → 删除，在同一会话串行操作内完成；只有明确 ENOENT 才走补提交
+  const outcome = await deleteSessionIfOwned(sessionId, (session) => ownsSession(u, session));
+  if (outcome === "refused") {
+    log.warn({ userId, sessionId }, "会话文件归属与账号索引不一致，拒绝删除");
     return false;
   }
-
-  await deleteSessionStrict(sessionId);
   await cleanShares(sessionId);
   // 文件 I/O 之后再从最新的账号表同步移除，不写回等待期间读到的旧表。
   // 若此处遇到存储故障则抛 UserStoreError（HTTP 503）：文件已删，重试删除会幂等地补上账号表的移除
@@ -463,11 +462,16 @@ export async function deleteUser(userId: string): Promise<{ deleted: boolean; se
 
   let cleaned = 0;
   for (const sid of u.session_ids) {
+    // 级联删除同样区分缺失与故障：明确属于他人的文件、读不到 / 解析不了 / 删不掉的文件都跳过并保留，不记入已清理
     try {
-      const ok = await deleteSession(sid);
-      if (ok) cleaned++;
+      const outcome = await deleteSessionIfOwned(sid, (session) => session.owner_id === undefined || session.owner_id === userId);
+      if (outcome === "refused") {
+        log.warn({ sessionId: sid }, "会话文件归属与账号索引不一致，级联删除跳过");
+      } else {
+        cleaned++;
+      }
     } catch (err) {
-      log.warn({ err, sessionId: sid }, "级联删除会话失败");
+      log.warn({ err, sessionId: sid }, "级联删除会话失败，文件保留");
     }
   }
   try {

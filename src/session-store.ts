@@ -209,7 +209,7 @@ export async function deleteSession(id: string): Promise<boolean> {
   });
 }
 
-/** 会话文件删除失败（权限 / I/O 等非"文件不存在"的错误）：调用方应保留账号索引并允许重试 */
+/** 会话文件读取 / 解析 / 删除失败（权限、I/O 等）：调用方应保留文件与账号索引并允许重试 */
 export class SessionFileError extends Error {
   constructor(message: string, readonly cause: unknown) {
     super(message);
@@ -217,9 +217,13 @@ export class SessionFileError extends Error {
   }
 }
 
+function isENOENT(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
 /**
- * 严格删除会话文件：只有文件本就不存在才返回 false（用于补上一次未完成的账号表提交）；
- * 其他 unlink 失败抛 SessionFileError，不能当成"已删除"去移除账号索引，否则文件残留且无法重试。
+ * 严格删除会话文件（admin 等无需核对归属的入口）：只有文件本就不存在才返回 false；
+ * 其他 unlink 失败抛 SessionFileError，不能当成"已删除"。
  */
 export async function deleteSessionStrict(id: string): Promise<boolean> {
   cancelSession(id);
@@ -228,9 +232,44 @@ export async function deleteSessionStrict(id: string): Promise<boolean> {
       await unlink(sessionPath(id));
       return true;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+      if (isENOENT(err)) return false;
       throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
     }
+  });
+}
+
+export type OwnedDeleteOutcome = "removed" | "missing" | "refused";
+
+/**
+ * 在会话的串行队列里一次完成：严格读取 → 归属校验 → 删除文件。
+ *   - "missing"：只有读取明确返回 ENOENT 才算文件不存在，调用方可据此补交账号索引（上次删除在提交前被打断）
+ *   - "refused"：文件存在但不归调用方所有（owner_id 明确为他人），文件保留
+ *   - 读取失败、解析失败（所有者无法可靠核对）或 unlink 失败：抛 SessionFileError，文件与索引都保留
+ * 读取与删除在同一串行操作内完成，中间不会被同会话的其他写入改动。
+ */
+export async function deleteSessionIfOwned(id: string, owns: (session: Session) => boolean): Promise<OwnedDeleteOutcome> {
+  cancelSession(id);
+  return ordered(id, async () => {
+    let session: Session;
+    try {
+      const raw = await readFile(sessionPath(id), "utf-8");
+      session = JSON.parse(raw) as Session;
+    } catch (err) {
+      if (isENOENT(err)) return "missing";
+      const step = err instanceof SyntaxError ? "解析" : "读取";
+      throw new SessionFileError(`会话文件${step}失败：${(err as Error).message}`, err);
+    }
+    if (!session || typeof session !== "object") {
+      throw new SessionFileError("会话文件解析失败：内容不是会话对象", null);
+    }
+    if (!owns(session)) return "refused";
+    try {
+      await unlink(sessionPath(id));
+    } catch (err) {
+      if (isENOENT(err)) return "missing";
+      throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
+    }
+    return "removed";
   });
 }
 

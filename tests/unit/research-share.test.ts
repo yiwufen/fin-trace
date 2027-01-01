@@ -916,6 +916,151 @@ test("会话删除与账号表写入故障防御：归属不一致拒绝删除�
   assert.deepEqual(tmpLeftovers(), []);
 });
 
+test("删除校验区分缺失与故障：会话文件读不到 / 解析不了时安全拒绝并保留文件、索引与分享；只有确认不存在才补提交；admin 删除与级联删除同样区分（复核 P1）", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const originalReadFile = fsp.readFile;
+  const originalUnlink = fsp.unlink;
+  const usersPath = join(tmp, "data", "users.json");
+  const readUsers = () => JSON.parse(readFileSync(usersPath, "utf-8")) as { users: { id: string; session_ids: string[] }[] };
+  const writeUsers = (data: ReturnType<typeof readUsers>) => writeFileSync(usersPath, JSON.stringify(data, null, 2));
+  const sessionFile = (id: string) => join(tmp, "data", "sessions", `${id}.json`);
+  // 同一进程里对 readFile 只打一次补丁（用可变的 unreadable 控制故障目标），结束时在 finally 恢复
+  let unreadable: string | null = null;
+  fsp.readFile = (async (...args: Parameters<typeof fsp.readFile>) => {
+    if (unreadable && String(args[0]) === unreadable) throw Object.assign(new Error("EACCES: 模拟会话文件暂不可读"), { code: "EACCES" });
+    return (originalReadFile as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fsp.readFile;
+  syncBuiltinESMExports();
+  const restoreRead = () => { fsp.readFile = originalReadFile; syncBuiltinESMExports(); };
+  try {
+
+  // ── 归属不一致 + 文件暂不可读：不能把"读不到"当成"不存在"去跳过归属校验 ──
+  const foreign = await userStore.createUserSession(users.bob.id, "bob 的会话（被错误登记到 alice）");
+  assert.ok(foreign);
+  const ledger = readUsers();
+  ledger.users.find((u) => u.id === users.alice.id)!.session_ids.push(foreign.id);
+  writeUsers(ledger);
+  const aliceIndexBefore = readUsers().users.find((u) => u.id === users.alice.id)!.session_ids;
+  unreadable = sessionFile(foreign.id);
+  let refusedUnreadable;
+  try {
+    refusedUnreadable = await api(`/api/account/sessions/${foreign.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  } finally {
+    unreadable = null;
+  }
+  assert.equal(refusedUnreadable.status, 503, "文件读不到时拒绝删除（可处理的存储错误），而不是 200");
+  assert.equal(json(refusedUnreadable).code, "session_file_unavailable");
+  assert.equal(existsSync(sessionFile(foreign.id)), true, "他人所有的会话文件未被删除");
+  assert.deepEqual(readUsers().users.find((u) => u.id === users.alice.id)!.session_ids, aliceIndexBefore, "账号索引未改动");
+  assert.equal((await api(`/api/account/sessions/${foreign.id}`, "GET", undefined, { Cookie: users.bob.cookie })).status, 200, "故障移除后真正的主人仍可访问");
+  // 收尾：纠正索引，由真正的主人删除
+  const fixed = readUsers();
+  const alice = fixed.users.find((u) => u.id === users.alice.id)!;
+  alice.session_ids = alice.session_ids.filter((sid) => sid !== foreign.id);
+  writeUsers(fixed);
+  assert.equal((await api(`/api/account/sessions/${foreign.id}`, "DELETE", undefined, { Cookie: users.bob.cookie })).status, 200);
+
+  // ── 本人会话文件暂不可读 / 解析失败：同样安全拒绝，文件、索引与分享都保留；恢复后可删 ──
+  const own = await userStore.createUserSession(users.alice.id, "本人但暂不可读的会话");
+  assert.ok(own);
+  await sessionStore.appendChatMessages(own.id, reportMessages("toolu_unreadable"));
+  const ownShare = shareUrl({ id: own.id, toolId: "toolu_unreadable" });
+  const ownStatus = json(await api(ownShare, "GET", undefined, { Cookie: users.alice.cookie }));
+  const ownToken = json(await api(ownShare, "POST", { expected_share_id: null, report_version: ownStatus.report.version }, { Cookie: users.alice.cookie })).token as string;
+  assert.equal((await publicRead(ownToken)).status, 200, "前置：分享有效");
+  unreadable = sessionFile(own.id);
+  let refusedOwn;
+  try {
+    refusedOwn = await api(`/api/account/sessions/${own.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  } finally {
+    unreadable = null;
+  }
+  assert.equal(refusedOwn.status, 503, "本人会话文件读不到时也拒绝删除");
+  assert.equal(json(refusedOwn).code, "session_file_unavailable");
+  assert.equal(existsSync(sessionFile(own.id)), true, "文件保留");
+  assert.ok(userStore.getUser(users.alice.id)!.session_ids.includes(own.id), "索引保留");
+  assert.equal((await publicRead(ownToken)).status, 200, "分享数据保留");
+  // 解析失败：所有者无法可靠核对
+  const ownBytes = readFileSync(sessionFile(own.id), "utf-8");
+  writeFileSync(sessionFile(own.id), "{");
+  let refusedCorrupt;
+  try {
+    refusedCorrupt = await api(`/api/account/sessions/${own.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  } finally {
+    writeFileSync(sessionFile(own.id), ownBytes);
+  }
+  assert.equal(refusedCorrupt.status, 503, "会话文件解析失败时拒绝删除");
+  assert.equal(json(refusedCorrupt).code, "session_file_unavailable");
+  assert.ok(userStore.getUser(users.alice.id)!.session_ids.includes(own.id), "解析失败时索引保留");
+  const deletedOwn = await api(`/api/account/sessions/${own.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  assert.equal(deletedOwn.status, 200, "恢复后删除成功");
+  assert.equal((await publicRead(ownToken)).status, 404);
+
+  // ── 文件确实不存在（ENOENT）：仍允许幂等补提交 ──
+  const vanished = await userStore.createUserSession(users.alice.id, "文件已不在的会话");
+  assert.ok(vanished);
+  rmSync(sessionFile(vanished.id), { force: true });
+  const compensated = await api(`/api/account/sessions/${vanished.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  assert.equal(compensated.status, 200, "确认文件不存在时补交索引移除");
+  assert.equal(userStore.getUser(users.alice.id)!.session_ids.includes(vanished.id), false);
+
+  // ── admin DELETE /api/sessions/:id：删不掉 → 503 并保留文件；删掉 → 204；不存在 → 404 ──
+  const adminTarget = await userStore.createUserSession(users.alice.id, "admin 删除目标");
+  assert.ok(adminTarget);
+  let denyAdminUnlink = true;
+  fsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
+    if (denyAdminUnlink && String(args[0]) === sessionFile(adminTarget.id)) throw Object.assign(new Error("EACCES: 模拟删不掉"), { code: "EACCES" });
+    return (originalUnlink as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fsp.unlink;
+  syncBuiltinESMExports();
+  let adminRefused;
+  try {
+    adminRefused = await api(`/api/sessions/${adminTarget.id}`, "DELETE");
+  } finally {
+    denyAdminUnlink = false;
+    fsp.unlink = originalUnlink;
+    syncBuiltinESMExports();
+  }
+  assert.equal(adminRefused.status, 503, "admin 删除在文件删不掉时返回明确错误，而不是 204");
+  assert.equal(json(adminRefused).code, "session_file_unavailable");
+  assert.equal(existsSync(sessionFile(adminTarget.id)), true, "文件保留");
+  assert.equal((await api(`/api/sessions/${adminTarget.id}`, "DELETE")).status, 204, "故障移除后 admin 删除成功");
+  assert.equal((await api(`/api/sessions/${adminTarget.id}`, "DELETE")).status, 404, "已不存在的会话 admin 删除返回 404");
+  // admin 删除只删文件不改编者索引：本人再删走补提交
+  assert.equal((await api(`/api/account/sessions/${adminTarget.id}`, "DELETE", undefined, { Cookie: users.alice.cookie })).status, 200);
+
+  // ── 级联删除（删除账号）：明确属于他人的、读不到的文件跳过并保留，只清理确认属于本人的 ──
+  const temp = userStore.createUser({ email: "cascade@example.com", password_hash: "x:y", usage_limit: 5 });
+  const tempCookie = `${auth.USER_COOKIE_NAME}=${auth.createSessionToken(temp.id)}`;
+  const tempFirst = await userStore.createUserSession(temp.id, "临时账号首会话");
+  const tempOwn = await userStore.createUserSession(temp.id, "临时账号自己的会话");
+  const tempForeign = await userStore.createUserSession(users.bob.id, "bob 的会话（登记到临时账号）");
+  assert.ok(tempFirst && tempOwn && tempForeign);
+  const cascadeLedger = readUsers();
+  cascadeLedger.users.find((u) => u.id === temp.id)!.session_ids.push(tempForeign.id);
+  writeUsers(cascadeLedger);
+  unreadable = sessionFile(tempFirst.id);
+  let cascade;
+  try {
+    cascade = await api(`/api/admin/users/${temp.id}`, "DELETE");
+  } finally {
+    unreadable = null;
+  }
+  assert.equal(cascade.status, 200, "级联删除完成");
+  assert.equal(json(cascade).sessions_cleaned, 1, "只把确认属于本人且删掉的文件记为已清理");
+  assert.equal(userStore.getUser(temp.id), null, "账号已删除");
+  assert.equal(existsSync(sessionFile(tempOwn.id)), false, "本人的会话文件已删除");
+  assert.equal(existsSync(sessionFile(tempFirst.id)), true, "读不到的文件保留");
+  assert.equal(existsSync(sessionFile(tempForeign.id)), true, "属于他人的文件保留");
+  assert.equal((await api(`/api/account/sessions/${tempForeign.id}`, "GET", undefined, { Cookie: users.bob.cookie })).status, 200, "他人仍可访问");
+  assert.equal((await api(`/api/account/sessions/${tempForeign.id}`, "DELETE", undefined, { Cookie: users.bob.cookie })).status, 200);
+  assert.equal(tempCookie.length > 0, true);
+  rmSync(sessionFile(tempFirst.id), { force: true });
+  } finally {
+    restoreRead();
+  }
+});
+
 test("坏报告不能分享：预览标记不可分享并给出原因，创建返回 409 而不是写入一条读取 404 的链接（阶段 2 审查 P2）", async () => {
   const broken = await userStore.createUserSession(users.alice.id, "证据引用损坏的会话");
   const parsed = JSON.parse(reportContent) as { findings: unknown[] };

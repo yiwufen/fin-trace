@@ -24,6 +24,7 @@ writeFileSync(join(root, "config.json"), JSON.stringify({
 }));
 // 预载钩子：按标记文件注入文件系统故障（与审查探针同一手法），不依赖操作系统权限语义
 //   deny-session-unlink（内容为会话 id）→ 该会话文件 unlink 抛 EACCES
+//   deny-session-read （内容为会话 id）→ 该会话文件 readFile 抛 EACCES
 //   deny-users-rename                 → users.json 的原子替换 rename 抛 EIO
 const preload = join(root, "storage-faults.mjs");
 writeFileSync(preload, [
@@ -36,6 +37,12 @@ writeFileSync(preload, [
   "  const denied = marker('deny-session-unlink');",
   "  if (denied && String(path).endsWith(denied + '.json')) throw Object.assign(new Error('synthetic unlink denied'), { code: 'EACCES' });",
   "  return originalUnlink(path, ...args);",
+  "};",
+  "const originalReadFile = fsAsync.readFile;",
+  "fsAsync.readFile = async (path, ...args) => {",
+  "  const denied = marker('deny-session-read');",
+  "  if (denied && String(path).endsWith(denied + '.json')) throw Object.assign(new Error('synthetic read denied'), { code: 'EACCES' });",
+  "  return originalReadFile(path, ...args);",
   "};",
   "const originalRename = fsSync.renameSync;",
   "fsSync.renameSync = (from, to, ...args) => {",
@@ -130,6 +137,8 @@ test("账号存储故障：生产入口返回结构化 503、服务存活、旧�
   assert.equal(otherRegistered.status, 201, "前置：第二个账号注册成功");
   const otherCookie = (otherRegistered.headers.getSetCookie()[0] ?? "").split(";")[0];
   const otherId = String((otherRegistered.data.user as { id: string }).id);
+  const otherFirst = await call("/api/account/sessions", { method: "POST", body: { title: "B 的首会话" }, cookie: otherCookie });
+  assert.equal(otherFirst.status, 201, "前置：B 的首会话（不可删）");
   const otherCreated = await call("/api/account/sessions", { method: "POST", body: { title: "B 的会话" }, cookie: otherCookie });
   const otherSessionId = String((otherCreated.data as { id: string }).id);
   const otherSessionFile = join(root, "data", "sessions", `${otherSessionId}.json`);
@@ -141,6 +150,26 @@ test("账号存储故障：生产入口返回结构化 503、服务存活、旧�
   assert.equal(existsSync(otherSessionFile), true, "他人的会话文件仍在");
   assert.ok(JSON.parse(readFileSync(usersPath, "utf-8")).users.find((u: { id: string }) => u.id === userId).session_ids.includes(otherSessionId), "拒绝时索引未改动");
   assert.equal((await call(`/api/account/sessions/${otherSessionId}`, { cookie: otherCookie })).status, 200, "文件真正的主人仍可访问");
+  // 同一夹具 + 文件暂不可读（readFile EACCES）：不能把"读不到"当成"不存在"跳过归属校验
+  writeFileSync(join(root, "deny-session-read"), otherSessionId);
+  let refusedUnreadable;
+  try {
+    refusedUnreadable = await call(`/api/account/sessions/${otherSessionId}`, { method: "DELETE", cookie });
+  } finally {
+    rmSync(join(root, "deny-session-read"), { force: true });
+  }
+  assert.equal(refusedUnreadable.status, 503, "文件读不到时拒绝删除（可处理的存储错误），而不是 200");
+  assert.equal(refusedUnreadable.data.code, "session_file_unavailable");
+  assert.equal(existsSync(otherSessionFile), true, "他人的会话文件未被删除");
+  assert.ok(JSON.parse(readFileSync(usersPath, "utf-8")).users.find((u: { id: string }) => u.id === userId).session_ids.includes(otherSessionId), "账号索引未改动");
+  assert.equal((await call(`/api/account/sessions/${otherSessionId}`, { cookie: otherCookie })).status, 200, "故障移除后真正的主人仍可访问");
+  assert.equal((await fetch(`${base}/api/health`)).status, 200, "故障期间健康检查 200");
+  assert.equal(child?.exitCode, null, "服务进程仍在运行");
+  // 收尾：纠正索引（由 A 的索引里移除 B 的会话），B 自行删除
+  const corrected = JSON.parse(readFileSync(usersPath, "utf-8")) as { users: { id: string; session_ids: string[] }[] };
+  corrected.users.find((u) => u.id === userId)!.session_ids = corrected.users.find((u) => u.id === userId)!.session_ids.filter((sid) => sid !== otherSessionId);
+  writeFileSync(usersPath, JSON.stringify(corrected, null, 2));
+  assert.equal((await call(`/api/account/sessions/${otherSessionId}`, { method: "DELETE", cookie: otherCookie })).status, 200, "收尾：B 删除自己的会话");
 
   {
     // ── 会话文件删不掉（unlink EACCES，由预载钩子按标记文件注入）：明确错误、索引保留、可重试 ──
