@@ -48,4 +48,4 @@ npm run test:kg-provider -- ../news 3b28727be13d37376beb5de4a8395aa70ae0901f
 
 默认使用 News checkout 的 `.venv/bin/python`。验证旧提交时，可以在独立的临时 checkout 上运行，并用 `NEWS_PYTHON` 指向一套已验证兼容的本地虚拟环境。
 
-FinTrace 的 `IntelligenceSyncClient.getEntityEvents()` 通过标准输入输出把请求交给 News 现有的 `_build_mounted_app` 和 `httpx.ASGITransport`。夹具使用临时合成 SQLite 和假图连接。首请求用 `limit=2`，用返回的 `next_cursor` 读完第二页，检查 KU 顺序、终页 `sync_cursor` 以及非法游标的 `400 INVALID_CURSOR`。响应先按原始载荷断言，避免客户端默认值掩盖字段缺失。附加 `--omit-sync-cursor` 会移除第二页的关键字段，命令应失败。该验证只运行本地 provider 和 consumer，生产服务的状态另行验证。
+FinTrace 的 `IntelligenceSyncClient.getEntityEvents()` 通过标准输入输出把请求交给 News 现有的 `_build_mounted_app` 和 `httpx.ASGITransport`。夹具使用临时合成 SQLite 和假图连接。首请求用 `limit=2`，用返回的 `next_cursor` 读完第二页，再用终页 `sync_cursor` 请求增量，确认返回空页并保留游标。额外用非法游标验证 `400 INVALID_CURSOR`。响应先按原始载荷断言，避免客户端默认值掩盖字段缺失。附加 `--omit-sync-cursor`、`--bad-sync-cursor` 或 `--stale-sync-cursor` 可分别验证终页游标缺失、非法或指向旧记录时命令失败。该验证只运行本地 provider 和 consumer，生产服务的状态另行验证。

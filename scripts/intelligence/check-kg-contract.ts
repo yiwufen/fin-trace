@@ -52,13 +52,45 @@ function property(value: JsonObject, key: string): Json | undefined {
 }
 
 function parse(bytes: Buffer, label: string): JsonObject {
+  let text: string;
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (object(value)) return value;
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    value = JSON.parse(text);
   } catch {
-    // 文档必须是有效 UTF-8 JSON 对象。
+    throw new CheckError("INVALID", `${label}: expected a UTF-8 JSON object`);
   }
-  throw new CheckError("INVALID", `${label}: expected a UTF-8 JSON object`);
+  if (!object(value)) throw new CheckError("INVALID", `${label}: expected a UTF-8 JSON object`);
+  rejectDuplicateKeys(text, label);
+  return value;
+}
+
+// JSON.parse 已验证语法。这里只识别容器与字符串，补查对象内解码后的键。
+function rejectDuplicateKeys(text: string, label: string) {
+  const containers: (Set<string> | null)[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const token = text[index];
+    if (token === "{") containers.push(new Set());
+    if (token === "[") containers.push(null);
+    if (token === "}" || token === "]") containers.pop();
+    if (token !== '"') continue;
+
+    const start = index;
+    index += 1;
+    while (text[index] !== '"') {
+      index += text[index] === "\\" ? 2 : 1;
+    }
+    let next = index + 1;
+    while (" \t\r\n".includes(text[next])) next += 1;
+    if (text[next] !== ":") continue;
+
+    const keys = containers.at(-1)!;
+    const key: string = JSON.parse(text.slice(start, index + 1));
+    if (keys.has(key)) {
+      throw new CheckError("INVALID", `${label}: duplicate JSON key ${JSON.stringify(key)} at offset ${start}`);
+    }
+    keys.add(key);
+  }
 }
 
 function version(value: JsonObject, file: File): string {
@@ -172,6 +204,8 @@ function openApiBreaking({ path, before, after }: Difference, baseline: JsonObje
   if (/^\/paths\/[^/]+(?:\/(get|put|post|delete|options|head|patch|trace))?$/.test(path)) return after === undefined;
   if (/\/(?:properties|responses)\/[^/]+$/.test(path) && after === undefined) return true;
   if (before !== undefined && /\/(?:type|\$ref)$/.test(path)) return true;
+  if (before === false && after === true
+    && /^(?:\/paths\/[^/]+(?:\/(?:get|put|post|delete|options|head|patch|trace))?\/parameters\/\d+|\/components\/parameters\/[^/]+)\/required$/.test(path)) return true;
   if (/\/enum\/\d+$/.test(path) && removedEnumMember(path, baseline, candidate)) return true;
   if (typeof before === "number" && typeof after === "number") {
     if (/\/(?:maximum|maxLength|maxItems|maxProperties)$/.test(path)) return after < before;
@@ -332,6 +366,13 @@ function readLocal(path: string): Buffer {
   }
 }
 
+export function formatReport(result: object): string {
+  // 保留 JSON 的解码结果，并避免日志触发 GitHub Actions 工作流命令。
+  return JSON.stringify(result, null, 2)
+    .replaceAll("##[", "\\u0023#[")
+    .replaceAll("::", "\\u003a\\u003a");
+}
+
 async function main() {
   const args = process.argv.slice(2);
   let result: Awaited<ReturnType<typeof check>> | { status: Status; error: string };
@@ -347,7 +388,7 @@ async function main() {
     const status = error instanceof CheckError ? error.status : "INVALID";
     result = { status, error: error instanceof Error ? error.message : String(error) };
   }
-  console.log(JSON.stringify(result, null, 2));
+  console.log(formatReport(result));
   if (process.env.GITHUB_STEP_SUMMARY) {
     const summary = "candidate" in result
       ? `${result.status} · News \`${result.candidate.sha}\` · ${result.changes.length} differences. See the step log for versions, digests and JSON Pointers.`

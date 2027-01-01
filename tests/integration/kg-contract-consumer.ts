@@ -8,10 +8,11 @@ import { fileURLToPath } from "node:url";
 import { IntelligenceSyncClient, SyncClientError } from "../../src/intelligence/kg/sync-client.js";
 
 const [checkoutArg, expectedSha, ...flags] = process.argv.slice(2);
-const omitField = flags[0] === "--omit-sync-cursor";
+const [fault] = flags;
 assert.ok(checkoutArg && /^[0-9a-f]{40}$/.test(expectedSha)
-  && (flags.length === 0 || (flags.length === 1 && omitField)),
-  "usage: npm run test:kg-provider -- <News checkout> <full News SHA> [--omit-sync-cursor]");
+  && (flags.length === 0 || (flags.length === 1
+    && ["--omit-sync-cursor", "--bad-sync-cursor", "--stale-sync-cursor"].includes(fault))),
+  "usage: npm run test:kg-provider -- <News checkout> <full News SHA> [--omit-sync-cursor|--bad-sync-cursor|--stale-sync-cursor]");
 
 const checkout = resolve(checkoutArg);
 function git(...args: string[]): string {
@@ -34,8 +35,9 @@ const child = spawn(python, ["-I", "-B", providerScript, checkout], {
   env: { PATH: process.env.PATH, TMPDIR: fixture, XDG_CACHE_HOME: fixture },
   stdio: ["pipe", "pipe", "inherit"],
 });
-const exit = once(child, "close");
-const startupError = once(child, "error");
+const exit = new Promise<number | NodeJS.Signals | null>((resolveExit) => {
+  child.once("close", (code, signal) => resolveExit(signal ?? code));
+});
 const lines = createInterface({ input: child.stdout });
 const replies = lines[Symbol.asyncIterator]();
 
@@ -68,12 +70,17 @@ const fetchFn: typeof fetch = async (input, init) => {
   const line = await replies.next();
   assert.ok(!line.done, "News provider exited before returning a response");
   const { status, body } = JSON.parse(line.value);
+  assert.equal(status, requests === 4 ? 400 : 200,
+    requests === 3 ? "terminal sync_cursor must return a successful incremental response" : "unexpected fixture HTTP status");
   if (status === 200) {
-    if (omitField && requests === 2) delete body.sync_cursor;
+    if (requests === 2) {
+      if (fault === "--omit-sync-cursor") delete body.sync_cursor;
+      if (fault === "--bad-sync-cursor") body.sync_cursor = "bad!!!";
+      if (fault === "--stale-sync-cursor") body.sync_cursor = url.searchParams.get("cursor");
+    }
     // 先检查原始响应，避免客户端的默认值掩盖缺字段。
     assertEventEnvelope(body);
   } else {
-    assert.equal(status, 400);
     assert.equal(body.code, "INVALID_CURSOR");
     assert.equal(body.retryable, false);
     assert.ok(typeof body.detail === "string" && body.detail.length);
@@ -108,8 +115,15 @@ async function exerciseClient() {
     assert.equal(second.count, 1);
     assert.equal(second.has_more, false);
     assert.equal(second.next_cursor, null);
-    assert.ok(second.sync_cursor && second.sync_cursor !== first.next_cursor);
+    assert.ok(second.sync_cursor);
     assert.deepEqual([...first.items, ...second.items].map((item) => item.ku_id), ["ku_1", "ku_2", "ku_3"]);
+
+    const resumed = await client.getEntityEvents("ent_catl", { limit: 2, cursor: second.sync_cursor });
+    assert.deepEqual(resumed.items, [], "terminal sync_cursor must resume after the last event");
+    assert.equal(resumed.count, 0);
+    assert.equal(resumed.has_more, false);
+    assert.equal(resumed.next_cursor, null);
+    assert.equal(resumed.sync_cursor, second.sync_cursor);
 
     const caught = await client.getEntityEvents("ent_catl", { limit: 2, cursor: "bad!!!" }).catch((error) => error);
     if (transportError) throw transportError;
@@ -117,22 +131,25 @@ async function exerciseClient() {
     assert.equal(caught.status, 400);
     assert.equal(caught.code, "INVALID_CURSOR");
     assert.equal(caught.retryable, false);
-    assert.equal(requests, 3);
+    assert.equal(requests, 4);
   } catch (error) {
     throw transportError ?? error;
   }
 }
 
 try {
-  // spawn 的 error 事件由 once 转成 rejection。
-  await Promise.race([exerciseClient(), startupError]);
+  await once(child, "spawn");
+  await exerciseClient();
   child.stdin.end();
-  const [code, signal] = await exit;
-  assert.equal(code, 0, `News fixture subprocess failed (${signal ?? code})`);
-  console.log(`News ${expectedSha}: pages [ku_1, ku_2] + [ku_3], sync cursor and 400 INVALID_CURSOR verified`);
+  const outcome = await exit;
+  assert.equal(outcome, 0, `News fixture subprocess failed (${outcome})`);
+  console.log(`News ${expectedSha}: pages [ku_1, ku_2] + [ku_3] + [], terminal sync_cursor and 400 INVALID_CURSOR verified`);
 } finally {
-  lines.close();
-  child.kill();
-  await exit;
-  rmSync(fixture, { recursive: true, force: true });
+  try {
+    lines.close();
+    child.kill();
+    await exit;
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 }

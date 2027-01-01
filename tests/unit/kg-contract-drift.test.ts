@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { check, classify, diff, getBytes, validateLock } from "../../scripts/intelligence/check-kg-contract.js";
+import { check, classify, diff, formatReport, getBytes, validateLock } from "../../scripts/intelligence/check-kg-contract.js";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url));
 const lockBytes = read("../../contracts/kg-contract.source.json");
@@ -13,7 +13,12 @@ const marketdata = JSON.parse(read("../fixtures/kg-contract/marketdata-1.4.0.jso
 const openapi = {
   openapi: "3.1.0",
   info: { version: "1.3.0" },
-  paths: { "/entity/events": { get: { responses: { "200": {} } } } },
+  paths: {
+    "/entity/events": { get: {
+      parameters: [{ name: "limit", in: "query", required: false, schema: { type: "integer" } }],
+      responses: { "200": {} },
+    } },
+  },
 };
 const baseline = { kg, openapi };
 // 保持 News #38 的原始键顺序和换行，锁定离线最小样本与真实 canonical JSON 的关系。
@@ -91,6 +96,25 @@ test("Sync OpenAPI alone can require review or break consumers", () => {
   assert.equal(classify(baseline, changed, marketdata).status, "BREAKING");
 });
 
+test("requiring an existing optional Sync query parameter breaks consumers", () => {
+  const changed = structuredClone(openapi);
+  changed.paths["/entity/events"].get.parameters[0].required = true;
+  const result = classify(baseline, { kg: reviewedKg, openapi: changed }, marketdata);
+  assert.equal(result.status, "BREAKING");
+  assert.ok(result.changes.some((change) => change.status === "BREAKING"
+    && change.path === "/paths/~1entity~1events/get/parameters/0/required"));
+});
+
+test("JSON log escapes workflow command prefixes without changing the decoded report", () => {
+  const key = "##[group]example::warning::\ntext";
+  const report = classify(baseline, { kg: { ...kg, [key]: true }, openapi }, marketdata);
+  const formatted = formatReport(report);
+  assert.equal(formatted.includes("##["), false);
+  assert.equal(formatted.includes("::"), false);
+  assert.ok(JSON.stringify(JSON.parse(formatted)) === JSON.stringify(report));
+  assert.ok(report.changes[0].path === `/${key}`);
+});
+
 test("independent immutable reads verify both pins and both files", async () => {
   const testLock = structuredClone(lock);
   const openapiBytes = encode(openapi);
@@ -110,7 +134,9 @@ test("independent immutable reads verify both pins and both files", async () => 
 
   const unrelated = "a".repeat(40);
   const reformatted = await check(testLock, marketdata,
-    (sha, file) => sha === unrelated ? Promise.resolve(Buffer.from(JSON.stringify(baseline[file]))) : source(sha, file),
+    (sha, file) => sha === unrelated
+      ? Promise.resolve(Buffer.from(JSON.stringify(Object.fromEntries(Object.entries(baseline[file]).reverse()))))
+      : source(sha, file),
     async () => unrelated);
   assert.equal(reformatted.status, "EXACT");
   assert.notEqual(reformatted.candidate.files[0].sha256, report.consumer.files[0].sha256);
@@ -122,6 +148,23 @@ test("independent immutable reads verify both pins and both files", async () => 
 
   await assert.rejects(check(testLock, marketdata, (sha, file) => sha === unrelated
     ? Promise.resolve(Buffer.from("invalid JSON")) : source(sha, file), async () => unrelated), { status: "INVALID" });
+
+  const readCandidate = (candidateKg: Buffer, candidateOpenApi: Buffer) => check(testLock, marketdata,
+    (sha, file) => sha === unrelated ? Promise.resolve(file === "kg" ? candidateKg : candidateOpenApi) : source(sha, file),
+    async () => unrelated);
+  const duplicateLimits = Buffer.from(encode(reviewedKg).toString().replace('"events_limit_max": 200',
+    '"events_limit_max": 1, "events_limit_max": 200'));
+  await assert.rejects(readCandidate(duplicateLimits, openapiBytes),
+    { status: "INVALID", message: /duplicate JSON key "events_limit_max"/ });
+  const duplicatePaths = Buffer.from(openapiBytes.toString().replace('"paths": {', '"paths": {}, "paths": {'));
+  await assert.rejects(readCandidate(encode(reviewedKg), duplicatePaths),
+    { status: "INVALID", message: /duplicate JSON key "paths"/ });
+  const duplicateParameterMember = Buffer.from(openapiBytes.toString().replace('"required": false',
+    '"re\\u0071uired": true, "required": false'));
+  await assert.rejects(readCandidate(encode(reviewedKg), duplicateParameterMember),
+    { status: "INVALID", message: /duplicate JSON key "required"/ });
+  const withEscapedString = encode({ ...reviewedKg, extra: [{ key: '\"required\":false' }, { key: "backslash \\" }] });
+  assert.equal((await readCandidate(withEscapedString, openapiBytes)).status, "REVIEW_REQUIRED");
 
   const changedLock = structuredClone(testLock);
   const changedMirror = Buffer.concat([mirror, Buffer.from(" ")]);
