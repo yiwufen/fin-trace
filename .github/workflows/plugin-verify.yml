@@ -44,6 +44,7 @@ concurrency:
 
 jobs:
   verify:
+    name: FinTrace plugin verification
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

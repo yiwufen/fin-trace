@@ -1,6 +1,6 @@
 {
   "name": "fin-trace",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Multi-hop relationship reasoning agent for financial knowledge graphs",
   "main": "dist/index.js",
   "bin": {
