@@ -1089,6 +1089,12 @@ export async function handleChat(
     history = opened;
   } catch (err) {
     finishRun(sessionId, run);
+    // 账号表故障（读取 / 写入）：发生在计费预留之前——未扣次、未落盘，映射为可重试的 503 而不是通用 500
+    if (err instanceof UserStoreError) {
+      log.warn({ err: err.message, sessionId }, "账号存储不可用，消息未提交");
+      sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+      return;
+    }
     log.error({ err, sessionId }, "持久化用户消息失败");
     sendJSON(res, 500, { error: "保存消息失败" });
     return;

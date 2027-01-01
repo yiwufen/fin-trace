@@ -8,7 +8,7 @@
 // 测试隔离：所有存储路径按 process.cwd()/data 解析，测试在临时目录执行（process.chdir），不污染真实 data/。
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -783,6 +783,137 @@ test("账号表故障转换为可处理的 HTTP 响应：注册 / 删除会话 /
   // 收尾：恢复 bob 额度、删除故障测试账号
   assert.ok(userStore.setUserQuota(users.bob.id, 10));
   assert.deepEqual(await userStore.deleteUser(faultUser.id), { deleted: true, sessions_cleaned: 0 });
+});
+
+test("会话删除与账号表写入故障防御：归属不一致拒绝删除、文件删不掉保留索引可重试、账号表替换失败与用量读取故障统一 503（复核 P1 / P2）", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalUnlink = fsp.unlink;
+  const originalReadFile = fsp.readFile;
+  const originalRenameSync = fs.renameSync;
+  const usersPath = join(tmp, "data", "users.json");
+  const readUsers = () => JSON.parse(readFileSync(usersPath, "utf-8")) as { users: { id: string; session_ids: string[]; shares_epoch?: string; disabled?: boolean }[] };
+  const writeUsers = (data: ReturnType<typeof readUsers>) => writeFileSync(usersPath, JSON.stringify(data, null, 2));
+  const tmpLeftovers = () => readdirSync(join(tmp, "data")).filter((name) => name.startsWith("users.json") && name.endsWith(".tmp"));
+  const sessionFile = (id: string) => join(tmp, "data", "sessions", `${id}.json`);
+
+  // ── P1：账号索引列有该会话，但会话文件明确标记为他人 → 安全拒绝并保留数据 ──
+  const foreign = await userStore.createUserSession(users.bob.id, "bob 的会话（被错误登记到 alice）");
+  assert.ok(foreign);
+  const ledger = readUsers();
+  ledger.users.find((u) => u.id === users.alice.id)!.session_ids.push(foreign.id);
+  writeUsers(ledger);
+  const aliceSessionsBefore = readUsers().users.find((u) => u.id === users.alice.id)!.session_ids;
+  const refusedOwner = await api(`/api/account/sessions/${foreign.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  assert.equal(refusedOwner.status, 404, "归属不一致时拒绝删除（不是 200）");
+  assert.equal(existsSync(sessionFile(foreign.id)), true, "他人所有的会话文件未被删除");
+  assert.deepEqual(readUsers().users.find((u) => u.id === users.alice.id)!.session_ids, aliceSessionsBefore, "拒绝时账号索引不变");
+  const bobStillOwns = await api(`/api/account/sessions/${foreign.id}`, "GET", undefined, { Cookie: users.bob.cookie });
+  assert.equal(bobStillOwns.status, 200, "文件真正的主人仍可访问");
+  // 收尾：纠正索引，由真正的主人删除
+  const fixed = readUsers();
+  const alice = fixed.users.find((u) => u.id === users.alice.id)!;
+  alice.session_ids = alice.session_ids.filter((sid) => sid !== foreign.id);
+  writeUsers(fixed);
+  assert.equal((await api(`/api/account/sessions/${foreign.id}`, "DELETE", undefined, { Cookie: users.bob.cookie })).status, 200);
+
+  // ── P2：会话文件 unlink 失败（EACCES）→ 明确错误、索引保留、可重试 ──
+  const doomed = await userStore.createUserSession(users.alice.id, "文件删不掉的会话");
+  assert.ok(doomed);
+  await sessionStore.appendChatMessages(doomed.id, reportMessages("toolu_doomed"));
+  const doomedShare = shareUrl({ id: doomed.id, toolId: "toolu_doomed" });
+  const shareStatus = json(await api(doomedShare, "GET", undefined, { Cookie: users.alice.cookie }));
+  const published = await api(doomedShare, "POST", { expected_share_id: null, report_version: shareStatus.report.version }, { Cookie: users.alice.cookie });
+  assert.equal(published.status, 200, "前置：为该会话创建分享");
+  const token = json(published).token as string;
+  let denyUnlink = true;
+  fsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
+    if (denyUnlink && String(args[0]) === sessionFile(doomed.id)) throw Object.assign(new Error("EACCES: 模拟会话文件删不掉"), { code: "EACCES" });
+    return (originalUnlink as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fsp.unlink;
+  syncBuiltinESMExports();
+  let refusedUnlink;
+  try {
+    refusedUnlink = await api(`/api/account/sessions/${doomed.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  } finally {
+    denyUnlink = false;
+    fsp.unlink = originalUnlink;
+    syncBuiltinESMExports();
+  }
+  assert.equal(refusedUnlink.status, 503, "文件删除失败返回明确错误，而不是 200");
+  assert.equal(json(refusedUnlink).code, "session_file_unavailable");
+  assert.equal(existsSync(sessionFile(doomed.id)), true, "会话文件仍在");
+  assert.ok(userStore.getUser(users.alice.id)!.session_ids.includes(doomed.id), "账号索引未移除，保留重试能力");
+  assert.equal((await publicRead(token)).status, 200, "分享快照未被清理（删除没有半途提交）");
+  const retriedUnlink = await api(`/api/account/sessions/${doomed.id}`, "DELETE", undefined, { Cookie: users.alice.cookie });
+  assert.equal(retriedUnlink.status, 200, "故障移除后重试删除成功");
+  assert.equal(existsSync(sessionFile(doomed.id)), false);
+  assert.equal(userStore.getUser(users.alice.id)!.session_ids.includes(doomed.id), false, "重试后索引移除");
+  assert.equal((await publicRead(token)).status, 404, "重试后分享快照已清理");
+
+  // ── P2：账号表原子替换失败（EIO）→ 503 user_store_unavailable，旧文件字节不变、无临时文件、恢复后可写 ──
+  const bytesBefore = readFileSync(usersPath, "utf-8");
+  const epochBefore = userStore.getUser(users.alice.id)!.shares_epoch;
+  let denyRename = true;
+  fs.renameSync = ((...args: Parameters<typeof fs.renameSync>) => {
+    if (denyRename && String(args[1]).endsWith("users.json")) throw Object.assign(new Error("EIO: 模拟原子替换失败"), { code: "EIO" });
+    return (originalRenameSync as (...a: unknown[]) => unknown)(...args);
+  }) as typeof fs.renameSync;
+  syncBuiltinESMExports();
+  let refusedWrite;
+  try {
+    refusedWrite = await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: true });
+    assert.equal(refusedWrite.status, 503, "账号表写入失败映射为 503（不是通用 500）");
+    assert.equal(json(refusedWrite).code, "user_store_unavailable");
+    assert.equal(readFileSync(usersPath, "utf-8"), bytesBefore, "旧文件字节保持");
+    assert.deepEqual(tmpLeftovers(), [], "不留临时文件");
+  } finally {
+    denyRename = false;
+    fs.renameSync = originalRenameSync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(userStore.getUser(users.alice.id)!.disabled, false, "失败的写入没有部分生效");
+  const writeAfter = await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: true });
+  assert.equal(writeAfter.status, 200, "故障移除后同一修改提交成功");
+  assert.equal(userStore.getUser(users.alice.id)!.disabled, true);
+  assert.notEqual(userStore.getUser(users.alice.id)!.shares_epoch, epochBefore, "停用同时改写失效代际");
+  assert.equal((await api(`/api/admin/users/${users.alice.id}`, "PATCH", { disabled: false })).status, 200);
+
+  // ── P2：聊天提交在鉴权之后、计费预留之前遇到账号表不可读 → 503，未扣次、未落盘、故障文件不被改写 ──
+  assert.ok(userStore.setUserQuota(users.bob.id, 10));
+  const bobBefore = userStore.getUser(users.bob.id)!;
+  const b1File = sessionFile(sessions.b1.id);
+  const b1Before = JSON.parse(readFileSync(b1File, "utf-8")) as { messages: unknown[] };
+  const usersBackup = readFileSync(usersPath, "utf-8");
+  let corruptOnce = true;
+  fsp.readFile = (async (...args: Parameters<typeof fsp.readFile>) => {
+    const result = await (originalReadFile as (...a: unknown[]) => unknown)(...args);
+    // 会话文件在 beginChat 里被读取（已过鉴权）、计费预留之前 —— 此刻写坏账号表
+    if (corruptOnce && String(args[0]) === b1File) {
+      corruptOnce = false;
+      writeFileSync(usersPath, "{");
+    }
+    return result;
+  }) as typeof fsp.readFile;
+  syncBuiltinESMExports();
+  let chat;
+  let usersDuringFault = "";
+  try {
+    chat = await api(`/api/account/sessions/${sessions.b1.id}/chat`, "POST", { message: "账号表故障时的提问", turn_id: "turn_store_fault", request_id: "req_store_fault" }, { Cookie: users.bob.cookie });
+    usersDuringFault = readFileSync(usersPath, "utf-8");
+  } finally {
+    fsp.readFile = originalReadFile;
+    syncBuiltinESMExports();
+    writeFileSync(usersPath, usersBackup);
+  }
+  assert.equal(chat.status, 503, "用量读取故障映射为 503（不是 500 保存消息失败）");
+  assert.equal(json(chat).code, "user_store_unavailable");
+  assert.equal(usersDuringFault, "{", "故障文件没有被改写");
+  const bobAfter = userStore.getUser(users.bob.id)!;
+  assert.equal(bobAfter.usage_count, bobBefore.usage_count, "未扣次");
+  assert.equal(bobAfter.usage_limit, 10, "零额度 / 计费语义不变");
+  assert.deepEqual(JSON.parse(readFileSync(b1File, "utf-8")).messages, b1Before.messages, "没有消息落盘");
+  assert.deepEqual(tmpLeftovers(), []);
 });
 
 test("坏报告不能分享：预览标记不可分享并给出原因，创建返回 409 而不是写入一条读取 404 的链接（阶段 2 审查 P2）", async () => {

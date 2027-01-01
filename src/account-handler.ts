@@ -16,6 +16,7 @@ import {
   archiveUserSession, restoreUserSession, UserStoreError,
   type User,
 } from "./user-store.js";
+import { SessionFileError } from "./session-store.js";
 import { hashPassword, verifyPassword, validatePasswordStrength } from "./auth/password.js";
 import {
   createSessionToken, getUserIdFromToken, revokeSessionToken, revokeAllUserSessions,
@@ -204,8 +205,8 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
     const sub = sessionMatch[2]; // messages | chat | stream | status | undefined
 
     // DELETE /api/account/sessions/:id — 删除会话（首个不可删）
-    // 归属只按账号表判断：上一次删除可能已经删掉文件、只差账号表提交（存储故障 503），
-    // 重试必须能补上这一次提交，所以不经过下面"会话文件必须存在"的归属校验
+    // 归属校验与补提交都在 deleteUserSession 内完成：文件存在时按 owner_id 校验，文件已不存在时只差账号表
+    // 提交（存储故障 503 后的重试）——所以不经过下面"会话文件必须存在"的归属校验
     if (!sub && req.method === "DELETE") {
       let ok: boolean;
       try {
@@ -213,6 +214,12 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
       } catch (err) {
         // 账号表故障：会话文件可能已删而账号表未提交，503 让客户端稍后重试（重试幂等）
         if (replyStoreError(res, err)) return;
+        // 会话文件删不掉（权限 / I/O）：账号索引未改、文件仍在，明确告知可重试
+        if (err instanceof SessionFileError) {
+          log.warn({ err: err.message, sessionId }, "会话文件暂无法删除，账号索引保持不变");
+          sendJSON(res, 503, { error: "会话文件暂无法删除，请稍后重试", code: "session_file_unavailable" });
+          return;
+        }
         throw err;
       }
       if (!ok) {

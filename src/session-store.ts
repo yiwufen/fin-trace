@@ -209,6 +209,31 @@ export async function deleteSession(id: string): Promise<boolean> {
   });
 }
 
+/** 会话文件删除失败（权限 / I/O 等非"文件不存在"的错误）：调用方应保留账号索引并允许重试 */
+export class SessionFileError extends Error {
+  constructor(message: string, readonly cause: unknown) {
+    super(message);
+    this.name = "SessionFileError";
+  }
+}
+
+/**
+ * 严格删除会话文件：只有文件本就不存在才返回 false（用于补上一次未完成的账号表提交）；
+ * 其他 unlink 失败抛 SessionFileError，不能当成"已删除"去移除账号索引，否则文件残留且无法重试。
+ */
+export async function deleteSessionStrict(id: string): Promise<boolean> {
+  cancelSession(id);
+  return ordered(id, async () => {
+    try {
+      await unlink(sessionPath(id));
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+      throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
+    }
+  });
+}
+
 // ─── 归档 / 恢复 ───
 
 /**

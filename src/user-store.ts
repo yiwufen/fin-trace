@@ -13,7 +13,7 @@ import { randomUUID, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  createSession, getSession, deleteSession, appendChatMessages, updateSession,
+  createSession, getSession, deleteSession, deleteSessionStrict, appendChatMessages, updateSession,
   archiveSession, restoreSession,
 } from "./session-store.js";
 import type { Session } from "./session-store.js";
@@ -100,27 +100,39 @@ export function findUserByEmailStrict(email: string): User | null {
 }
 
 function writeStore(store: StoreShape): void {
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
-  }
-  // 先写临时文件再替换：写入失败（权限 / 磁盘满 / 进程中断）不会留下半写的账号表，旧文件保持完整
-  const tmp = `${STORE_PATH}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2), "utf-8");
-  // Windows 下并发读取或杀毒扫描可能短暂占用目标文件，按 EPERM/EBUSY 线性退避重试
-  for (let attempt = 0; ; attempt++) {
-    try {
-      renameSync(tmp, STORE_PATH);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if ((code === "EPERM" || code === "EBUSY") && attempt < 5) {
-        const until = Date.now() + 20 * (attempt + 1);
-        while (Date.now() < until) { /* 同步短暂等待，单进程内无其他账号表写入 */ }
-        continue;
-      }
-      try { unlinkSync(tmp); } catch { /* 忽略清理失败 */ }
-      throw err;
+  // 任何写入失败（权限 / 磁盘满 / I/O 错误 / 原子替换失败）都归一为 UserStoreError：
+  // HTTP 层据此返回可重试的 503 user_store_unavailable，而不是通用 500
+  try {
+    if (!existsSync(DATA_DIR)) {
+      mkdirSync(DATA_DIR, { recursive: true });
     }
+    // 先写临时文件再替换：写入失败不会留下半写的账号表，旧文件保持完整
+    const tmp = `${STORE_PATH}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(store, null, 2), "utf-8");
+      // Windows 下并发读取或杀毒扫描可能短暂占用目标文件，按 EPERM/EBUSY 线性退避重试
+      for (let attempt = 0; ; attempt++) {
+        try {
+          renameSync(tmp, STORE_PATH);
+          return;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if ((code === "EPERM" || code === "EBUSY") && attempt < 5) {
+            const until = Date.now() + 20 * (attempt + 1);
+            while (Date.now() < until) { /* 同步短暂等待，单进程内无其他账号表写入 */ }
+            continue;
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* 忽略清理失败 */ }
+      const e = err as NodeJS.ErrnoException;
+      throw new UserStoreError(`users.json 写入失败：${e?.code ?? ""} ${e?.message ?? err}`.trim());
+    }
+  } catch (err) {
+    if (err instanceof UserStoreError) throw err;
+    throw new UserStoreError(`users.json 无法写入：${(err as Error).message}`);
   }
 }
 
@@ -401,6 +413,11 @@ async function cleanShares(sessionId: string): Promise<void> {
 /**
  * 删除用户指定会话。
  * 用户至少保留 1 个会话（首个不可删，与 ShareView 行为一致）。
+ *
+ * 归属校验分两种情况（阶段 0B：账号表 session_ids 与会话文件 owner_id 一致，兼容无 owner_id 的旧文件）：
+ *   - 会话文件存在：owner_id 明确标记为他人 → 拒绝并保留文件与索引（即使账号索引不一致也不能删别人的文件）
+ *   - 会话文件已不存在：只差账号表提交（上次删除在提交前遇到存储故障）→ 允许幂等补提交
+ * 文件删除失败（权限 / I/O）抛 SessionFileError：不改账号索引，稍后可重试。
  */
 export async function deleteUserSession(userId: string, sessionId: string): Promise<boolean> {
   // 前置检查用严格读取：账号表故障要作为存储故障（503）暴露，而不是"会话不存在"
@@ -411,11 +428,14 @@ export async function deleteUserSession(userId: string, sessionId: string): Prom
   // 首个会话（默认会话）不可删除
   if (idx === 0) return false;
 
-  try {
-    await deleteSession(sessionId);
-  } catch (err) {
-    log.warn({ err, userId, sessionId }, "删除会话文件失败");
+  // 文件存在时必须与本人一致：索引不一致也不能删到明确标记为他人所有的文件
+  const existing = await getSession(sessionId);
+  if (existing && !ownsSession(u, existing)) {
+    log.warn({ userId, sessionId, ownerId: existing.owner_id }, "会话文件归属与账号索引不一致，拒绝删除");
+    return false;
   }
+
+  await deleteSessionStrict(sessionId);
   await cleanShares(sessionId);
   // 文件 I/O 之后再从最新的账号表同步移除，不写回等待期间读到的旧表。
   // 若此处遇到存储故障则抛 UserStoreError（HTTP 503）：文件已删，重试删除会幂等地补上账号表的移除
