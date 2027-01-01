@@ -1,0 +1,38 @@
+name: News contract drift
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "contracts/kg-contract*.json"
+      - "scripts/intelligence/check-kg-contract.ts"
+      - "tests/fixtures/kg-contract/**"
+      - "tests/unit/kg-contract-drift.test.ts"
+      - "tests/integration/kg-contract-*"
+      - "src/intelligence/kg/sync-client.ts"
+      - ".github/workflows/contract-drift.yml"
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: news-contract-drift-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Verify immutable pins and compare News master
+        run: node --experimental-strip-types scripts/intelligence/check-kg-contract.ts
