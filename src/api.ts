@@ -436,6 +436,29 @@ export async function handleApiRequest(
       return true;
     }
 
+    // DELETE /api/sessions/:id — admin 删除：不走宽松预检，严格读取区分"不存在"（404）、
+    // "读不到 / 解析不了 / 结构无效"（503，文件保留）与"删不掉"（503，可重试）；删掉或已不存在 → 204
+    if (!match.action && req.method === "DELETE") {
+      let removed: boolean;
+      try {
+        removed = await deleteSessionStrict(match.sessionId);
+      } catch (err) {
+        if (err instanceof SessionFileError) {
+          log.warn({ err: err.message, sessionId: match.sessionId }, "会话文件暂无法删除");
+          sendJSON(res, 503, { error: "会话文件暂无法删除，请稍后重试", code: "session_file_unavailable" });
+          return true;
+        }
+        throw err;
+      }
+      if (!removed) {
+        sendJSON(res, 404, { error: "Session not found" });
+        return true;
+      }
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
+      return true;
+    }
+
     // /api/sessions/:id — 需要校验 session 存在
     const session = await getSession(match.sessionId);
     if (!session) {
@@ -443,7 +466,7 @@ export async function handleApiRequest(
       return true;
     }
 
-    // /api/sessions/:id (no action) — 详情 / 更新 / 删除
+    // /api/sessions/:id (no action) — 详情 / 更新
     if (!match.action) {
       if (req.method === "GET") {
         res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "application/json" });
@@ -456,22 +479,6 @@ export async function handleApiRequest(
         const updated = await updateSession(match.sessionId, patch);
         res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "application/json" });
         res.end(JSON.stringify(updated));
-        return true;
-      }
-      if (req.method === "DELETE") {
-        // 删除前先取消正在运行的任务；区分"文件删不掉"（503，文件保留可重试）与已删除 / 已不存在（204）
-        try {
-          await deleteSessionStrict(match.sessionId);
-        } catch (err) {
-          if (err instanceof SessionFileError) {
-            log.warn({ err: err.message, sessionId: match.sessionId }, "会话文件暂无法删除");
-            sendJSON(res, 503, { error: "会话文件暂无法删除，请稍后重试", code: "session_file_unavailable" });
-            return true;
-          }
-          throw err;
-        }
-        res.writeHead(204, CORS_HEADERS);
-        res.end();
         return true;
       }
       sendJSON(res, 405, { error: "Method not allowed" });

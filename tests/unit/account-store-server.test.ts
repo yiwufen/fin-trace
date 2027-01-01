@@ -171,6 +171,34 @@ test("账号存储故障：生产入口返回结构化 503、服务存活、旧�
   writeFileSync(usersPath, JSON.stringify(corrected, null, 2));
   assert.equal((await call(`/api/account/sessions/${otherSessionId}`, { method: "DELETE", cookie: otherCookie })).status, 200, "收尾：B 删除自己的会话");
 
+  // ── 记录结构异常（可解析但不是会话对象）：普通删除与 admin 删除都拒绝并保留文件 ──
+  const shaped = await call("/api/account/sessions", { method: "POST", body: { title: "结构异常的会话" }, cookie });
+  const shapedId = String((shaped.data as { id: string }).id);
+  const shapedFile = join(root, "data", "sessions", `${shapedId}.json`);
+  writeFileSync(shapedFile, "[]");
+  const shapedDelete = await call(`/api/account/sessions/${shapedId}`, { method: "DELETE", cookie });
+  assert.equal(shapedDelete.status, 503, "数组内容：拒绝删除并暴露格式故障，而不是 404 / 200");
+  assert.equal(shapedDelete.data.code, "session_file_unavailable");
+  assert.equal(readFileSync(shapedFile, "utf-8"), "[]", "异常文件保留");
+  const shapedAdmin = await call(`/api/sessions/${shapedId}`, { method: "DELETE", admin: adminToken });
+  assert.equal(shapedAdmin.status, 503, "admin 删除同样拒绝结构异常的文件");
+  assert.equal(readFileSync(shapedFile, "utf-8"), "[]", "admin 拒绝后异常文件保留");
+  writeFileSync(shapedFile, JSON.stringify({ id: shapedId, owner_id: userId, title: "恢复", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z", explorations: [], messages: [] }));
+  assert.equal((await call(`/api/account/sessions/${shapedId}`, { method: "DELETE", cookie })).status, 200, "恢复为有效记录后删除成功");
+
+  // ── 级联只计本次实际移除的文件：已缺失的文件只清理登记 ──
+  const cascadeRegistered = await call("/api/account/register", { method: "POST", body: { email: "cascade@example.test", password: "ProbePass123!" } });
+  const cascadeId = String((cascadeRegistered.data.user as { id: string }).id);
+  const cascadeCookie = (cascadeRegistered.headers.getSetCookie()[0] ?? "").split(";")[0];
+  const cascadeFirst = await call("/api/account/sessions", { method: "POST", body: { title: "级联首会话" }, cookie: cascadeCookie });
+  const cascadeSecond = await call("/api/account/sessions", { method: "POST", body: { title: "级联第二个会话（文件将缺失）" }, cookie: cascadeCookie });
+  const cascadeSecondId = String((cascadeSecond.data as { id: string }).id);
+  rmSync(join(root, "data", "sessions", `${cascadeSecondId}.json`), { force: true });
+  assert.ok(cascadeFirst.status === 201 && cascadeSecond.status === 201);
+  const cascadeDelete = await call(`/api/admin/users/${cascadeId}`, { method: "DELETE", admin: adminToken });
+  assert.equal(cascadeDelete.status, 200, "级联删除完成");
+  assert.equal(cascadeDelete.data.sessions_cleaned, 1, "只计实际移除的 1 个文件，已缺失的不计");
+
   {
     // ── 会话文件删不掉（unlink EACCES，由预载钩子按标记文件注入）：明确错误、索引保留、可重试 ──
     const secondFile = join(root, "data", "sessions", `${secondSessionId}.json`);

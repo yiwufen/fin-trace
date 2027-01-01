@@ -462,12 +462,13 @@ export async function deleteUser(userId: string): Promise<{ deleted: boolean; se
 
   let cleaned = 0;
   for (const sid of u.session_ids) {
-    // 级联删除同样区分缺失与故障：明确属于他人的文件、读不到 / 解析不了 / 删不掉的文件都跳过并保留，不记入已清理
+    // 级联删除同样区分缺失与故障：明确属于他人的文件、读不到 / 解析不了 / 删不掉的文件都跳过并保留；
+    // sessions_cleaned 只计本次实际成功移除的文件，已缺失的文件只随账号表一起清理登记
     try {
       const outcome = await deleteSessionIfOwned(sid, (session) => session.owner_id === undefined || session.owner_id === userId);
       if (outcome === "refused") {
         log.warn({ sessionId: sid }, "会话文件归属与账号索引不一致，级联删除跳过");
-      } else {
+      } else if (outcome === "removed") {
         cleaned++;
       }
     } catch (err) {

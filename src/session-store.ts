@@ -222,19 +222,55 @@ function isENOENT(err: unknown): boolean {
 }
 
 /**
- * 严格删除会话文件（admin 等无需核对归属的入口）：只有文件本就不存在才返回 false；
- * 其他 unlink 失败抛 SessionFileError，不能当成"已删除"。
+ * 严格读取会话记录：只有文件确实不存在（ENOENT）才返回 null；读取失败、JSON 解析失败或记录结构无效
+ * （所有者与归属无法可靠核对）都抛 SessionFileError，调用方必须保留数据。
+ * 合法旧格式（缺 owner_id、缺 messages）仍然接受；但必须是对象、id 与文件名一致、owner_id 若存在必须是字符串。
+ */
+async function readSessionStrict(id: string): Promise<Session | null> {
+  let raw: string;
+  try {
+    raw = await readFile(sessionPath(id), "utf-8");
+  } catch (err) {
+    if (isENOENT(err)) return null;
+    throw new SessionFileError(`会话文件读取失败：${(err as Error).message}`, err);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new SessionFileError(`会话文件解析失败：${(err as Error).message}`, err);
+  }
+  const invalid = (reason: string): SessionFileError => new SessionFileError(`会话文件格式无效：${reason}`, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw invalid("不是会话对象");
+  const session = parsed as Partial<Session>;
+  if (typeof session.id !== "string" || session.id !== id) throw invalid("id 与文件名不一致");
+  if (session.owner_id !== undefined && typeof session.owner_id !== "string") throw invalid("owner_id 类型错误");
+  if (session.explorations !== undefined && !Array.isArray(session.explorations)) throw invalid("explorations 类型错误");
+  if (session.messages !== undefined && !Array.isArray(session.messages)) throw invalid("messages 类型错误");
+  return session as Session;
+}
+
+async function unlinkSessionFile(id: string): Promise<boolean> {
+  try {
+    await unlink(sessionPath(id));
+    return true;
+  } catch (err) {
+    if (isENOENT(err)) return false;
+    throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
+  }
+}
+
+/**
+ * 严格删除会话文件（admin 等无需核对归属的入口）：记录结构必须有效；
+ * 只有文件本就不存在才返回 false，其他读取 / 解析 / unlink 失败抛 SessionFileError，不能当成"已删除"。
+ * 确认是有效记录、即将删除时才取消该会话正在运行的任务。
  */
 export async function deleteSessionStrict(id: string): Promise<boolean> {
-  cancelSession(id);
   return ordered(id, async () => {
-    try {
-      await unlink(sessionPath(id));
-      return true;
-    } catch (err) {
-      if (isENOENT(err)) return false;
-      throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
-    }
+    const session = await readSessionStrict(id);
+    if (!session) return false;
+    cancelSession(id);
+    return unlinkSessionFile(id);
   });
 }
 
@@ -243,33 +279,17 @@ export type OwnedDeleteOutcome = "removed" | "missing" | "refused";
 /**
  * 在会话的串行队列里一次完成：严格读取 → 归属校验 → 删除文件。
  *   - "missing"：只有读取明确返回 ENOENT 才算文件不存在，调用方可据此补交账号索引（上次删除在提交前被打断）
- *   - "refused"：文件存在但不归调用方所有（owner_id 明确为他人），文件保留
- *   - 读取失败、解析失败（所有者无法可靠核对）或 unlink 失败：抛 SessionFileError，文件与索引都保留
- * 读取与删除在同一串行操作内完成，中间不会被同会话的其他写入改动。
+ *   - "refused"：文件存在且有效但不归调用方所有（owner_id 明确为他人），文件与运行中的任务都保留
+ *   - 读取失败、解析失败、记录结构无效（所有者无法可靠核对）或 unlink 失败：抛 SessionFileError，文件与索引都保留
+ * 只有确认归属、即将删除时才取消正在运行的调查；被拒绝的删除不影响运行中的任务。
  */
 export async function deleteSessionIfOwned(id: string, owns: (session: Session) => boolean): Promise<OwnedDeleteOutcome> {
-  cancelSession(id);
   return ordered(id, async () => {
-    let session: Session;
-    try {
-      const raw = await readFile(sessionPath(id), "utf-8");
-      session = JSON.parse(raw) as Session;
-    } catch (err) {
-      if (isENOENT(err)) return "missing";
-      const step = err instanceof SyntaxError ? "解析" : "读取";
-      throw new SessionFileError(`会话文件${step}失败：${(err as Error).message}`, err);
-    }
-    if (!session || typeof session !== "object") {
-      throw new SessionFileError("会话文件解析失败：内容不是会话对象", null);
-    }
+    const session = await readSessionStrict(id);
+    if (!session) return "missing";
     if (!owns(session)) return "refused";
-    try {
-      await unlink(sessionPath(id));
-    } catch (err) {
-      if (isENOENT(err)) return "missing";
-      throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
-    }
-    return "removed";
+    cancelSession(id);
+    return (await unlinkSessionFile(id)) ? "removed" : "missing";
   });
 }
 
