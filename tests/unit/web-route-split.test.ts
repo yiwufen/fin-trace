@@ -64,20 +64,26 @@ test("工作台外壳：六个情报页按路由 lazy，页面区有错误边界
   ] as const) {
     assertLazy(file, modulePath, label);
   }
-  assertOrder(file, ["<Shell pathname={pathname}", "<RouteErrorBoundary>", "<Suspense fallback={<PageLoading />}>{page}</Suspense>"], "页面区包裹");
-  // T16：聊天容器隐藏而非卸载；active 驱动 UserApp 首次挂载聊天区
-  assert.match(read(file), /className=\{showChat \? "h-full" : "hidden"\}/, "聊天容器必须隐藏而非卸载");
-  assert.match(read(file), /<UserApp\s+ref=\{userAppRef\}\s+active=\{showChat\}/, "必须把 active 传给 UserApp");
+  assertOrder(file, ["<Shell", "pathname={pathname}", "<RouteErrorBoundary>", "<Suspense fallback={<PageLoading />}>{page}</Suspense>"], "页面区包裹");
+  // T16：聊天容器隐藏而非卸载；#74 起报告路由同样需要常驻 UserApp，首次进入聊天 / 报告路由才挂载且只增不减
+  assert.match(read(file), /const \[chatMounted, setChatMounted\] = useState\(isChat \|\| isReport\);/, "chatMounted 初始值取聊天或报告路由");
+  assert.match(read(file), /useEffect\(\(\) => \{\s*if \(isChat \|\| isReport\) setChatMounted\(true\);\s*\}, \[isChat, isReport\]\);/, "进入聊天 / 报告路由后置为已挂载，且没有卸载路径");
+  assert.match(read(file), /\{chatMounted && \(\s*<div className=\{isChat \? "h-full" : "hidden"\}/, "聊天容器必须隐藏而非卸载");
+  assert.match(read(file), /<UserApp\s+ref=\{userAppRef\}\s+active=\{isChat\}/, "必须把 active 传给 UserApp");
   // 空闲预取要带上聊天区分块，从情报页点"深入调查"时不必再等下载
   assert.match(read(file), /void import\("\.\.\/components\/ChatView"\)/, "空闲预取必须包含聊天区分块");
+  // #74：聊天 / 报告路由由同一外壳包裹（主导航常驻），报告视图在外壳内容区内呈现
+  assert.match(read(file), /fill=\{fill\}/, "聊天 / 报告路由使用填充模式");
+  assert.match(read(file), /\{isReport && \(/, "报告路由渲染 ReportView");
+  assert.match(read("web/src/workspace/ReportView.tsx"), /lazy\(\(\) => import\("\.\.\/research\/ResearchWorkbench"\)/, "报告视图 lazy 加载工作台");
 });
 
-test("UserApp：聊天区 lazy，首次进入聊天路由才挂载，之后保持挂载", () => {
+test("UserApp：聊天区 lazy，加载后始终挂载（首次进入聊天路由才由外壳挂载 UserApp）", () => {
   const file = "web/src/components/UserApp.tsx";
   assertLazy(file, "./ChatView", "聊天区");
-  assert.match(read(file), /const \[chatMounted, setChatMounted\] = useState\(active\);/, "chatMounted 初始值取 active");
-  assert.match(read(file), /useEffect\(\(\) => \{\s*if \(active\) setChatMounted\(true\);\s*\}, \[active\]\);/, "active 变为 true 后置为已挂载，且没有卸载路径");
-  assertOrder(file, ["{chatMounted ? (", "<Suspense fallback={<ChatLoading />}>", "<ChatView"], "聊天区按需挂载");
+  assertOrder(file, ["<Suspense fallback={<ChatLoading />}>", "<ChatView"], "聊天区按需挂载");
+  assert.match(read(file), /useWorkspace\(\)/, "UserApp 从工作区上下文读取报告入口");
+  assert.match(read(file), /onOpenReport=\{\(reportRef: ReportRef\) => \{ if \(reportRef\) openReport\(reportRef\.sessionId, reportRef\.toolUseId\); \}\}/, "带 tool_use_id 的结果卡走报告路由");
 });
 
 test("落地页：案例区块与调查工作台都是 lazy，Markdown 依赖不进首屏", () => {

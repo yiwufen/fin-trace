@@ -15,6 +15,8 @@ const OnboardingPage = lazy(() => import("./components/OnboardingPage").then((m)
 const ShareView = lazy(() => import("./components/ShareView").then((m) => ({ default: m.ShareView })));
 const AppShell = lazy(() => import("./workspace/AppShell").then((m) => ({ default: m.AppShell })));
 const AdminApp = lazy(() => import("./admin/AdminApp"));
+// 公开只读报告：独立入口，只带报告渲染，不进工作台外壳与账号 API
+const ResearchReportPage = lazy(() => import("./ResearchReportPage").then((m) => ({ default: m.ResearchReportPage })));
 
 function FullScreenLoading() {
   return (
@@ -67,6 +69,15 @@ export default function App() {
     return (
       <LazyPage>
         <ShareView token={shareMatch[1]} />
+      </LazyPage>
+    );
+  }
+
+  // 路由：/report → 公开只读研报（凭据在 #片段，页面读取后经 Authorization 头提交）
+  if (path === "/report" || path === "/report/") {
+    return (
+      <LazyPage>
+        <ResearchReportPage />
       </LazyPage>
     );
   }

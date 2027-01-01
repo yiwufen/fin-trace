@@ -81,6 +81,8 @@ function loadMessageBubble(): Promise<MessageBubbleModule> {
       platform: "node",
       jsx: "automatic",
       logLevel: "silent",
+      // #74 起结果卡的实体链接等子组件带样式文件；服务端渲染只断言标记，样式导入置空
+      loader: { ".css": "empty" },
       plugins: [{
         name: "externalize-bare-imports",
         setup(builder) {

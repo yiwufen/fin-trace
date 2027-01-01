@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Finding } from "../types";
+import { EntityLink } from "../research/EntityLink";
 
 interface Props {
   finding: Finding;
@@ -39,12 +40,12 @@ export function FindingCard({ finding }: Props) {
       {/* Statement */}
       <p className="text-sm text-gray-800 leading-relaxed">{finding.statement}</p>
 
-      {/* Entities */}
+      {/* Entities：登录工作区内可点击下钻到公司档案 */}
       {finding.entities_involved.length > 0 && (
         <div className="flex flex-wrap gap-1 mt-2">
           {finding.entities_involved.map((e) => (
-            <span key={e} className="text-xs px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded">
-              {e}
+            <span key={e} className="text-xs px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded inline-flex items-center min-h-6">
+              <EntityLink name={e} />
             </span>
           ))}
         </div>

@@ -1,4 +1,4 @@
-// 工作空间上下文 — 登录态、客户端导航与调查草稿入口
+// 工作空间上下文 — 登录态、客户端导航、调查草稿与报告入口
 import { createContext, useContext } from "react";
 import type { AccountUser, UserSessionSummary } from "../api";
 
@@ -17,6 +17,14 @@ export interface WorkspaceActions {
   startResearch: (draft: string, title?: string) => Promise<void>;
   researchBusy: boolean;
   refreshMe: () => Promise<void>;
+  /** 情报模块可用：实体可下钻；关闭或公共页时实体只展示为文字 */
+  intelligenceEnabled: boolean;
+  /** 打开已持久化的研报（工作区内路由 /app/research/:id?report=…） */
+  openReport: (sessionId: string, reportId: string) => void;
+  /** 把追问回填到指定会话的输入框并切回对话（不自动发送、不扣次） */
+  fillDraft: (sessionId: string, prompt: string) => void;
+  /** 退出登录（常驻外壳用户菜单） */
+  logout: () => Promise<void>;
 }
 
 export const MeContext = createContext<MeResponse | null>(null);

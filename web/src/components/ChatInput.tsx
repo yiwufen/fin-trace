@@ -13,6 +13,8 @@ interface Props {
   /** 草稿序号：重复点击同一场景卡片 / 同一草稿时递增，确保输入框被重新填充 */
   draftKey?: number;
   onDraftConsumed?: () => void;
+  /** 只读锁：归档会话等场景下禁止输入与发送（说明横幅与恢复入口由 ChatView 置顶显示） */
+  locked?: { message: string; actionLabel?: string; onAction?: () => void | Promise<void> };
 }
 
 export function shouldSubmitEnter(
@@ -24,7 +26,7 @@ export function shouldSubmitEnter(
   return !composing && !event.isComposing && event.keyCode !== 229 && sinceCompositionEnd >= 50;
 }
 
-export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop, draft, draftKey, onDraftConsumed }: Props) {
+export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop, draft, draftKey, onDraftConsumed, locked }: Props) {
   const [text, setText] = useState(failure?.text ?? "");
   // 编辑过的输入属于新提问，即使后来又改回相同文字。
   const [edited, setEdited] = useState<SendFailure>();
@@ -55,13 +57,13 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!trimmed || isProcessing) return;
+    if (!trimmed || isProcessing || locked) return;
     onSend(text, retryId);
     setText("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
-  }, [text, isProcessing, onSend, retryId]);
+  }, [text, isProcessing, locked, onSend, retryId]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -71,7 +73,7 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
         return;
       }
       e.preventDefault();
-      if (isProcessing) return;
+      if (isProcessing || locked) return;
       handleSend();
     }
   };
@@ -84,6 +86,8 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
     el.style.height = Math.min(el.scrollHeight, 200) + "px";
   };
 
+  const disabled = isProcessing || !!locked;
+
   return (
     <div className="px-4 pt-2 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
       {failure && <p role="alert" className="max-w-3xl mx-auto mb-2 text-sm text-red-700">{failure.reason}</p>}
@@ -95,8 +99,9 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
           onCompositionEnd={() => { composing.current = false; endedAt.current = performance.now(); }}
           onChange={handleInput}
           onKeyDown={handleKeyDown}
-          placeholder={isProcessing ? (reconnecting ? "正在恢复连接…" : "思考中...") : "输入消息，如分析供应链风险"}
-          disabled={isProcessing}
+          placeholder={locked ? "会话已归档，恢复后可继续对话" : isProcessing ? (reconnecting ? "正在恢复连接…" : "思考中...") : "输入消息，如分析供应链风险"}
+          disabled={disabled}
+          aria-disabled={disabled}
           rows={1}
           className="flex-1 px-4 py-2 rounded-xl bg-gray-50 text-sm focus:bg-white focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 resize-none"
         />
@@ -110,7 +115,8 @@ export function ChatInput({ failure, onSend, isProcessing, reconnecting, onStop,
         ) : (
           <button
             onClick={handleSend}
-            disabled={!text.trim()}
+            disabled={!!locked || !text.trim()}
+            aria-disabled={!!locked || !text.trim()}
             className="px-5 py-2.5 bg-blue-600 text-white text-sm rounded-xl hover:bg-blue-700 disabled:bg-gray-300 transition-colors font-medium shrink-0"
           >
             {retryId ? "重试" : "发送"}

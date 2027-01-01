@@ -602,7 +602,7 @@ export default function AdminApp() {
             ) : (
               <div className="flex-1 flex items-center justify-center text-gray-400">
                 <div className="text-center">
-                  <p className="text-lg mb-2">Graph Explorer</p>
+                  <p className="text-lg mb-2">FinTrace</p>
                   <p className="text-sm">选择一个会话或创建新会话开始探索</p>
                 </div>
               </div>

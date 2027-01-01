@@ -627,7 +627,7 @@ export function ShareView({ token }: Props) {
             </svg>
           </button>
           <span className="ml-2 text-sm font-medium text-gray-700 truncate">
-            {info?.label ?? "Graph Explorer"}
+            {info?.label ?? "FinTrace"}
           </span>
         </div>
         <ChatView

@@ -5,9 +5,12 @@ import { FindingCard } from "./FindingCard";
 import { ThreadTimeline } from "./ThreadTimeline";
 import { getInvestigationStatus } from "../research/model";
 
+/** 打开工作台：toolUseId 存在表示结果已落盘（可走报告路由、可分享）；缺省为流式临时结果 */
+export type OpenResearchHandler = (summary: ExplorationSummary, toolUseId?: string) => void;
+
 interface Props {
   message: ChatMessage;
-  onOpenResearch?: (summary: ExplorationSummary) => void;
+  onOpenResearch?: OpenResearchHandler;
 }
 
 export function MessageBubble({ message, onOpenResearch }: Props) {
@@ -58,7 +61,7 @@ export function MessageBubble({ message, onOpenResearch }: Props) {
   );
 }
 
-function ContentBlockView({ block, onOpenResearch }: { block: ChatContentBlock; onOpenResearch?: (summary: ExplorationSummary) => void }) {
+function ContentBlockView({ block, onOpenResearch }: { block: ChatContentBlock; onOpenResearch?: OpenResearchHandler }) {
   switch (block.type) {
     case "text":
       return (
@@ -106,7 +109,8 @@ function ContentBlockView({ block, onOpenResearch }: { block: ChatContentBlock; 
       }
       if (!summary) return null;
 
-      return <ExplorationResultInline summary={summary} onOpenResearch={onOpenResearch} />;
+      // 两种持久化形状（旧混合消息 / 新拆分消息）都带 tool_use_id：结果已落盘，可定位分享
+      return <ExplorationResultInline summary={summary} onOpenResearch={onOpenResearch ? (s) => onOpenResearch(s, block.tool_use_id) : undefined} />;
     }
 
     default:

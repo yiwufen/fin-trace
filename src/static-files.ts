@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve, normalize, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { PUBLIC_PAGE_HEADERS } from "./research-share-handler.js";
 
 // 包内 web/dist/ 目录 — 相对 dist/ 的上级目录
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -91,6 +92,26 @@ export function handleStatic(req: IncomingMessage, res: ServerResponse): boolean
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     res.end("Not Found");
     return true;
+  }
+
+  // 公开研报页壳（/report）：令牌只在 URL 片段，页面与数据均不缓存、不索引、不发 Referrer
+  if (path === "/report" || path.startsWith("/report/")) {
+    const indexPath = resolve(STATIC_ROOT, "index.html");
+    if (existsSync(indexPath)) {
+      const html = readFileSync(indexPath, "utf-8").replace(
+        "<head>",
+        '<head><meta name="robots" content="noindex, nofollow" />',
+      );
+      const content = Buffer.from(html, "utf-8");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": content.length,
+        ...PUBLIC_PAGE_HEADERS,
+      });
+      res.end(content);
+      return true;
+    }
+    return false;
   }
 
   // SPA fallback — 所有非文件路径返回 index.html

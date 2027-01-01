@@ -6,7 +6,7 @@
 //
 // 启动时自动检测 config.json，不存在则从 config.example.json 复制。
 
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, copyFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,8 +17,9 @@ import { handleA2ARequest } from "./a2a/handler.js";
 import { buildAgentCard } from "./a2a/agent-card.js";
 import { handleMcpRequest, initMcpServer } from "./mcp-server.js";
 import { readSettings, writeSettings } from "./settings-store.js";
-import { migrateUsers } from "./user-store.js";
+import { migrateUsers, UserStoreError } from "./user-store.js";
 import { migrateUserSessions } from "./auth/session.js";
+import { migrateResearchShares } from "./research-share-store.js";
 import { createLogger } from "./logger.js";
 import { startIntelligence, stopIntelligence } from "./intelligence/index.js";
 
@@ -60,6 +61,7 @@ async function main() {
   ensureConfig();
   migrateUsers();
   migrateUserSessions();
+  migrateResearchShares();
 
   // 公网部署若未设置 admin_token，自动生成并持久化（仅首次）
   // 这样管理端默认受保护；可在设置页查看/更新。
@@ -81,7 +83,24 @@ async function main() {
   const baseUrl = process.env.BASE_URL ?? `http://localhost:${port}`;
   const headless = process.env.HEADLESS === "true";
 
-  const httpServer = createServer(async (req, res) => {
+  // 请求处理统一包一层：任何处理器的异常都不能让服务退出（账号表故障 → 503，其它 → 500）。
+  // 账号存储故障在各写入口已映射为结构化 503；这里是兜底，保证服务继续运行、旧文件不被改写。
+  const httpServer = createServer((req, res) => {
+    void handleRequest(req, res).catch((err) => {
+      log.error({ err, url: req.url }, "请求处理失败");
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      const unavailable = err instanceof UserStoreError;
+      res.writeHead(unavailable ? 503 : 500, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(unavailable
+        ? { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" }
+        : { error: "Internal error" }));
+    });
+  });
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = req.url ?? "/";
 
     // 0. 健康检查（无需鉴权；容器 HEALTHCHECK 与部署脚本使用）
@@ -135,7 +154,7 @@ async function main() {
     // 6. Unknown route
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Not found" }));
-  });
+  }
 
   httpServer.listen(port, () => {
   log.info({ port, baseUrl }, "服务启动");

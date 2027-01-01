@@ -23,6 +23,7 @@
 //   GET  /api/public/token/:token       — 令牌信息（只读，不计次）
 //   POST /api/public/token/:token/chat  — 访客发消息（计次）
 //   GET  /api/public/token/:token/stream — 访客 SSE
+//   GET  /api/public/research-report    — 研报只读快照（Authorization: Bearer 片段凭据，仅 GET）
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -35,7 +36,8 @@ import {
   getSession,
   listSessions,
   updateSession,
-  deleteSession,
+  deleteSessionStrict,
+  SessionFileError,
   archiveSession,
   restoreSession,
   listArchivedSessions,
@@ -62,9 +64,10 @@ import {
   getAllTokenSessions,
   clearTokenSessions,
 } from "./share-store.js";
-import { listUsers, disableUser, setUserQuota, deleteUser, setUserPassword } from "./user-store.js";
+import { listUsers, disableUser, setUserQuota, deleteUser, setUserPassword, UserStoreError } from "./user-store.js";
 import { hashPassword } from "./auth/password.js";
 import { handleAccount } from "./account-handler.js";
+import { handlePublicResearchReport } from "./research-share-handler.js";
 import { handleUserMessage } from "./chat/loop.js";
 import { llmErrorSSEPayload } from "./llm/errors.js";
 import type { ChatMessage } from "./chat/types.js";
@@ -151,16 +154,18 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
   const partial: ChatMessage[] = [];
   let text = "";
   const tools = new Map<string, { name: string; input: Record<string, unknown> }>();
+  // 聊天轮次：同轮回复与工具结果带上与提问相同的 turn_id（取消 / 失败收尾路径也落盘这些消息）
+  const tag = (message: ChatMessage): ChatMessage => (chat ? { ...message, turn_id: explorationId } : message);
   function flushText() {
-    if (text) partial.push({ role: "assistant", content: text, created_at: new Date().toISOString() });
+    if (text) partial.push(tag({ role: "assistant", content: text, created_at: new Date().toISOString() }));
     text = "";
   }
   function recordTool(id: string, content: string, isError: boolean) {
     flushText();
     const created_at = new Date().toISOString();
     partial.push(
-      { role: "assistant", created_at, content: [{ type: "tool_use", id, ...(tools.get(id) ?? { name: "graph_explore", input: {} }) }] },
-      { role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] },
+      tag({ role: "assistant", created_at, content: [{ type: "tool_use", id, ...(tools.get(id) ?? { name: "graph_explore", input: {} }) }] }),
+      tag({ role: "user", created_at, content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] }),
     );
     tools.delete(id);
   }
@@ -182,7 +187,7 @@ function startRun(sessionId: string, explorationId: string, chat = false) {
       flushText();
       for (const id of tools.keys()) recordTool(id, message, true);
       if (run.committing) partial.length = 0;
-      partial.push({ role: "assistant", content: message, created_at: new Date().toISOString() });
+      partial.push(tag({ role: "assistant", content: message, created_at: new Date().toISOString() }));
       return partial.slice();
     },
     onCancel() {
@@ -431,6 +436,29 @@ export async function handleApiRequest(
       return true;
     }
 
+    // DELETE /api/sessions/:id — admin 删除：不走宽松预检，严格读取区分"不存在"（404）、
+    // "读不到 / 解析不了 / 结构无效"（503，文件保留）与"删不掉"（503，可重试）；删掉或已不存在 → 204
+    if (!match.action && req.method === "DELETE") {
+      let removed: boolean;
+      try {
+        removed = await deleteSessionStrict(match.sessionId);
+      } catch (err) {
+        if (err instanceof SessionFileError) {
+          log.warn({ err: err.message, sessionId: match.sessionId }, "会话文件暂无法删除");
+          sendJSON(res, 503, { error: "会话文件暂无法删除，请稍后重试", code: "session_file_unavailable" });
+          return true;
+        }
+        throw err;
+      }
+      if (!removed) {
+        sendJSON(res, 404, { error: "Session not found" });
+        return true;
+      }
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
+      return true;
+    }
+
     // /api/sessions/:id — 需要校验 session 存在
     const session = await getSession(match.sessionId);
     if (!session) {
@@ -438,7 +466,7 @@ export async function handleApiRequest(
       return true;
     }
 
-    // /api/sessions/:id (no action) — 详情 / 更新 / 删除
+    // /api/sessions/:id (no action) — 详情 / 更新
     if (!match.action) {
       if (req.method === "GET") {
         res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "application/json" });
@@ -451,13 +479,6 @@ export async function handleApiRequest(
         const updated = await updateSession(match.sessionId, patch);
         res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "application/json" });
         res.end(JSON.stringify(updated));
-        return true;
-      }
-      if (req.method === "DELETE") {
-        // 删除前先取消正在运行的任务
-        await deleteSession(match.sessionId);
-        res.writeHead(204, CORS_HEADERS);
-        res.end();
         return true;
       }
       sendJSON(res, 405, { error: "Method not allowed" });
@@ -1078,11 +1099,19 @@ export async function handleChat(
       if (opened === "conflict") return sendJSON(res, 409, { error: "请求标识与原消息不符" });
       if (opened === "pending") return sendJSON(res, 409, { error: "请求已接收，请稍后查看结果" });
       if (opened === "missing") return sendJSON(res, 404, { error: "Session not found" });
+      // 归档会话只读：未扣次、未落盘，提示先恢复
+      if (opened === "archived") return sendJSON(res, 409, { error: "会话已归档，请先恢复后再发送", code: "session_archived" });
       return sendJSON(res, 403, { error: "使用次数已用完", remaining: 0 });
     }
     history = opened;
   } catch (err) {
     finishRun(sessionId, run);
+    // 账号表故障（读取 / 写入）：发生在计费预留之前——未扣次、未落盘，映射为可重试的 503 而不是通用 500
+    if (err instanceof UserStoreError) {
+      log.warn({ err: err.message, sessionId }, "账号存储不可用，消息未提交");
+      sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+      return;
+    }
     log.error({ err, sessionId }, "持久化用户消息失败");
     sendJSON(res, 500, { error: "保存消息失败" });
     return;
@@ -1095,6 +1124,8 @@ export async function handleChat(
 
   if (signal.aborted) return;
   // 回复落盘后再通知完成，避免下一轮读到旧历史。
+  // 同一轮的回复与工具结果带上与提问相同的 turn_id：通知切片、断线恢复与重放都以"下一轮（不同 turn_id）"为界
+  const tagTurn = (list: ChatMessage[]) => list.map((item) => (item.turn_id ? item : { ...item, turn_id: turn }));
   handleUserMessage(history, message.trim(), (eventType, data) => {
     if (signal.aborted || eventType === "message_complete") return;
     run.capture(eventType, data);
@@ -1103,7 +1134,7 @@ export async function handleChat(
     .then(async (messages) => {
       if (signal.aborted) return;
       run.committing = true;
-      await appendChatMessages(sessionId, messages);
+      await appendChatMessages(sessionId, tagTurn(messages));
       if (!signal.aborted) broadcastSSE(sessionId, "message_complete", { messages });
     })
     .catch(async (err) => {
@@ -1114,7 +1145,7 @@ export async function handleChat(
       const reason = payload.kind ? "当前模型不可用：" + payload.error.replace(/^当前模型不可用：/, "") : "处理出错：" + payload.error;
       const terminal = run.terminal(reason);
       run.committing = true;
-      await appendChatMessages(sessionId, terminal)
+      await appendChatMessages(sessionId, tagTurn(terminal))
         .catch((error) => log.warn({ error, sessionId }, "保存聊天错误失败"));
       if (!signal.aborted) broadcastSSE(sessionId, "error", payload);
     })
@@ -1130,6 +1161,12 @@ async function handlePublic(
 ): Promise<void> {
   const url = req.url ?? "/";
   const path = url.split("?")[0];
+
+  // GET /api/public/research-report — 研报只读快照（Authorization: Bearer 片段凭据；不读 Cookie，仅 GET）
+  if (path === "/api/public/research-report") {
+    await handlePublicResearchReport(req, res);
+    return;
+  }
 
   // GET /api/public/demo — 展示会话（只读）
   if (path === "/api/public/demo" && req.method === "GET") {
@@ -1457,15 +1494,25 @@ async function handleAdminUsers(
       const body = await readBody(req);
       const { disabled, usage_limit, new_password } = JSON.parse(body || "{}");
       let updated = null;
-      if (typeof disabled === "boolean") {
-        updated = disableUser(userId, disabled);
-      }
-      if (typeof usage_limit === "number") {
-        updated = setUserQuota(userId, usage_limit);
-      }
-      if (typeof new_password === "string" && new_password.length >= 8) {
-        const passwordHash = await hashPassword(new_password);
-        updated = setUserPassword(userId, passwordHash);
+      try {
+        if (typeof disabled === "boolean") {
+          updated = disableUser(userId, disabled);
+        }
+        if (typeof usage_limit === "number") {
+          updated = setUserQuota(userId, usage_limit);
+        }
+        if (typeof new_password === "string" && new_password.length >= 8) {
+          const passwordHash = await hashPassword(new_password);
+          updated = setUserPassword(userId, passwordHash);
+        }
+      } catch (err) {
+        // 账号表暂不可读：不做任何改写，也不能把"读不到"当成空表
+        if (err instanceof UserStoreError) {
+          log.warn({ err, userId }, "账号表不可用，管理修改未写入");
+          sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+          return;
+        }
+        throw err;
       }
       if (!updated) {
         sendJSON(res, 404, { error: "用户不存在" });
@@ -1484,7 +1531,17 @@ async function handleAdminUsers(
       return;
     }
     if (req.method === "DELETE") {
-      const result = await deleteUser(userId);
+      let result: { deleted: boolean; sessions_cleaned: number };
+      try {
+        result = await deleteUser(userId);
+      } catch (err) {
+        if (err instanceof UserStoreError) {
+          log.warn({ err, userId }, "账号表不可用，用户未删除");
+          sendJSON(res, 503, { error: "账号存储不可用，请稍后再试", code: "user_store_unavailable" });
+          return;
+        }
+        throw err;
+      }
       if (!result.deleted) {
         sendJSON(res, 404, { error: "用户不存在" });
         return;

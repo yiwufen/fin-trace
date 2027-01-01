@@ -26,6 +26,8 @@ export interface Session {
   archived?: boolean;
   /** 归档时间（ISO） */
   archived_at?: string;
+  /** 所有者手动设置过标题（含恰好等于旧默认名的文本）；为 true 时不再自动改标题 */
+  title_explicit?: boolean;
 }
 
 export interface Exploration {
@@ -180,13 +182,14 @@ export async function listSessions(ownerId?: string): Promise<SessionSummary[]> 
 
 export async function updateSession(
   id: string,
-  patch: Partial<Pick<Session, "title">>,
+  patch: Partial<Pick<Session, "title" | "title_explicit">>,
 ): Promise<Session | null> {
   return ordered(id, async () => {
     const session = await readSession(id);
     if (!session) return null;
 
     if (patch.title !== undefined) session.title = patch.title;
+    if (patch.title_explicit !== undefined) session.title_explicit = patch.title_explicit;
     session.updated_at = new Date().toISOString();
 
     await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
@@ -203,6 +206,90 @@ export async function deleteSession(id: string): Promise<boolean> {
     } catch {
       return false;
     }
+  });
+}
+
+/** 会话文件读取 / 解析 / 删除失败（权限、I/O 等）：调用方应保留文件与账号索引并允许重试 */
+export class SessionFileError extends Error {
+  constructor(message: string, readonly cause: unknown) {
+    super(message);
+    this.name = "SessionFileError";
+  }
+}
+
+function isENOENT(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
+/**
+ * 严格读取会话记录：只有文件确实不存在（ENOENT）才返回 null；读取失败、JSON 解析失败或记录结构无效
+ * （所有者与归属无法可靠核对）都抛 SessionFileError，调用方必须保留数据。
+ * 合法旧格式（缺 owner_id、缺 messages）仍然接受；但必须是对象、id 与文件名一致、owner_id 若存在必须是字符串。
+ */
+async function readSessionStrict(id: string): Promise<Session | null> {
+  let raw: string;
+  try {
+    raw = await readFile(sessionPath(id), "utf-8");
+  } catch (err) {
+    if (isENOENT(err)) return null;
+    throw new SessionFileError(`会话文件读取失败：${(err as Error).message}`, err);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new SessionFileError(`会话文件解析失败：${(err as Error).message}`, err);
+  }
+  const invalid = (reason: string): SessionFileError => new SessionFileError(`会话文件格式无效：${reason}`, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw invalid("不是会话对象");
+  const session = parsed as Partial<Session>;
+  if (typeof session.id !== "string" || session.id !== id) throw invalid("id 与文件名不一致");
+  if (session.owner_id !== undefined && typeof session.owner_id !== "string") throw invalid("owner_id 类型错误");
+  if (session.explorations !== undefined && !Array.isArray(session.explorations)) throw invalid("explorations 类型错误");
+  if (session.messages !== undefined && !Array.isArray(session.messages)) throw invalid("messages 类型错误");
+  return session as Session;
+}
+
+async function unlinkSessionFile(id: string): Promise<boolean> {
+  try {
+    await unlink(sessionPath(id));
+    return true;
+  } catch (err) {
+    if (isENOENT(err)) return false;
+    throw new SessionFileError(`会话文件删除失败：${(err as Error).message}`, err);
+  }
+}
+
+/**
+ * 严格删除会话文件（admin 等无需核对归属的入口）：记录结构必须有效；
+ * 只有文件本就不存在才返回 false，其他读取 / 解析 / unlink 失败抛 SessionFileError，不能当成"已删除"。
+ * 确认是有效记录、即将删除时才取消该会话正在运行的任务。
+ */
+export async function deleteSessionStrict(id: string): Promise<boolean> {
+  return ordered(id, async () => {
+    const session = await readSessionStrict(id);
+    if (!session) return false;
+    cancelSession(id);
+    return unlinkSessionFile(id);
+  });
+}
+
+export type OwnedDeleteOutcome = "removed" | "missing" | "refused";
+
+/**
+ * 在会话的串行队列里一次完成：严格读取 → 归属校验 → 删除文件。
+ *   - "missing"：只有读取明确返回 ENOENT 才算文件不存在，调用方可据此补交账号索引（上次删除在提交前被打断）
+ *   - "refused"：文件存在且有效但不归调用方所有（owner_id 明确为他人），文件与运行中的任务都保留
+ *   - 读取失败、解析失败、记录结构无效（所有者无法可靠核对）或 unlink 失败：抛 SessionFileError，文件与索引都保留
+ * 只有确认归属、即将删除时才取消正在运行的调查；被拒绝的删除不影响运行中的任务。
+ */
+export async function deleteSessionIfOwned(id: string, owns: (session: Session) => boolean): Promise<OwnedDeleteOutcome> {
+  return ordered(id, async () => {
+    const session = await readSessionStrict(id);
+    if (!session) return "missing";
+    if (!owns(session)) return "refused";
+    cancelSession(id);
+    return (await unlinkSessionFile(id)) ? "removed" : "missing";
   });
 }
 
@@ -309,7 +396,9 @@ export function previousChat(messages: ChatMessage[], requestId: string, content
   if (start < 0) return;
   const first = messages[start];
   if (first.content !== content) return "conflict" as const;
-  const end = messages.findIndex((m, i) => i > start && !!m.turn_id);
+  // 同一轮的回复也带相同 turn_id：结束点是下一轮（不同 turn_id）的首条消息，与客户端切片规则一致
+  const turnId = first.turn_id;
+  const end = messages.findIndex((m, i) => i > start && !!m.turn_id && m.turn_id !== turnId);
   const through = end < 0 ? messages : messages.slice(0, end);
   if (through.length === start + 1) return "pending" as const;
   return { status: "replayed", turn_id: first.turn_id, messages: through };
@@ -320,15 +409,19 @@ export function beginChat(id: string, message: ChatMessage, reserve?: () => (() 
   return ordered(id, async () => {
     const session = await readSession(id);
     if (!session) return "missing" as const;
-    // 与扣额、提问落盘共用串行队列，避免查重后另一请求抢先接单。
+    // 已付费请求的重放/挂起仍按原顺序处理（只读历史，不新增扣次）
     if (message.request_id) {
       const previous = previousChat(session.messages, message.request_id, String(message.content));
       if (previous) return previous;
     }
+    // 归档会话只读：在扣额与提问落盘之前识别，避免归档期间仍产生付费请求
+    if (session.archived === true) return "archived" as const;
+    // 与扣额、提问落盘共用串行队列，避免查重后另一请求抢先接单。
     const refund = reserve?.();
     if (refund === null) return "exhausted" as const;
     const history = session.messages.slice();
-    if (session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title)) {
+    // 只有未手动命名的会话才自动取首条提问作标题
+    if (!session.title_explicit && (session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title))) {
       session.title = String(message.content).slice(0, 40);
     }
     session.messages.push(message);
