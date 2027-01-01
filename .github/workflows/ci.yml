@@ -23,6 +23,7 @@ env:
 
 jobs:
   verify:
+    name: FinTrace CI (typecheck, tests, image scan)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
