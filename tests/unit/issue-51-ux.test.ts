@@ -197,9 +197,11 @@ test("源码契约：Shell 返回入口桌面与移动端都显示并按来源�
   assert.ok(shell.includes("aria-label={`返回${back.label}`}"));
   assert.ok(shell.includes("返回{back.label}"));
   const start = shell.indexOf("{back ? (");
-  const end = shell.indexOf(") : (", start);
-  assert.ok(start >= 0 && end > start);
-  assert.ok(!shell.slice(start, end).includes("md:hidden"), "返回按钮不能只在移动端显示");
+  // #74 起返回分支后还有 headerLead 分支（移动端抽屉入口）：只检查返回按钮本身
+  const buttonStart = shell.indexOf("<button", start);
+  const end = shell.indexOf("</button>", buttonStart);
+  assert.ok(start >= 0 && buttonStart > start && end > buttonStart);
+  assert.ok(!shell.slice(buttonStart, end).includes("md:hidden"), "返回按钮不能只在移动端显示");
 
   const appShell = read("web/src/workspace/AppShell.tsx");
   assert.ok(appShell.includes('resolveBackTarget(path, "/app/watchlist")'));

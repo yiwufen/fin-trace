@@ -210,6 +210,8 @@ export interface EvidenceRecord {
   cluster_id?: string;
   source_step?: number;
   event_data_type?: "structural_fact" | "streaming_snapshot" | "aggregate_metric" | "unknown";
+  /** 可公开确认的来源链接（http/https 绝对地址）；上游目前不提供，渲染前须经 safeSourceUrl 过滤 */
+  source_url?: string;
 }
 
 export interface ExplorationSummary {
@@ -228,6 +230,29 @@ export interface ExplorationSummary {
   reliability_note?: string | null;
   /** 供工作台核验的引用证据；不注入外层 LLM 上下文。 */
   evidence_records?: EvidenceRecord[];
+}
+
+// ─── 研报引用与公开快照（fin-trace #74）───
+
+/** 已持久化研报的引用：会话 ID + graph_explore 的 tool_use_id；仅供账号页使用 */
+export interface ReportRef {
+  sessionId: string;
+  toolUseId: string;
+}
+
+/** 公开只读快照：服务端逐层白名单投影，字段与 ExplorationSummary 同名以便共用渲染 */
+export interface ResearchReportSnapshot {
+  version: 1;
+  generated_at: string;
+  goal: string;
+  seed_entities: string[];
+  stats: ExplorationSummary["stats"];
+  reliability_note: string | null;
+  findings: Finding[];
+  event_threads: EventThread[];
+  evidence_records: EvidenceRecord[];
+  /** 投影时的截断/剔除说明 */
+  notes: string[];
 }
 
 // ─── 聊天 SSE 事件类型 ───

@@ -19,6 +19,7 @@ import { handleMcpRequest, initMcpServer } from "./mcp-server.js";
 import { readSettings, writeSettings } from "./settings-store.js";
 import { migrateUsers } from "./user-store.js";
 import { migrateUserSessions } from "./auth/session.js";
+import { migrateResearchShares } from "./research-share-store.js";
 import { createLogger } from "./logger.js";
 import { startIntelligence, stopIntelligence } from "./intelligence/index.js";
 
@@ -60,6 +61,7 @@ async function main() {
   ensureConfig();
   migrateUsers();
   migrateUserSessions();
+  migrateResearchShares();
 
   // 公网部署若未设置 admin_token，自动生成并持久化（仅首次）
   // 这样管理端默认受保护；可在设置页查看/更新。

@@ -23,6 +23,7 @@
 //   GET  /api/public/token/:token       — 令牌信息（只读，不计次）
 //   POST /api/public/token/:token/chat  — 访客发消息（计次）
 //   GET  /api/public/token/:token/stream — 访客 SSE
+//   GET  /api/public/research-report    — 研报只读快照（Authorization: Bearer 片段凭据，仅 GET）
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -65,6 +66,7 @@ import {
 import { listUsers, disableUser, setUserQuota, deleteUser, setUserPassword } from "./user-store.js";
 import { hashPassword } from "./auth/password.js";
 import { handleAccount } from "./account-handler.js";
+import { handlePublicResearchReport } from "./research-share-handler.js";
 import { handleUserMessage } from "./chat/loop.js";
 import { llmErrorSSEPayload } from "./llm/errors.js";
 import type { ChatMessage } from "./chat/types.js";
@@ -1078,6 +1080,8 @@ export async function handleChat(
       if (opened === "conflict") return sendJSON(res, 409, { error: "请求标识与原消息不符" });
       if (opened === "pending") return sendJSON(res, 409, { error: "请求已接收，请稍后查看结果" });
       if (opened === "missing") return sendJSON(res, 404, { error: "Session not found" });
+      // 归档会话只读：未扣次、未落盘，提示先恢复
+      if (opened === "archived") return sendJSON(res, 409, { error: "会话已归档，请先恢复后再发送", code: "session_archived" });
       return sendJSON(res, 403, { error: "使用次数已用完", remaining: 0 });
     }
     history = opened;
@@ -1130,6 +1134,12 @@ async function handlePublic(
 ): Promise<void> {
   const url = req.url ?? "/";
   const path = url.split("?")[0];
+
+  // GET /api/public/research-report — 研报只读快照（Authorization: Bearer 片段凭据；不读 Cookie，仅 GET）
+  if (path === "/api/public/research-report") {
+    await handlePublicResearchReport(req, res);
+    return;
+  }
 
   // GET /api/public/demo — 展示会话（只读）
   if (path === "/api/public/demo" && req.method === "GET") {

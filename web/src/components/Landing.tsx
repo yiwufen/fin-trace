@@ -46,7 +46,7 @@ export function Landing() {
         <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <BrandLogo className="w-7 h-7" />
-            <span className="font-semibold text-gray-800">Graph Explorer</span>
+            <span className="font-semibold text-gray-800">FinTrace</span>
           </div>
           <a
             href="/login"
@@ -112,7 +112,7 @@ export function Landing() {
         </Suspense>
         {researchSummary && (
           <Suspense fallback={null}>
-            <ResearchWorkbench summary={researchSummary} onClose={() => setResearchSummary(null)} />
+            <ResearchWorkbench summary={researchSummary} reportRef={null} shareEnabled={false} backLabel="关闭演示" onBack={() => setResearchSummary(null)} />
           </Suspense>
         )}
       </section>
@@ -135,7 +135,7 @@ export function Landing() {
       </section>
 
       <footer className="border-t border-gray-200 py-6 text-center">
-        <p className="text-xs text-gray-400">Graph Explorer · 金融知识图谱关系推理</p>
+        <p className="text-xs text-gray-400">FinTrace · 金融知识图谱关系推理</p>
       </footer>
     </div>
   );

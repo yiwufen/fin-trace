@@ -30,7 +30,12 @@ interface Props {
   onFollowUp?: (prompt: string) => void;
   /** 移动端选中证据后把面板滚动到可视区 */
   scrollRef?: Ref<HTMLElement>;
+  /** 单栏布局下返回报告原阅读位置 */
+  onBackToReport?: () => void;
 }
+
+import { EntityLink } from "./EntityLink";
+import { copyToClipboard } from "./report-export";
 
 const DATA_TYPE_LABELS: Record<string, string> = {
   structural_fact: "结构性事实",
@@ -40,11 +45,12 @@ const DATA_TYPE_LABELS: Record<string, string> = {
 };
 
 export function ResearchEvidencePanel({
-  summary, paths, evidenceIndex, selection, onSelectionChange, onFollowUp, scrollRef,
+  summary, paths, evidenceIndex, selection, onSelectionChange, onFollowUp, scrollRef, onBackToReport,
 }: Props) {
   const [tab, setTab] = useState<"evidence" | "assistant">("evidence");
   const [question, setQuestion] = useState("");
   const [copied, setCopied] = useState(false);
+  const [copyHint, setCopyHint] = useState("");
 
   const finding = selection && selection.type === "finding"
     ? (Array.isArray(summary?.findings) ? summary.findings : []).find((item) => item.id === selection.findingId)
@@ -79,21 +85,25 @@ export function ResearchEvidencePanel({
 
   async function copyQuestion() {
     if (!question.trim()) return;
-    try {
-      await navigator.clipboard.writeText(question);
+    // 剪贴板不可用时不静默：提示用户在文本框中手动复制
+    const result = await copyToClipboard(question);
+    if (result === "copied") {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      setCopied(false);
+    } else {
+      setCopyHint("剪贴板不可用，请选中上方文本手动复制。");
     }
   }
 
   return (
     <aside className="research-inspector" aria-label="证据与研究助手" ref={scrollRef}>
       <div className="research-inspector-tabs" role="tablist" aria-label="右侧面板">
-        <button role="tab" aria-selected={tab === "evidence"} onClick={() => setTab("evidence")}>证据详情</button>
-        <button role="tab" aria-selected={tab === "assistant"} onClick={() => setTab("assistant")}>AI 研究助手</button>
+        <button type="button" role="tab" aria-selected={tab === "evidence"} onClick={() => setTab("evidence")}>证据详情</button>
+        <button type="button" role="tab" aria-selected={tab === "assistant"} onClick={() => setTab("assistant")}>AI 研究助手</button>
       </div>
+      {onBackToReport && (
+        <button type="button" className="rw-back-link" onClick={onBackToReport}>← 回到报告位置</button>
+      )}
 
       {tab === "evidence" ? (
         <div className="research-inspector-content" role="tabpanel">
@@ -215,7 +225,9 @@ export function ResearchEvidencePanel({
           <p className="research-assistant-note">
             追问会先回填到输入框，不会自动发送或消耗额度。发送前可继续修改。
           </p>
+          {copyHint && <p className="research-inline-warning" role="status">{copyHint}</p>}
           <button
+            type="button"
             className="research-button"
             disabled={!question.trim()}
             onClick={() => onFollowUp ? onFollowUp(question.trim()) : copyQuestion()}
@@ -245,7 +257,7 @@ function EvidenceCard({ kuId, record }: {
   return (
     <article className="research-evidence-card">
       <div className="research-evidence-heading">
-        <span>{record.entity || "实体未提供"}</span>
+        <span>{record.entity ? <EntityLink name={record.entity} /> : "实体未提供"}</span>
         <span>{formatEventDate(record.timestamp)}</span>
       </div>
       <code>{kuId}</code>

@@ -1,4 +1,4 @@
-// Graph Explorer Service Worker
+// FinTrace Service Worker
 //
 // 职责:
 //   1. App Shell 预缓存（index.html + 构建产物 hash 资源）
@@ -30,11 +30,13 @@ const PRECACHE_URLS = [
 ];
 
 // 不应被 SW 拦截的路径（必须实时回源）
+// /report 为公开研报页：壳与数据都不走缓存，撤销后的链接不能从离线缓存取回旧页面
 const NEVER_CACHE = [
   "/api/",
   "/a2a",
   "/mcp",
   "/.well-known/",
+  "/report",
 ];
 
 function shouldNeverCache(url) {

@@ -26,6 +26,8 @@ export interface Session {
   archived?: boolean;
   /** 归档时间（ISO） */
   archived_at?: string;
+  /** 所有者手动设置过标题（含恰好等于旧默认名的文本）；为 true 时不再自动改标题 */
+  title_explicit?: boolean;
 }
 
 export interface Exploration {
@@ -180,13 +182,14 @@ export async function listSessions(ownerId?: string): Promise<SessionSummary[]> 
 
 export async function updateSession(
   id: string,
-  patch: Partial<Pick<Session, "title">>,
+  patch: Partial<Pick<Session, "title" | "title_explicit">>,
 ): Promise<Session | null> {
   return ordered(id, async () => {
     const session = await readSession(id);
     if (!session) return null;
 
     if (patch.title !== undefined) session.title = patch.title;
+    if (patch.title_explicit !== undefined) session.title_explicit = patch.title_explicit;
     session.updated_at = new Date().toISOString();
 
     await writeFile(sessionPath(id), JSON.stringify(session, null, 2), "utf-8");
@@ -320,15 +323,19 @@ export function beginChat(id: string, message: ChatMessage, reserve?: () => (() 
   return ordered(id, async () => {
     const session = await readSession(id);
     if (!session) return "missing" as const;
-    // 与扣额、提问落盘共用串行队列，避免查重后另一请求抢先接单。
+    // 已付费请求的重放/挂起仍按原顺序处理（只读历史，不新增扣次）
     if (message.request_id) {
       const previous = previousChat(session.messages, message.request_id, String(message.content));
       if (previous) return previous;
     }
+    // 归档会话只读：在扣额与提问落盘之前识别，避免归档期间仍产生付费请求
+    if (session.archived === true) return "archived" as const;
+    // 与扣额、提问落盘共用串行队列，避免查重后另一请求抢先接单。
     const refund = reserve?.();
     if (refund === null) return "exhausted" as const;
     const history = session.messages.slice();
-    if (session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title)) {
+    // 只有未手动命名的会话才自动取首条提问作标题
+    if (!session.title_explicit && (session.title === "新会话" || session.title === "会话" || /^访客-/.test(session.title))) {
       session.title = String(message.content).slice(0, 40);
     }
     session.messages.push(message);

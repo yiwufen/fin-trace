@@ -1,4 +1,5 @@
 import type { EventThread } from "../types";
+import { EntityLink } from "../research/EntityLink";
 
 interface Props {
   thread: EventThread;
@@ -33,8 +34,8 @@ export function ThreadTimeline({ thread }: Props) {
         {thread.confidence.toUpperCase()}
       </span>
 
-      {/* Time span */}
-      {thread.time_span.earliest && (
+      {/* Time span（旧摘要可能没有 time_span，缺失时不显示而不是整页崩溃） */}
+      {thread.time_span?.earliest && thread.time_span?.latest && (
         <p className="text-xs text-gray-400 mt-1">
           {thread.time_span.earliest.slice(0, 10)} ~ {thread.time_span.latest.slice(0, 10)}
         </p>
@@ -55,7 +56,7 @@ export function ThreadTimeline({ thread }: Props) {
                 <span className="text-xs text-gray-400 shrink-0">
                   {event.timestamp ? event.timestamp.slice(0, 10) : ""}
                 </span>
-                <span className="text-xs font-medium text-gray-700">{event.entity}</span>
+                <span className="text-xs font-medium text-gray-700 min-w-0"><EntityLink name={event.entity} /></span>
                 <span className="text-xs text-gray-400">{event.event_type}</span>
               </div>
               <p className="text-xs text-gray-600 mt-0.5">{event.description}</p>

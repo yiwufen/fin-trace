@@ -13,6 +13,7 @@ import {
   findUserByEmail, getUser, createUser, listUsers,
   incrementUserUsage, refundUserUsage, disableUser, setUserQuota, deleteUser,
   createUserSession, listUserSessions, getUserSession, deleteUserSession, renameUserSession,
+  archiveUserSession, restoreUserSession,
   type User,
 } from "./user-store.js";
 import { hashPassword, verifyPassword, validatePasswordStrength } from "./auth/password.js";
@@ -25,6 +26,7 @@ import { readSettings } from "./settings-store.js";
 import { createLogger } from "./logger.js";
 import { handleIntelligenceRequest } from "./intelligence/handler.js";
 import { getIntelligence } from "./intelligence/index.js";
+import { handleResearchShareManage } from "./research-share-handler.js";
 
 // 从 api.ts 复用的工具
 import { sendJSON, readBody, CORS_HEADERS, handleChat, handleCancel, handleSSE, currentTurn, isExplorationRunning } from "./api.js";
@@ -133,6 +135,7 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
 
   // GET /api/account/me
   if (path === "/api/account/me" && req.method === "GET") {
+    // 只含活动会话；归档列表经 GET /sessions?archived=1 单独读取
     const sessions = await listUserSessions(user.id);
     const intelligence = getIntelligence();
     sendJSON(res, 200, {
@@ -146,11 +149,12 @@ export async function handleAccount(req: IncomingMessage, res: ServerResponse): 
 
   // ─── 用户会话管理 ───
 
-  // GET /api/account/sessions — 列表
+  // GET /api/account/sessions — 列表（缺省只含活动会话；?archived=1 为归档列表）
   const sessionsListMatch = path === "/api/account/sessions";
   if (sessionsListMatch && req.method === "GET") {
-    const sessions = await listUserSessions(user.id);
-    res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "application/json" });
+    const archived = new URL(url, "http://localhost").searchParams.get("archived") === "1";
+    const sessions = await listUserSessions(user.id, { archived });
+    res.writeHead(200, { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify(sessions));
     return;
   }
@@ -304,6 +308,39 @@ async function handleSessionAction(
   sessionId: string,
   sub: string | undefined,
 ): Promise<void> {
+  // POST /api/account/sessions/:id/archive — 归档（幂等；运行中的调查返回 409，任务结束后再归档）
+  if (sub === "archive" && req.method === "POST") {
+    const result = await archiveUserSession(user.id, sessionId);
+    if (result === "missing") {
+      sendJSON(res, 404, { error: "会话不存在" });
+      return;
+    }
+    if (result === "running") {
+      sendJSON(res, 409, { error: "会话仍有调查在进行，请等待任务结束后再归档", code: "session_running" });
+      return;
+    }
+    sendJSON(res, 200, { archived: true, already: result === "already" });
+    return;
+  }
+
+  // POST /api/account/sessions/:id/restore — 恢复归档（幂等）
+  if (sub === "restore" && req.method === "POST") {
+    const result = await restoreUserSession(user.id, sessionId);
+    if (result === "missing") {
+      sendJSON(res, 404, { error: "会话不存在" });
+      return;
+    }
+    sendJSON(res, 200, { restored: true, already: result === "already" });
+    return;
+  }
+
+  // /api/account/sessions/:id/reports/:reportId/share — 研报只读分享管理（GET 状态/预览、POST 创建/换链、DELETE 撤销）
+  const shareMatch = sub?.match(/^reports\/([^/]+)\/share$/);
+  if (shareMatch) {
+    await handleResearchShareManage(req, res, user, sessionId, decodeURIComponent(shareMatch[1]), req.url ?? "/");
+    return;
+  }
+
   // GET /api/account/sessions/:id/messages — 获取会话消息
   if (sub === "messages" && req.method === "GET") {
     const session = await getUserSession(user.id, sessionId);
@@ -356,6 +393,7 @@ async function handleSessionAction(
   }
 
   // PATCH /api/account/sessions/:id — 重命名（情报页"深入调查"复用空会话时使用；归属已在上层校验）
+  // 手动命名写入显式标题标志，之后首条提问不再覆盖标题
   if (!sub && req.method === "PATCH") {
     const body = await readBody(req);
     let title: unknown;

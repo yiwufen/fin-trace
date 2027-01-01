@@ -1,11 +1,13 @@
 import type { SendFailure } from "../chat-send";
 import { useCallback, useMemo, useRef, useEffect, useState } from "react";
-import type { ChatMessage, TurnSegment, ToolSegment } from "../types";
+import type { ChatMessage, TurnSegment, ToolSegment, ExplorationSummary, ReportRef } from "../types";
 import { MessageBubble, ExplorationResultInline } from "./MessageBubble";
 import { MarketCard } from "./MarketCard";
 import { ChatInput } from "./ChatInput";
 import { StreamingText } from "./StreamingText";
 import { StepProgress } from "./StepProgress";
+import { TurnProgress } from "./TurnProgress";
+import { deriveTurnProgress } from "../turn-progress";
 import { ResearchWorkbench } from "../research/ResearchWorkbench";
 import { buildChatSuggestions, type ChatSuggestion } from "./chatSuggestions";
 
@@ -24,9 +26,14 @@ interface Props {
   onDraftConsumed?: () => void;
   /** 用户已关注的公司名（由 UserApp 读取关注列表传入），用于生成空态场景卡片 */
   watchedCompanies?: string[];
+  /** 已持久化研报：切到工作区内的报告路由（可分享）；缺省时只能打开只读弹层 */
+  onOpenReport?: (ref: ReportRef) => void;
+  /** 本轮计时（起点 / 终态），由 UserApp 维护 */
+  turnTiming?: { startedAt: number | null; finishedAt: number | null };
 }
 
 export function ChatView({
+  sessionId,
   messages,
   isProcessing,
   segments,
@@ -37,15 +44,20 @@ export function ChatView({
   draft,
   onDraftConsumed,
   watchedCompanies,
+  onOpenReport,
+  turnTiming,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [researchSummary, setResearchSummary] = useState<import("../types").ExplorationSummary | null>(null);
+  // 流式结果（尚未落盘）的只读弹层：可阅读、复制、打印，不能分享
+  const [researchSummary, setResearchSummary] = useState<ExplorationSummary | null>(null);
   const [researchDraft, setResearchDraft] = useState("");
   // 每点一次场景卡片都递增，保证连续点同一张卡片也能重新填入输入框
   const [draftSeq, setDraftSeq] = useState(0);
   const effectiveDraft = researchDraft || draft || "";
   const suggestions = useMemo<ChatSuggestion[]>(() => buildChatSuggestions(watchedCompanies ?? []), [watchedCompanies]);
   const personalized = useMemo(() => (watchedCompanies ?? []).some((name) => name.trim().length > 0), [watchedCompanies]);
+  // 阶段进度：只读取已落到 segments 的结果；重连中用不定进度
+  const progress = useMemo(() => deriveTurnProgress(segments, { processing: isProcessing, reconnecting }), [segments, isProcessing, reconnecting]);
   const pickSuggestion = useCallback((prompt: string) => {
     setResearchSummary(null);
     setResearchDraft(prompt);
@@ -61,6 +73,11 @@ export function ChatView({
     setResearchDraft("");
     setResearchSummary(null);
   }, [draft]);
+  // 历史消息里的结果卡：带 tool_use_id 的一律走报告路由（可分享）；流式段只能开只读弹层
+  const openPersisted = useCallback((summary: ExplorationSummary, toolUseId?: string) => {
+    if (toolUseId && onOpenReport) { onOpenReport({ sessionId, toolUseId }); return; }
+    setResearchSummary(summary);
+  }, [onOpenReport, sessionId]);
 
   // 自动滚到底部
   useEffect(() => {
@@ -80,7 +97,7 @@ export function ChatView({
           <div className="max-w-3xl mx-auto px-4 py-4 space-y-4">
             {/* 历史消息 */}
             {messages.map((msg, i) => (
-              <MessageBubble key={i} message={msg} onOpenResearch={setResearchSummary} />
+              <MessageBubble key={i} message={msg} onOpenResearch={openPersisted} />
             ))}
 
             {/* 实时流式 segments */}
@@ -97,7 +114,7 @@ export function ChatView({
                     );
                   }
                   // tool segment
-                  return <ExplorationBlock key={seg.tool_use_id} segment={seg} onOpenResearch={setResearchSummary} />;
+                  return <ExplorationBlock key={seg.tool_use_id} segment={seg} onOpenResearch={openPersisted} />;
                 })}
               </div>
             )}
@@ -119,11 +136,15 @@ export function ChatView({
         )}
       </div>
 
+      <TurnProgress progress={progress} startedAt={turnTiming?.startedAt ?? null} finishedAt={turnTiming?.finishedAt ?? null} processing={isProcessing} />
       <ChatInput failure={failure} onSend={onSend} isProcessing={isProcessing} reconnecting={reconnecting} onStop={onStop} draft={effectiveDraft} draftKey={draftSeq} onDraftConsumed={consumeResearchDraft} />
       {researchSummary && (
         <ResearchWorkbench
           summary={researchSummary}
-          onClose={() => setResearchSummary(null)}
+          reportRef={null}
+          shareEnabled={false}
+          backLabel="关闭"
+          onBack={() => setResearchSummary(null)}
           onFollowUp={(prompt) => { setResearchDraft(prompt); setResearchSummary(null); }}
         />
       )}
@@ -145,7 +166,7 @@ function EmptyState({ suggestions, personalized, onPick }: {
             <path d="M27 10L14 27h7l-2 11 13-17h-7l2-11z" fill="#fff" />
           </svg>
         </div>
-        <h2 className="text-lg font-semibold text-gray-700">Graph Explorer</h2>
+        <h2 className="text-lg font-semibold text-gray-700">FinTrace</h2>
         <p className="text-sm text-gray-400 max-w-md mx-auto">
           描述你想探索的问题，Agent 会在金融知识图谱上进行多跳推理
         </p>
@@ -184,7 +205,7 @@ function EmptyState({ suggestions, personalized, onPick }: {
 
 // ─── 实时探索块 — 单次 graph_explore 调用的完整生命周期 ───
 
-function ExplorationBlock({ segment, onOpenResearch }: { segment: ToolSegment; onOpenResearch: (summary: import("../types").ExplorationSummary) => void }) {
+function ExplorationBlock({ segment, onOpenResearch }: { segment: ToolSegment; onOpenResearch: (summary: ExplorationSummary, toolUseId?: string) => void }) {
   const isRunning = segment.status === "running";
   if (segment.result && "kind" in segment.result) return <MarketCard result={segment.result} />;
   if (segment.tool_name !== "graph_explore") {

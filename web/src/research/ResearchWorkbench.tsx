@@ -1,60 +1,50 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+// 调查工作台 — 可嵌入的报告视图（#74）
+//
+// 两种承载方式，同一实现：
+//   - 嵌入（embedded）：登录工作区路由 /app/research/:id?report=<toolUseId>，在常驻外壳的内容区内呈现，主导航常驻
+//   - portal（缺省）：落地页 demo 与流式结果的全屏弹层（焦点陷阱 + 滚动锁）
+// 正文复用 ReportContent；侧栏导航 / 证据面板 / 关系路径按内容区可用宽度在容器查询下切换单双三栏。
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { ExplorationSummary } from "../types";
 import {
-  buildEvidenceIndex,
-  buildResearchPaths,
-  createFindingFollowUpPrompt,
-  defaultPathSelection,
-  formatEventDate,
-  getInvestigationStatus,
-  CATEGORY_LABELS,
-  CONFIDENCE_LABELS,
-  type ResearchPath,
+  buildEvidenceIndex, buildResearchPaths, defaultPathSelection,
+  CATEGORY_LABELS, CONFIDENCE_LABELS, type ResearchPath,
 } from "./model";
 import { RelationshipPath } from "./RelationshipPath";
 import { ResearchEvidencePanel, type ResearchSelection } from "./ResearchEvidencePanel";
+import { ReportContent } from "./ReportContent";
+import { ReportToolbar, PRINT_HINT, type ReportRef } from "./ReportToolbar";
+import { usePrintReport, PrintDocument } from "./PrintDocument";
+import { useEscapeToClose } from "./useEscapeClose";
 import "./ResearchWorkbench.css";
 
 interface Props {
   summary: ExplorationSummary;
-  onClose: () => void;
+  /** 已持久化研报引用；流式结果为 null */
+  reportRef: ReportRef;
+  /** 快照投影说明（公开快照） */
+  notes?: string[];
+  /** 返回对话 / 关闭 */
+  onBack: () => void;
+  backLabel?: string;
   onFollowUp?: (prompt: string) => void;
+  /** 所在环境是否提供分享管理 */
+  shareEnabled?: boolean;
+  shareDisabledReason?: string;
+  /** 嵌入外壳内容区（无 portal） */
+  embedded?: boolean;
 }
 
-const STATUS_ICONS: Record<string, string> = { complete: "✓", limited: "!", unavailable: "×", cancelled: "−" };
+export function ResearchWorkbench(props: Props) {
+  if (props.embedded) return <WorkbenchBody {...props} />;
+  return <WorkbenchPortal onBack={props.onBack}><WorkbenchBody {...props} /></WorkbenchPortal>;
+}
 
-export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
-  const findings = Array.isArray(summary?.findings) ? summary.findings : [];
-  const seedEntities = Array.isArray(summary?.seed_entities) ? summary.seed_entities : [];
-  const stats = summary?.stats;
-  const goal = summary?.goal ?? "未命名调查";
-  const [tab, setTab] = useState<"report" | "paths">("report");
-  const [activePathIndex, setActivePathIndex] = useState(0);
-  const [selection, setSelection] = useState<ResearchSelection | null>(() =>
-    findings[0] ? { type: "finding", findingId: findings[0].id } : null,
-  );
+function WorkbenchPortal({ onBack, children }: { onBack: () => void; children: ReactNode }) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  const inspectorRef = useRef<HTMLElement>(null);
-  const paths = useMemo(() => buildResearchPaths(summary), [summary]);
-  const evidenceIndex = useMemo(() => buildEvidenceIndex(summary), [summary]);
-  const status = getInvestigationStatus(summary);
-  const activePath = paths[activePathIndex];
-
-  // 单栏布局（≤980px）下证据面板在整份报告之后，选中后必须主动滚到面板。
-  // 挂载时的默认选中不算用户操作，否则手机上一打开就停在页面底部。
-  const previousSelectionRef = useRef(selection);
-  useEffect(() => {
-    const changed = previousSelectionRef.current !== selection;
-    previousSelectionRef.current = selection;
-    if (!changed || !selection) return;
-    if (typeof window === "undefined" || window.innerWidth > 980) return;
-    const timer = window.setTimeout(() => {
-      inspectorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [selection]);
-
+  // Escape 在 document 上监听：弹层内任何重渲染都可能让焦点落回 body
+  useEscapeToClose(onBack);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const previousOverflow = document.body.style.overflow;
@@ -66,27 +56,69 @@ export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
       previous?.focus();
     };
   }, []);
-
-  function onKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-      return;
-    }
+  function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.key !== "Tab" || !dialogRef.current) return;
-    const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    )).filter((element) => element.offsetParent !== null);
+    const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      .filter((element) => element.offsetParent !== null);
     if (focusable.length === 0) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+  return createPortal(
+    <div className="research-workbench-portal" ref={dialogRef} role="dialog" aria-modal="true" aria-label="调查工作台" tabIndex={-1} onKeyDown={onKeyDown}>
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+function WorkbenchBody({ summary, reportRef, notes, onBack, backLabel = "返回对话", onFollowUp, shareEnabled = false, shareDisabledReason, embedded }: Props) {
+  const findings = Array.isArray(summary?.findings) ? summary.findings : [];
+  const goal = summary?.goal ?? "未命名调查";
+  const [tab, setTab] = useState<"report" | "paths">("report");
+  const [activePathIndex, setActivePathIndex] = useState(0);
+  const [selection, setSelection] = useState<ResearchSelection | null>(() =>
+    findings[0] ? { type: "finding", findingId: findings[0].id } : null,
+  );
+  const mainRef = useRef<HTMLElement>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
+  const returnScroll = useRef<number | null>(null);
+  const paths = useMemo(() => buildResearchPaths(summary), [summary]);
+  const evidenceIndex = useMemo(() => buildEvidenceIndex(summary), [summary]);
+  const { print, printing } = usePrintReport();
+  const activePath = paths[activePathIndex];
+
+  // 单栏布局下证据面板在整份报告之后：用户选中后滚到面板，并记住原阅读位置以便返回。
+  const previousSelectionRef = useRef(selection);
+  useEffect(() => {
+    const changed = previousSelectionRef.current !== selection;
+    previousSelectionRef.current = selection;
+    if (!changed || !selection) return;
+    const inspector = inspectorRef.current;
+    const main = mainRef.current;
+    if (!inspector || !main) return;
+    // 面板位于主区下方即为堆叠布局（不依赖窗口宽度，嵌入与 portal 都适用）
+    const stacked = inspector.getBoundingClientRect().top >= main.getBoundingClientRect().bottom - 1;
+    if (!stacked) return;
+    returnScroll.current = embedded ? main.scrollTop : window.scrollY;
+    const timer = window.setTimeout(() => {
+      inspector.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [selection, embedded]);
+
+  function backToReadingPosition() {
+    const main = mainRef.current;
+    if (!main) return;
+    if (embedded) {
+      main.scrollTop = returnScroll.current ?? 0;
+    } else {
+      window.scrollTo({ top: returnScroll.current ?? 0, behavior: "smooth" });
     }
+    const card = selection?.type === "finding" ? document.getElementById(`finding-${selection.findingId}`) : null;
+    (card?.querySelector<HTMLElement>("h3, h4, button") ?? card)?.focus?.();
   }
 
   function openPath(index: number) {
@@ -104,139 +136,86 @@ export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
     if (nextSelection) setSelection(nextSelection);
   }
 
-  function followFinding(findingId: string) {
-    const finding = findings.find((item) => item.id === findingId);
-    if (finding && onFollowUp) onFollowUp(createFindingFollowUpPrompt(summary, finding));
-  }
-
-  return createPortal(
-    <div className="research-workbench" ref={dialogRef} role="dialog" aria-modal="true" aria-label="调查工作台" tabIndex={-1} onKeyDown={onKeyDown}>
-      <header className="research-header">
-        <div className="research-brand">
-          <span className="research-brand-symbol" aria-hidden="true">研</span>
-          <div><strong>调查工作台</strong><span>GRAPH EXPLORER · V2.0</span></div>
+  return (
+    <div className={`report-workbench${embedded ? " embedded" : ""}`} data-testid="research-workbench">
+      <header className="rw-header">
+        <div className="rw-brand">
+          <span className="rw-brand-symbol" aria-hidden="true">研</span>
+          <div><strong>调查报告</strong><span>FinTrace · RESEARCH</span></div>
         </div>
-        <div className="research-header-goal" title={goal}>{goal}</div>
-        <button className="research-close" onClick={onClose} aria-label="关闭工作台并返回对话">返回对话 <span aria-hidden="true">×</span></button>
+        <div className="rw-goal" title={goal}>{goal}</div>
+        <ReportToolbar
+          summary={summary}
+          notes={notes}
+          reportRef={reportRef}
+          shareEnabled={shareEnabled}
+          shareDisabledReason={shareDisabledReason}
+          onPrint={() => print(summary, notes)}
+        />
+        <button type="button" className="rw-back" onClick={onBack} aria-label={`${backLabel}并关闭报告`}>{backLabel} <span aria-hidden="true">×</span></button>
       </header>
+      <p className="rw-print-hint">{PRINT_HINT}</p>
 
-      <div className="research-layout">
-        <nav className="research-sidebar" aria-label="调查导航">
-          <div className="research-sidebar-section">
-            <span className="research-nav-label">调查导航</span>
-            <button className={tab === "report" ? "active" : ""} onClick={() => setTab("report")}>
-              <span className="research-nav-icon" aria-hidden="true">▤</span><span>研究简报</span>
+      <div className="rw-layout">
+        <nav className="rw-nav" aria-label="调查导航">
+          <div className="rw-nav-section rw-nav-tabs">
+            <button type="button" className={tab === "report" ? "active" : ""} onClick={() => setTab("report")}>
+              <span className="rw-nav-icon" aria-hidden="true">▤</span><span>研究简报</span>
             </button>
-            <button className={tab === "paths" ? "active" : ""} onClick={() => paths[0] && openPath(activePathIndex)} disabled={!paths.length}>
-              <span className="research-nav-icon" aria-hidden="true">↗</span><span>事件关系路径</span><small>{paths.length}</small>
+            <button type="button" className={tab === "paths" ? "active" : ""} onClick={() => paths[0] && openPath(activePathIndex)} disabled={!paths.length}>
+              <span className="rw-nav-icon" aria-hidden="true">↗</span><span>事件关系路径</span><small>{paths.length}</small>
             </button>
           </div>
 
-          <div className="research-sidebar-section research-nav-findings">
-            <span className="research-nav-label">关键发现 <small>{findings.length}</small></span>
-            <div className="research-nav-scroll">
+          <div className="rw-nav-section rw-nav-findings">
+            <span className="rw-nav-label">关键发现 <small>{findings.length}</small></span>
+            <div className="rw-nav-scroll">
               {findings.map((finding, index) => (
                 <button
                   key={finding.id}
+                  type="button"
                   className={selection?.type === "finding" && selection.findingId === finding.id && tab === "report" ? "active finding" : "finding"}
                   onClick={() => { setTab("report"); setSelection({ type: "finding", findingId: finding.id }); }}
                 >
-                  <span className="research-finding-index">{String(index + 1).padStart(2, "0")}</span>
+                  <span className="rw-finding-index">{String(index + 1).padStart(2, "0")}</span>
                   <span>{finding.statement}</span>
                   <small>{CATEGORY_LABELS[finding.category]} · {CONFIDENCE_LABELS[finding.confidence]}</small>
                 </button>
               ))}
-              {!findings.length && <p className="research-nav-empty">暂无可用发现</p>}
+              {!findings.length && <p className="rw-nav-empty">暂无可用发现</p>}
             </div>
           </div>
 
-          <div className="research-sidebar-section research-nav-threads">
-            <span className="research-nav-label">事件脉络 <small>{paths.length}</small></span>
+          <div className="rw-nav-section rw-nav-threads">
+            <span className="rw-nav-label">事件脉络 <small>{paths.length}</small></span>
             {paths.map((path, index) => (
-              <button key={path.id} className={tab === "paths" && activePathIndex === index ? "active thread" : "thread"} onClick={() => openPath(index)}>
+              <button key={path.id} type="button" className={tab === "paths" && activePathIndex === index ? "active thread" : "thread"} onClick={() => openPath(index)}>
                 <span>{path.title}</span>
                 <small>{path.nodes.length} 个事件 · {path.edges.length} 条关系</small>
               </button>
             ))}
-            {!paths.length && <p className="research-nav-empty">暂无事件脉络</p>}
+            {!paths.length && <p className="rw-nav-empty">暂无事件脉络</p>}
           </div>
 
-          <div className="research-sidebar-foot">
+          <div className="rw-nav-foot">
             <span>证据可回溯</span>
             <p>结论需结合证据、关系理由与调查边界阅读。</p>
           </div>
         </nav>
 
-        <main className="research-main">
-          <section className={`research-status status-${status.tone}`} aria-label="调查可信度与局限">
-            <span className="research-status-icon" aria-hidden="true">{STATUS_ICONS[status.tone]}</span>
-            <div>
-              <div className="research-status-title"><strong>{status.title}</strong><span>{status.description}</span></div>
-              <p>模型置信度不是事实正确概率。未发现信号不等于关系在现实中不存在。</p>
-              {status.limitations.length > 0 && (
-                <ul>{status.limitations.map((item) => <li key={item}>{item}</li>)}</ul>
-              )}
-            </div>
-          </section>
-
-          {tab === "report" ? (
-            <div className="research-report">
-              <section className="research-report-hero">
-                <span className="research-eyebrow">结构化调查报告</span>
-                <h1>{goal}</h1>
-                <p>
-                  围绕该问题，本次形成 {findings.length} 条可用发现和 {paths.length} 组事件脉络。
-                  先读结论，再沿关系路径回到证据；不要将模型叙事直接视为事实。
-                </p>
-                <div className="research-report-metrics">
-                  <div><strong>{stats?.steps ?? 0}</strong><span>调查步骤</span></div>
-                  <div><strong>{stats?.entities_visited ?? 0}</strong><span>访问实体</span></div>
-                  <div><strong>{stats?.events_buffered ?? 0}</strong><span>缓冲事件</span></div>
-                  <div><strong>{seedEntities.length}</strong><span>初始实体</span></div>
-                </div>
-                {seedEntities.length > 0 && (
-                  <div className="research-seeds"><span>调查范围</span>{seedEntities.map((entity) => <code key={entity}>{entity}</code>)}</div>
-                )}
-              </section>
-
-              <section className="research-report-section" aria-labelledby="research-findings-title">
-                <div className="research-section-heading"><div><span>CONCLUSIONS</span><h2 id="research-findings-title">关键发现</h2></div><small>全部摘要发现 · {findings.length}</small></div>
-                {findings.map((finding, index) => {
-                  const selected = selection?.type === "finding" && selection.findingId === finding.id;
-                  return (
-                    <article key={finding.id} className={`research-finding-card ${selected ? "selected" : ""}`} id={`finding-${finding.id}`}>
-                      <div className="research-finding-meta">
-                        <span className={`research-category category-${finding.category}`}>{CATEGORY_LABELS[finding.category]}</span>
-                        <span className={`research-confidence confidence-${finding.confidence}`}>置信度{CONFIDENCE_LABELS[finding.confidence]}</span>
-                        <span className="research-finding-number">发现 {String(index + 1).padStart(2, "0")}</span>
-                      </div>
-                      <h3>{finding.statement}</h3>
-                      <p className="research-finding-relevance">{finding.relation_to_goal}</p>
-                      {finding.conflict_with && <p className="research-conflict">与其他发现存在矛盾：{finding.conflict_with}</p>}
-                      <div className="research-card-actions">
-                        <button onClick={() => setSelection({ type: "finding", findingId: finding.id })}>查看 {(finding.evidence ?? []).length} 条证据</button>
-                        {onFollowUp && <button className="secondary" onClick={() => followFinding(finding.id)}>带着发现追问</button>}
-                      </div>
-                    </article>
-                  );
-                })}
-                {!findings.length && <div className="research-empty"><h3>没有可用发现</h3><p>请查看调查局限，或回到对话调整问题与实体范围。</p></div>}
-              </section>
-
-              <section className="research-report-section" aria-labelledby="research-threads-title">
-                <div className="research-section-heading"><div><span>EVIDENCE PATHS</span><h2 id="research-threads-title">从结论回到事件</h2></div><small>选择脉络查看路径</small></div>
-                {paths.map((path, index) => (
-                  <button key={path.id} className="research-thread-preview" onClick={() => openPath(index)}>
-                    <div><span>{path.nodes.length} 个事件 · {path.edges.length} 条关系</span><small>{path.time_span.earliest ? `${formatEventDate(path.time_span.earliest)} — ${formatEventDate(path.time_span.latest)}` : "时间未提供"}</small></div>
-                    <h3>{path.title}</h3><p>{path.summary}</p>
-                    <span className="research-text-link">打开可交互路径 →</span>
-                  </button>
-                ))}
-                {!paths.length && <div className="research-empty"><h3>没有可绘制的事件脉络</h3><p>现有 Finding 仍可逐条核验证据。</p></div>}
-              </section>
-            </div>
-          ) : activePath ? (
-            <div className="research-path-view">
+        <main className="rw-main" ref={mainRef} tabIndex={-1}>
+          {tab === "report" || !activePath ? (
+            <ReportContent
+              summary={summary}
+              notes={notes}
+              mode="workbench"
+              selection={selection}
+              onSelectionChange={setSelection}
+              onFollowUp={onFollowUp}
+              onOpenPath={openPath}
+            />
+          ) : (
+            <div className="rw-path-view">
               <RelationshipPath
                 path={activePath}
                 paths={paths}
@@ -247,14 +226,12 @@ export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
                 onEdgeSelect={(edgeIndex) => setSelection({ type: "edge", pathIndex: activePathIndex, edgeIndex })}
                 onNodeSelect={(nodeIndex) => setSelection({ type: "node", pathIndex: activePathIndex, nodeIndex })}
               />
-              <section className="research-narrative">
-                <span className="research-eyebrow">模型叙事 · 不作为独立证据</span>
+              <section className="rw-narrative">
+                <span className="rc-eyebrow">模型叙事 · 不作为独立证据</span>
                 <h2>{activePath.title}</h2>
                 <p>{activePath.narrative}</p>
               </section>
             </div>
-          ) : (
-            <div className="research-empty"><h2>没有可显示的路径</h2><p>当前摘要没有事件脉络。</p></div>
           )}
         </main>
 
@@ -266,10 +243,11 @@ export function ResearchWorkbench({ summary, onClose, onFollowUp }: Props) {
           onSelectionChange={setSelection}
           onFollowUp={onFollowUp}
           scrollRef={inspectorRef}
+          onBackToReport={backToReadingPosition}
         />
       </div>
-    </div>,
-    document.body,
+      {printing && <PrintDocument job={{ summary, notes: notes ?? [] }} />}
+    </div>
   );
 }
 

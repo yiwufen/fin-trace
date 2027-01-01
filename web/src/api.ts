@@ -1,6 +1,6 @@
 // API client — 封装后端 HTTP 调用
 
-import type { Session, SessionSummary, ExploreRequest, FollowupRequest, ChatMessage } from "./types";
+import type { Session, SessionSummary, ExploreRequest, FollowupRequest, ChatMessage, ResearchReportSnapshot } from "./types";
 
 const BASE = "/api";
 
@@ -554,6 +554,18 @@ export async function deletePublicSession(token: string, sessionId: string): Pro
 
 // ─── 账号体系 API（用户注册/登录/会话）───
 
+/** 账号接口错误：带 HTTP 状态码，供调用方区分 404（无权/不存在）与 409（运行中 / 版本冲突） */
+export class AccountApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = "AccountApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 /** 账号请求 — 同源自动携带 fin-trace-user cookie */
 async function accountRequest<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`/api/account${path}`, {
@@ -561,8 +573,8 @@ async function accountRequest<T>(path: string, options?: RequestInit): Promise<T
     ...options,
   });
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.error ?? `HTTP ${res.status}`);
+    const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+    throw new AccountApiError(res.status, body.error ?? `HTTP ${res.status}`, body.code);
   }
   if (res.status === 204) return undefined as T;
   return res.json();
@@ -589,6 +601,9 @@ export interface UserSessionSummary {
   created_at: string;
   updated_at: string;
   message_count: number;
+  /** 归档列表中的会话带这两个字段 */
+  archived?: boolean;
+  archived_at?: string;
 }
 
 /** 注册页前置信息 */
@@ -626,9 +641,19 @@ export async function getMe(): Promise<{ user: AccountUser; sessions: UserSessio
   }
 }
 
-/** 列出用户会话 */
-export async function listUserSessions(): Promise<UserSessionSummary[]> {
-  return accountRequest<UserSessionSummary[]>("/sessions");
+/** 列出用户会话（缺省只含活动会话；archived 为 true 时为归档列表） */
+export async function listUserSessions(archived = false): Promise<UserSessionSummary[]> {
+  return accountRequest<UserSessionSummary[]>(archived ? "/sessions?archived=1" : "/sessions");
+}
+
+/** 归档会话（幂等；运行中的调查返回 409） */
+export async function archiveUserSession(sessionId: string): Promise<{ archived: boolean; already?: boolean }> {
+  return accountRequest(`/sessions/${encodeURIComponent(sessionId)}/archive`, { method: "POST" });
+}
+
+/** 恢复归档会话（幂等） */
+export async function restoreUserSession(sessionId: string): Promise<{ restored: boolean; already?: boolean }> {
+  return accountRequest(`/sessions/${encodeURIComponent(sessionId)}/restore`, { method: "POST" });
 }
 
 /** 创建用户会话 */
@@ -642,6 +667,21 @@ export async function createUserSession(title?: string): Promise<{ id: string; t
 /** 获取会话消息 + 处理状态 */
 export async function getUserSessionMessages(sessionId: string): Promise<{ messages: ChatMessage[]; processing: boolean; turn_id?: string }> {
   return accountRequest(`/sessions/${sessionId}/messages`);
+}
+
+/** 会话详情（含 messages 与归档标记；服务端校验归属，不存在与越权统一 404） */
+export async function getUserSessionDetail(sessionId: string): Promise<UserSessionDetail> {
+  return accountRequest<UserSessionDetail>(`/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export interface UserSessionDetail {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  archived?: boolean;
+  archived_at?: string;
+  messages: ChatMessage[];
 }
 
 /** 重命名用户会话（服务端校验归属） */
@@ -717,3 +757,97 @@ export function createUserSSEConnection(sessionId: string, handlers: ChatSSEHand
 
 // 重新导出常用类型供组件使用
 export type { Session, SessionSummary, ChatMessage };
+
+// ─── 研报只读分享（#74）───
+
+export interface ReportShareState {
+  id: string;
+  created_at: string;
+  report_version: string;
+  generated_at: string;
+}
+
+export interface ReportShareStatus {
+  shared: boolean;
+  share: ReportShareState | null;
+  report: { version: string | null; shareable: boolean; reason?: string };
+  /** ?preview=1 时返回的服务端投影 */
+  preview?: ResearchReportSnapshot;
+  blocked?: string;
+}
+
+export interface ReportShareCreated {
+  shared: boolean;
+  rotated: boolean;
+  share: ReportShareState;
+  /** 原始凭据，只随创建/换链响应返回一次 */
+  token: string;
+}
+
+/** 管理请求：带账号 Cookie，响应 no-store */
+async function shareRequest<T>(path: string, options?: RequestInit): Promise<T> {
+  return accountRequest<T>(path, { cache: "no-store", ...options });
+}
+
+/** 分享状态；preview 为 true 时附带与服务端同一投影的预览 */
+export async function getReportShare(sessionId: string, reportId: string, preview = false): Promise<ReportShareStatus> {
+  return shareRequest<ReportShareStatus>(
+    `/sessions/${encodeURIComponent(sessionId)}/reports/${encodeURIComponent(reportId)}/share${preview ? "?preview=1" : ""}`,
+  );
+}
+
+/** 创建或换链：客户端只提交条件版本（上次看到的分享记录 ID）与预览过的报告版本 */
+export async function createReportShare(sessionId: string, reportId: string, body: { expected_share_id: string | null; report_version: string }): Promise<ReportShareCreated> {
+  return shareRequest<ReportShareCreated>(`/sessions/${encodeURIComponent(sessionId)}/reports/${encodeURIComponent(reportId)}/share`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+/** 撤销当前链接；旧弹层的撤销请求因条件版本不符返回 409 */
+export async function revokeReportShare(sessionId: string, reportId: string, expectedShareId: string | null): Promise<{ shared: false; revoked: "revoked" | "absent" }> {
+  return shareRequest<{ shared: false; revoked: "revoked" | "absent" }>(`/sessions/${encodeURIComponent(sessionId)}/reports/${encodeURIComponent(reportId)}/share`, {
+    method: "DELETE",
+    body: JSON.stringify({ expected_share_id: expectedShareId }),
+  });
+}
+
+/** 公开页链接：凭据只在片段，不随页面请求发送到服务器 */
+export function buildReportShareLink(token: string): string {
+  return `${window.location.origin}/report#${token}`;
+}
+
+export class PublicReportError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = "PublicReportError";
+  }
+}
+
+/**
+ * 公开只读快照：同源、credentials: "omit"、no-store，凭据经 Authorization: Bearer 头提交。
+ * 每次打开、刷新或恢复页面都重新校验；失效、撤销、所有者停用或来源消失统一 404。
+ */
+export async function fetchPublicResearchReport(token: string): Promise<ResearchReportSnapshot> {
+  let res: Response;
+  try {
+    res = await fetch("/api/public/research-report", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+  } catch {
+    throw new PublicReportError(0, "网络不可用，无法读取分享的报告");
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { error?: string };
+    throw new PublicReportError(res.status, res.status === 404 ? "链接无效或已失效" : body.error ?? `读取失败（HTTP ${res.status}）`);
+  }
+  const data = await res.json() as { report?: ResearchReportSnapshot };
+  if (!data.report || data.report.version !== 1) throw new PublicReportError(502, "报告数据异常，无法展示");
+  return data.report;
+}

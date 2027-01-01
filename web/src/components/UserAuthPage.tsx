@@ -79,7 +79,7 @@ export function UserAuthPage({ mode: initialMode }: Props) {
               <path d="M27 10L14 27h7l-2 11 13-17h-7l2-11z" fill="#fff" />
             </svg>
           </div>
-          <h1 className="text-lg font-semibold text-gray-800">Graph Explorer</h1>
+          <h1 className="text-lg font-semibold text-gray-800">FinTrace</h1>
         </div>
 
         {/* Tab 切换 */}

@@ -1,7 +1,7 @@
 {
-  "name": "Graph Explorer",
-  "short_name": "Explorer",
-  "description": "金融知识图谱多跳推理",
+  "name": "FinTrace",
+  "short_name": "FinTrace",
+  "description": "金融知识图谱多跳推理与可分享的调查报告",
   "icons": [
     {
       "src": "/icon-192.png",
