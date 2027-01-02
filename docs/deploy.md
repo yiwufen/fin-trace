@@ -150,6 +150,13 @@ git tag vX.Y.Z main && git push origin vX.Y.Z
 
 **package 可见性**：公开仓库经 Actions 推送的 GHCR package **自动 public**，主机匿名拉取，无需手动设置。仅当仓库转为私有后，才需在 GitHub UI 将 package 保持 public（或给主机配置 `docker login ghcr.io`）。
 
+## 切换前检查
+
+- 主机需安装 Python 3、util-linux 的 `flock`。手工和更新器调用同一脚本时均对 `.deploy/` 目录加非阻塞独占锁，贯穿预检和切换。主机更新器自身的互斥仍负责脚本外的解析、冻结与人工操作协调。不要在运行中替换锁目录。
+- 仅当 `data/` 为空（含隐藏项）、没有同名容器（含已停机）且没有 `.deploy/releases` 历史时，首次部署才可省略两个版本键。首次预检中断若已生成快照，须先人工核验并归档快照。已有安装须各有一条规范的 `IMAGE_TAG=vX.Y.Z`、`IMAGE_REFERENCE=ghcr.io/yiwufen/fin-trace@sha256:…`。缺项、重复、冲突时先按已验证的清单核对现场，禁止猜测补写。
+- 升级前保留原 digest 的本地镜像。脚本检查原版和目标版的 OCI `org.opencontainers.image.version`、`org.opencontainers.image.revision` 与对应 Git tag 和完整提交一致。标签缺失或不符即停止。标签不替代发布来源和 digest 核验。
+- 正向部署在冻结期间拒绝执行。经批准切换前，在主机更新器互斥保护下，仅临时解除 FinTrace 冻结，执行已核验的目标命令，验收完成前重新冻结（含失败或中断），再释放主机互斥。回滚全程保留冻结。
+
 ## 回滚
 
 **涉及持久化迁移的发布**（含 v3.3.0）：在打 tag 前按主机更新器互斥流程确认无人部署，创建并核实 FinTrace 专用的 `~/fin-trace/.deploy-hold`。发布前确认主机实际执行的是已审核的新脚本，不能依赖旧脚本执行途中的 git pull。预拉取并核实新旧镜像的 digest、镜像 ID 和版本，记录旧 tag、提交及配置快照。关闭流量并暂停写入，完成下文的配套备份和恢复核验后才允许切换。启动后还要检查情报模块可用性、数据库版本、业务数据和镜像 ID；仅健康检查通过不能证明迁移完整。
@@ -163,7 +170,7 @@ cd ~/fin-trace
 bash scripts/deploy.sh --tag "$OLD_TAG" --digest "$OLD_DIGEST" --rollback --paired-restore-verified
 ```
 
-4. 复核实际镜像 ID、健康、情报状态、会话与关注数据后才开放流量。旧版健康检查兼容根路径。继续保留冻结，待修复版本验收和批准后再解除。重复失败须重新保全现场并验证恢复。
+4. 复核实际镜像 ID、健康、情报状态、会话与关注数据后才开放流量。仅旧版回滚的健康端点返回 HTTP 404 时允许首页 HTTP 200 作为兼容检查。超时、其他错误和异常响应均不回退。继续保留冻结，待修复版本验收和批准后再解除。重复失败须重新保全现场并验证恢复。
 
 ## 运维
 

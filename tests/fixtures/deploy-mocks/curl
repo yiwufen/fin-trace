@@ -3,22 +3,21 @@ set -Eeuo pipefail
 url="${!#}"
 printf 'curl %s\n' "$url" >> "$MOCK_LOG"
 running_ref="$(cat "$MOCK_STATE_DIR/running_ref" 2>/dev/null || true)"
-
+code=200
+body='{"status":"ok","version":"mock"}'
 case "$url" in
   */api/health)
-    if [ "${MOCK_SCENARIO:-}" = "health_fail_target" ] && [[ "$running_ref" == *"$MOCK_DIGEST_V3" ]]; then
-      exit 22
-    fi
-    if [ "${MOCK_SCENARIO:-}" = "legacy_health" ]; then
-      exit 404
-    fi
-    printf '{"status":"ok","version":"mock"}'
+    case "$MOCK_SCENARIO" in
+      health_fail_target) if [[ "$running_ref" == *"$MOCK_DIGEST_V3" ]]; then exit 22; fi ;;
+      legacy_health) code=404 ;;
+      legacy_500) code=500 ;;
+      legacy_timeout) exit 28 ;;
+      legacy_bad_body) body='{"status":"error"}' ;;
+    esac
+    if [[ "$*" == *-fsS* && "$code" != 200 ]]; then exit 22; fi
+    printf '%s' "$body"
+    if [[ "$*" == *http_code* ]]; then printf '\n%s' "$code"; fi
     ;;
-  */ | localhost:3001 | 127.0.0.1:3001)
-    if [ "${MOCK_SCENARIO:-}" = "legacy_health" ] && [[ "$running_ref" == *"$MOCK_DIGEST_V2" ]]; then
-      exit 0
-    fi
-    printf 'ok'
-    ;;
+  */) printf '%s' "$code" ;;
   *) exit 1 ;;
 esac

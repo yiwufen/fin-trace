@@ -24,7 +24,10 @@ if [ "$1" = "compose" ]; then
         exit 1
       fi
       ;;
-    pull|stop) ;;
+    pull)
+      if [ "$MOCK_SCENARIO" = late_record ]; then echo IMAGE_TAG=v1.2.2 >> .env; fi
+      ;;
+    stop) if [ "$MOCK_SCENARIO" = stop_fail ]; then exit 1; fi ;;
     up)
       if [[ "${IMAGE_TAG:-}" == v1.2.3@* ]]; then
         printf 'V14' > "$project_dir/data/schema"
@@ -35,7 +38,7 @@ if [ "$1" = "compose" ]; then
       if [ "${MOCK_SCENARIO:-}" = "up_fail_target" ] && [[ "${IMAGE_TAG:-}" == v1.2.3@* ]]; then
         exit 1
       fi
-      if [ "${MOCK_SCENARIO:-}" = "up_fail_all" ]; then
+      if [[ "$MOCK_SCENARIO" == up_fail_all || "$MOCK_SCENARIO" == stop_fail ]]; then
         exit 1
       fi
       ref="${IMAGE_REFERENCE:-${IMAGE_TAG}}"
@@ -49,7 +52,13 @@ if [ "$1" = "compose" ]; then
   exit 0
 fi
 
+if [ "$1" = "ps" ]; then
+  if [ "$MOCK_SCENARIO" = existing_container ]; then echo existing; fi
+  exit 0
+fi
+
 if [ "$1" = "pull" ]; then
+  if [ "$MOCK_SCENARIO" = late_hold ]; then touch .deploy-hold; fi
   case "$2" in
     *:v1.2.2) printf '%s\n' "$MOCK_DIGEST_V2" > "$MOCK_STATE_DIR/resolved-v1.2.2" ;;
   esac
@@ -72,6 +81,21 @@ fi
 
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   ref="$3"
+  if [[ "$*" == *org.opencontainers.image* ]]; then
+    version=v1.2.2
+    if [[ "$ref" == *"$MOCK_DIGEST_V3" ]]; then version=v1.2.3; fi
+    revision="$(git rev-parse "$version^{commit}")"
+    if [[ "$version" == v1.2.3 ]]; then
+      case "$MOCK_SCENARIO" in
+        bad_version) version=v1.2.2 ;;
+        bad_revision) revision="$(git rev-parse 'v1.2.2^{commit}')" ;;
+        missing_labels) exit 0 ;;
+        ambiguous_labels) echo "$version $revision" ;;
+      esac
+    fi
+    echo "$version $revision"
+    exit 0
+  fi
   if [[ "$ref" == *:v1.2.2 ]]; then
     printf 'ghcr.io/yiwufen/fin-trace@%s\n' "$(cat "$MOCK_STATE_DIR/resolved-v1.2.2")"
     exit 0

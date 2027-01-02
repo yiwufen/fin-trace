@@ -51,6 +51,7 @@ interface Scenario {
   verified?: boolean;
   hold?: boolean;
   recover?: boolean;
+  empty?: boolean;
   initialEnv?: string;
   name: string;
 }
@@ -98,8 +99,13 @@ function runDeploy(scenario: Scenario) {
     const marker = join(dir, ".deploy", "recovery-required");
     const schema = join(dir, "data", "schema");
     const shares = join(dir, "data", "shares");
-    writeFileSync(schema, "V12");
-    writeFileSync(shares, "old");
+    if (!scenario.empty) {
+      writeFileSync(schema, scenario.tag === "v1.2.2" && !scenario.rollback ? "V14" : "V12");
+      writeFileSync(shares, "old");
+    }
+    if (scenario.name === "history") mkdirSync(join(dir, ".deploy", "releases"), { recursive: true });
+    if (scenario.name === "hidden") writeFileSync(join(dir, "data", ".db"), "V14");
+    if (scenario.name === "locked") mkdirSync(join(dir, ".deploy"));
     if (scenario.hold) writeFileSync(join(dir, ".deploy-hold"), "held");
     const args = ["--tag", scenario.tag ?? "v1.2.3"];
     if (scenario.digest !== undefined) args.push("--digest", scenario.digest);
@@ -110,7 +116,7 @@ function runDeploy(scenario: Scenario) {
       bash,
       [
         "-c",
-        'export PATH="$1:$PATH"; shift; exec bash "$@"',
+        'export PATH="$1:$PATH"; shift; if [[ $MOCK_SCENARIO == locked ]]; then exec flock .deploy bash "$@"; fi; exec bash "$@"',
         "deploy-test",
         bashPath(bin),
         bashPath(join(ROOT, "scripts", "deploy.sh")),
@@ -134,6 +140,7 @@ function runDeploy(scenario: Scenario) {
     if (scenario.recover) {
       assert.equal(result.status, 1);
       assert.equal(readFileSync(join(marker, "env.before"), "utf8"), scenario.initialEnv);
+      writeFileSync(join(dir, ".deploy-hold"), "held");
       const rollback = ["--tag", "v1.2.2", "--digest", D2, "--rollback", "--paired-restore-verified"];
       assert.equal(invoke(args).status, 1);
       assert.equal(invoke(rollback).status, 1);
@@ -158,7 +165,7 @@ function runDeploy(scenario: Scenario) {
     return {
       dir,
       blocked: existsSync(marker),
-      schema: readFileSync(schema, "utf8"),
+      schema: existsSync(schema) ? readFileSync(schema, "utf8") : undefined,
       status: result.status,
       stdout: result.stdout,
       stderr: result.stderr,
@@ -259,7 +266,61 @@ await test("镜像拉取重试耗尽时部署失败且不改动 .env", () => {
 const oldEnv = `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\n`;
 const newEnv = `IMAGE_TAG=v1.2.3\nIMAGE_REFERENCE=${REPO}@${D3}\n`;
 
-for (const name of ["health_fail_target", "up_fail_all", "wrong_image"]) {
+const restored = { tag: "v1.2.2", digest: D2, rollback: true, verified: true, hold: true, initialEnv: oldEnv };
+
+function rejectsBeforeSwitch(options: Scenario) {
+  const result = runDeploy(options);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.blocked, false);
+  assert.equal(result.env, options.initialEnv ?? "");
+  assert.equal(linesContaining(result.log, "command=up").length, 0);
+}
+
+for (const [name, initialEnv] of Object.entries({
+  missing: undefined, no_tag: newEnv.split("\n")[1], blank: newEnv.replace("v1.2.3", ""),
+  duplicate: newEnv + oldEnv, exported: "export IMAGE_TAG=v1.2.3\n" + oldEnv,
+  no_ref: "IMAGE_TAG=v1.2.2\n", conflict: oldEnv.replace(D2, D3),
+})) {
+  await test(name + "：已有数据必须有唯一匹配的部署记录", () =>
+    rejectsBeforeSwitch({ name, initialEnv, tag: "v1.2.2", digest: D2 }));
+}
+await test("禁止旧 digest 冒充新版本", () =>
+  rejectsBeforeSwitch({ name: "success", digest: D2, initialEnv: oldEnv }));
+await test("禁止恢复记录重复", () =>
+  rejectsBeforeSwitch({ ...restored, name: "success", initialEnv: oldEnv + oldEnv }));
+await test("禁止已冻结时发布", () =>
+  rejectsBeforeSwitch({ name: "success", hold: true, digest: D3, initialEnv: oldEnv }));
+for (const name of ["bad_version", "bad_revision", "missing_labels", "ambiguous_labels", "late_hold", "locked"]) {
+  await test(name + "：切换前拒绝", () => rejectsBeforeSwitch({ name, digest: D3, initialEnv: oldEnv }));
+}
+await test("首次部署须无数据、容器和历史记录", () => {
+  const options = { digest: D3, empty: true, initialEnv: "CUSTOM=value\n" };
+  const result = runDeploy({ ...options, name: "success" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.env, options.initialEnv + newEnv);
+  for (const name of ["existing_container", "history", "hidden"]) rejectsBeforeSwitch({ ...options, name });
+});
+for (const name of ["legacy_500", "legacy_bad_body", "legacy_timeout"]) {
+  await test(name + "：真实故障禁止回退到首页", () => {
+    const result = runDeploy({ ...restored, name });
+    assert.equal(result.status, 1);
+    assert.equal(result.blocked, true);
+    assert.ok(!result.log.split("\n").includes("curl http://127.0.0.1:3001/"));
+    assert.equal(linesContaining(result.log, "command=stop").length, 1);
+  });
+}
+
+await test("预检期间出现重复记录时保留现场且不切换", () => {
+  const result = runDeploy({ name: "late_record", digest: D3, initialEnv: oldEnv });
+  assert.equal(result.status, 1);
+  assert.equal(result.env, oldEnv + "IMAGE_TAG=v1.2.2\n");
+  assert.equal(result.blocked, false);
+  assert.equal(linesContaining(result.log, "command=up").length, 0);
+});
+await test("升级前核对原 digest 对应的版本", () =>
+  rejectsBeforeSwitch({ name: "success", digest: D3, initialEnv: oldEnv.replace(D2, D3) }));
+
+for (const name of ["health_fail_target", "up_fail_all", "wrong_image", "stop_fail"]) {
   await test(`${name}：保留迁移现场，停止目标且不启动旧镜像`, () => {
     const result = runDeploy({ name, digest: D3, initialEnv: oldEnv });
     assert.equal(result.status, 1);
@@ -269,15 +330,16 @@ for (const name of ["health_fail_target", "up_fail_all", "wrong_image"]) {
     assert.equal(linesContaining(result.log, "command=up").length, 1);
     assert.equal(linesContaining(result.log, "command=stop").length, 1);
     assert.ok(!result.log.includes("older-start"));
+    if (name === "stop_fail") assert.match(result.stderr, /停止失败/);
   });
 }
 
 await test("禁止普通降级、未冻结、未确认、缺少 digest 或与配套版本不符的回滚", () => {
   const approved = { name: "success", tag: "v1.2.2", digest: D2, rollback: true, verified: true, hold: true, initialEnv: oldEnv };
   for (const options of [
-    { rollback: false, verified: false, initialEnv: newEnv }, { hold: false }, { verified: false },
+    { rollback: false, verified: false, hold: false, initialEnv: newEnv }, { hold: false }, { verified: false },
     { digest: undefined }, { digest: D3 }, { initialEnv: newEnv },
-    { rollback: false, verified: false, digest: D3 },
+    { rollback: false, verified: false, hold: false, digest: D3 },
   ]) {
     const result = runDeploy({ ...approved, ...options });
     assert.equal(result.status, 1);
@@ -286,7 +348,7 @@ await test("禁止普通降级、未冻结、未确认、缺少 digest 或与配
 });
 
 await test("失败阻断重试，经配套恢复后才用旧 digest 和旧配置启动", () => {
-  const result = runDeploy({ name: "health_fail_target", digest: D3, initialEnv: oldEnv, hold: true, recover: true });
+  const result = runDeploy({ name: "health_fail_target", digest: D3, initialEnv: oldEnv, recover: true });
   assert.equal(result.env, oldEnv);
   assert.equal(result.blocked, false);
   assert.deepEqual(linesContaining(result.log, "older-start"), ["older-start V12 old"]);
@@ -309,7 +371,7 @@ await test("已确认恢复的旧镜像兼容根路径健康检查", () => {
   const result = runDeploy({ name: "legacy_health", tag: "v1.2.2", digest: D2,
     rollback: true, verified: true, hold: true, initialEnv: oldEnv });
   assert.equal(result.status, 0, result.stderr);
-  assert.ok(result.log.includes("curl http://127.0.0.1:3001/"));
+  assert.ok(result.log.split("\n").includes("curl http://127.0.0.1:3001/"));
 });
 
 await test("Compose 校验失败不修改 .env", () => {
