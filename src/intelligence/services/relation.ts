@@ -8,7 +8,7 @@ import {
   addRelationEvidence, attachPath, deleteSyncCursor, ensureEntity, getEntity, getSyncCursor,
   isRelationWatchedByAnyActiveUser, listCooccurringEntities, listEventsForEntity,
   getEventsByKuIds, listIndirectEventKeys, listExplicitRelationsFrom, listExplicitRelationsTo,
-  listRelationsForEntity, listWatchPreferences, touchRelationSync, upsertIntelligenceItem,
+  listRelationsForEntity, listWatchPreferences, upsertIntelligenceItem,
   upsertRelation, upsertSyncCursor,
 } from "../db/repositories.js";
 import { normalizeKgPayload, normalizeSyncEventItem, type NormalizedUnit } from "../kg/normalize.js";
@@ -782,12 +782,15 @@ export async function syncRelations(
     })
     .slice(0, config.limits.relations_per_entity);
 
-  // 3. 批量拉取所有待监控关联方的新事件（对 last_sync_at 为空的新增关系按 since 回溯补拉，避免漏掉共享游标前事件）
+  // 旧关系水位仅用于首次接续；两个方向此后独立记录进度。
+  const localScope = (relation: RelationRecord) => `local:indirect:${entity.id}:${relation.id}`;
   const relatedEntityMap = new Map<string, EntityRecord>();
   const newlyAddedRelatedIds = new Set<string>();
   for (const relation of watchedRelations) {
     const relatedId = relation.from_id === entity.id ? relation.to_id : relation.from_id;
-    if (relation.last_sync_at === null) newlyAddedRelatedIds.add(relatedId);
+    if (relation.last_sync_at === null && !getSyncCursor(deps.db, localScope(relation))) {
+      newlyAddedRelatedIds.add(relatedId);
+    }
     if (relatedEntityMap.has(relatedId)) continue;
     const related = getEntity(deps.db, relatedId);
     if (related) relatedEntityMap.set(relatedId, related);
@@ -812,10 +815,11 @@ export async function syncRelations(
     const windows = watchedRelations.flatMap((relation) => {
       const actor = relation.from_id === entity.id ? relation.to_id : relation.from_id;
       if (!relatedEntityMap.has(actor)) return [];
-      const scope = `local:indirect:${entity.id}:${relation.id}`;
-      const pending = getSyncCursor(deps.db, scope);
-      const since = pending?.last_sync_at ?? relation.last_sync_at ?? now - lookbackMs;
-      return [{ relation: relation.id, actor, scope, since, after: pending?.cursor ?? null }];
+      const scope = localScope(relation);
+      const progress = getSyncCursor(deps.db, scope);
+      const since = progress?.last_sync_at ?? relation.last_sync_at ?? now - lookbackMs;
+      if (now < since) return [];
+      return [{ relation: relation.id, actor, scope, since, after: progress?.cursor ?? null }];
     });
     const keys = listIndirectEventKeys(deps.db, windows, now, limit + 1);
     const hasMore = keys.length > limit;
@@ -846,10 +850,10 @@ export async function syncRelations(
         upsertSyncCursor(deps.db, {
           scope_key: window.scope, endpoint: "local:indirect", cursor: boundary.ku_id,
         }, boundary.first_seen_at);
-        touchRelationSync(deps.db, window.relation, boundary.first_seen_at - 1);
       } else {
+        // null 表示该毫秒已扫完。通用 upsert 会保留旧游标，先在同一事务内清除续扫键。
         if (window.after !== null) deleteSyncCursor(deps.db, window.scope);
-        touchRelationSync(deps.db, window.relation, Math.max(now, window.since));
+        upsertSyncCursor(deps.db, { scope_key: window.scope, endpoint: "local:indirect", cursor: null }, now);
       }
     }
     return {

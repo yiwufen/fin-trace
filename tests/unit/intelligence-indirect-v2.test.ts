@@ -5,7 +5,7 @@ import { strict as assert } from "node:assert";
 import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import { runMigrations } from "../../src/intelligence/db/migrations.js";
 import {
-  countUnread, ensureEntity, insertWatch, listRelationsForEntity, queryFeed, setUserRelationWatch,
+  countUnread, ensureEntity, insertWatch, listRelationsForEntity, queryFeed, setUserRelationWatch, upsertEvent, upsertEventParticipant,
 } from "../../src/intelligence/db/repositories.js";
 import { resolveIntelligenceConfig } from "../../src/intelligence/config.js";
 import type { SyncApiClientLike } from "../../src/intelligence/kg/sync-client.js";
@@ -245,7 +245,7 @@ async function indirectBatch(count: number, filtered = 0) {
     const feed = queryFeed(db, { userId: "reader", kind: "indirect", unreadOnly: false, limit: count, cursor: null });
     assert.deepEqual(new Set(feed.map((row) => row.ku_id)), new Set(items.slice(0, count - filtered).map((item) => item.ku_id)));
   };
-  return { db, run, now, verify };
+  return { db, run, now, verify, config, syncClient };
 }
 
 for (const [count, filtered] of [[26, 0], [49, 0], [50, 0], [51, 0], [51, 3]]) {
@@ -272,6 +272,34 @@ await test("本地预警中断回滚，空上游页可续扫同毫秒余量", as
   assert.equal((await run(now + 2000)).newItems, 5);
   verify();
   assert.equal((await run(now + 3000)).newItems, 0);
+  db.close();
+});
+
+await test("反向同步不推进原目标已完成的关系水位", async () => {
+  const { db, run, now, config, syncClient } = await indirectBatch(0);
+  await run(now);
+  const supplier = ensureEntity(db, { kg_entity_id: "kg_supplier", canonical_name: "供应商", entity_type: "Company" });
+  insertWatch(db, "other", supplier.id, { notify_direct: true, notify_indirect: true }, now, null, null);
+  upsertEvent(db, {
+    ku_id: "ku_between", event_type: "debt_default", summary: "供应商债券违约", description: "债券违约",
+    event_time: "2026-12-30", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  }, now + 100);
+  upsertEventParticipant(db, "ku_between", { mention: "供应商", entity_id: supplier.id, role: "actor", resolved: true });
+  await syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => now + 200 }, supplier, now + 200);
+  assert.equal((await run(now + 300)).newItems, 1);
+  assert.equal((await run(now + 400)).newItems, 0);
+  db.close();
+});
+
+await test("时钟回退不丢弃同毫秒的待续 KU 或回退已完成水位", async () => {
+  const { db, run, now, verify } = await indirectBatch(203);
+  assert.equal((await run(now)).newItems, 200);
+  assert.equal((await run(now - 1)).newItems, 0);
+  assert.equal((await run(now + 1)).newItems, 3);
+  verify();
+  assert.equal((await run(now - 1)).newItems, 0);
+  const row = db.get("SELECT last_sync_at, cursor FROM sync_cursors WHERE endpoint='local:indirect'");
+  assert.deepEqual({ ...row }, { last_sync_at: now + 1, cursor: null });
   db.close();
 });
 
