@@ -1825,19 +1825,31 @@ export function listCooccurringEntities(
   );
 }
 
-export function listEventsForEntitySince(
-  db: IntelligenceDatabase, entityId: string, sinceMs: number, limit: number,
-): EventRecord[] {
-  // 一个关联方在同一 KU 可有多个角色，先按事件去重再截取同步窗口。
-  const rows = db.all<{ ku_id: string }>(
-    `SELECT DISTINCT e.ku_id, e.first_seen_at FROM events e
-     JOIN event_entities ee ON ee.ku_id = e.ku_id
-     WHERE ee.entity_id = ? AND e.first_seen_at > ?
-     ORDER BY e.first_seen_at DESC, e.ku_id DESC
+/** 多条关系共享同一 KU 时一起裁决；只读取一批键和一个探测键，不加载余量的正文。 */
+export function listIndirectEventKeys(
+  db: IntelligenceDatabase,
+  windows: { relation: string; actor: string; since: number; after: string | null }[],
+  through: number,
+  limit: number,
+) {
+  if (!windows.length) return [];
+  return db.all<{ ku_id: string; first_seen_at: number; matched_edges: string }>(
+    `WITH windows AS (
+       SELECT value ->> 'relation' AS relation_id, value ->> 'actor' AS actor_id,
+              value ->> 'since' AS since_ms, value ->> 'after' AS after_ku
+       FROM json_each(?)
+     )
+     SELECT e.ku_id, e.first_seen_at,
+            (SELECT json_group_array(w.relation_id) FROM windows w
+             WHERE (e.first_seen_at > w.since_ms OR (e.first_seen_at = w.since_ms AND e.ku_id > w.after_ku))
+               AND EXISTS (SELECT 1 FROM event_entities ee WHERE ee.ku_id = e.ku_id AND ee.entity_id = w.actor_id)
+            ) AS matched_edges
+     FROM events e
+     WHERE e.first_seen_at BETWEEN ? AND ? AND matched_edges <> '[]'
+     ORDER BY e.first_seen_at, e.ku_id
      LIMIT ?`,
-    entityId, sinceMs, limit,
+    JSON.stringify(windows), Math.min(...windows.map((window) => window.since)), through, limit,
   );
-  return getEventsByKuIds(db, rows.map((r) => r.ku_id));
 }
 
 export function touchRelationSync(db: IntelligenceDatabase, relationId: string, now: number): void {

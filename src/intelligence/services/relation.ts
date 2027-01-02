@@ -7,7 +7,7 @@ import type { IntelligenceDatabase } from "../db/database.js";
 import {
   addRelationEvidence, attachPath, deleteSyncCursor, ensureEntity, getEntity, getSyncCursor,
   isRelationWatchedByAnyActiveUser, listCooccurringEntities, listEventsForEntity,
-  listEventsForEntitySince, listExplicitRelationsFrom, listExplicitRelationsTo,
+  getEventsByKuIds, listIndirectEventKeys, listExplicitRelationsFrom, listExplicitRelationsTo,
   listRelationsForEntity, listWatchPreferences, touchRelationSync, upsertIntelligenceItem,
   upsertRelation, upsertSyncCursor,
 } from "../db/repositories.js";
@@ -805,9 +805,65 @@ export async function syncRelations(
   }
 
   // 4. 5 道防噪音门禁 + 多边命中同一事件去重（优先级 RISK > OWNERSHIP > COMMERCIAL > GOVERNANCE > LEGACY）
-  const lookbackMs = config.sync.lookback_days * DAY_MS;
-  let skipped = 0;
+  // 上游游标只代表事件已入库。本地扫描、水位和预警写入共用一个无网络事务。
+  return deps.db.transaction(() => {
+    const limit = 200;
+    const lookbackMs = config.sync.lookback_days * DAY_MS;
+    const windows = watchedRelations.flatMap((relation) => {
+      const actor = relation.from_id === entity.id ? relation.to_id : relation.from_id;
+      if (!relatedEntityMap.has(actor)) return [];
+      const scope = `local:indirect:${entity.id}:${relation.id}`;
+      const pending = getSyncCursor(deps.db, scope);
+      const since = pending?.last_sync_at ?? relation.last_sync_at ?? now - lookbackMs;
+      return [{ relation: relation.id, actor, scope, since, after: pending?.cursor ?? null }];
+    });
+    const keys = listIndirectEventKeys(deps.db, windows, now, limit + 1);
+    const hasMore = keys.length > limit;
+    if (hasMore) keys.pop();
+    const boundary = keys.at(-1);
+    const createdItemIds: string[] = [];
+    let skipped = 0;
 
+    // 先处理最早的积压窗口，窗口内保持新事件优先。每次只展开 50 个 KU 的参与方。
+    keys.reverse();
+    for (let offset = 0; offset < keys.length; offset += 50) {
+      const page = keys.slice(offset, offset + 50);
+      const ids = page.map((key) => key.ku_id);
+      const events = getEventsByKuIds(deps.db, ids);
+      const edges = new Map(page.map((key) => [key.ku_id, new Set<string>(JSON.parse(key.matched_edges))]));
+      const batch = matchIndirectEvents(deps, entity, watchedRelations, relatedEntityMap, events, edges, now, lookbackMs);
+      skipped += batch.skipped;
+      createdItemIds.push(...batch.createdItemIds);
+    }
+
+    if (hasMore) limitations.add("关联预警仍有积压，下轮从已处理的事件继续");
+    for (const window of windows) {
+      if (hasMore && boundary) {
+        // 不回退已有进度（不同关系的起点可能不同）；与 SQLite BINARY 的字节序一致。
+        if (boundary.first_seen_at < window.since) continue;
+        if (boundary.first_seen_at === window.since && (window.after === null ||
+          Buffer.compare(Buffer.from(boundary.ku_id), Buffer.from(window.after)) <= 0)) continue;
+        upsertSyncCursor(deps.db, {
+          scope_key: window.scope, endpoint: "local:indirect", cursor: boundary.ku_id,
+        }, boundary.first_seen_at);
+        touchRelationSync(deps.db, window.relation, boundary.first_seen_at - 1);
+      } else {
+        if (window.after !== null) deleteSyncCursor(deps.db, window.scope);
+        touchRelationSync(deps.db, window.relation, Math.max(now, window.since));
+      }
+    }
+    return {
+      relations: watchedRelations.length, newItems: createdItemIds.length, createdItemIds,
+      calls: totalCalls, skipped, limitations: [...limitations],
+    };
+  });
+}
+
+function matchIndirectEvents(
+  deps: SyncDeps, entity: EntityRecord, watchedRelations: RelationRecord[], relatedEntityMap: Map<string, EntityRecord>,
+  events: EventRecord[], edges: Map<string, Set<string>>, now: number, lookbackMs: number,
+) {
+  let skipped = 0;
   interface EventMatch {
     event: EventRecord;
     matches: Array<{ relation: RelationRecord; actor: EntityRecord }>;
@@ -819,10 +875,8 @@ export async function syncRelations(
     const related = relatedEntityMap.get(relatedId);
     if (!related) continue;
 
-    const since = relation.last_sync_at ?? now - lookbackMs;
-    const events = listEventsForEntitySince(deps.db, related.id, since, 50);
-
     for (const event of events) {
+      if (!edges.get(event.ku_id)?.has(relation.id)) continue;
       // 门禁 2：时效与 superseded 状态门禁
       if (event.event_time) {
         const eventMs = Date.parse(event.event_time);
@@ -865,12 +919,9 @@ export async function syncRelations(
       }
       entry.matches.push({ relation, actor: related });
     }
-    touchRelationSync(deps.db, relation.id, now);
   }
 
-  let newItems = 0;
   const createdItemIds: string[] = [];
-
   for (const { event, matches } of eventMatches.values()) {
     // 多边命中同一事件：按大类优先级 + 置信度选 1 条主边生成三段式卡片，其余边挂为 position = 1, 2...
     matches.sort((a, b) => {
@@ -905,17 +956,9 @@ export async function syncRelations(
     }
 
     if (result.created) {
-      newItems += 1;
       createdItemIds.push(result.id);
     }
   }
 
-  return {
-    relations: watchedRelations.length,
-    newItems,
-    createdItemIds,
-    calls: totalCalls,
-    skipped,
-    limitations: [...limitations],
-  };
+  return { createdItemIds, skipped };
 }

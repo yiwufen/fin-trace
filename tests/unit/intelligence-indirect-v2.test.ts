@@ -201,21 +201,22 @@ await test("消费 Neo4j 四大边类、5 道防噪音门禁、多边命中去�
   db.close();
 });
 
-await test("同一关联方在每个 KU 有两个角色时，50 条事件窗口仍应覆盖全部 26 个 KU", async () => {
+async function indirectBatch(count: number, filtered = 0) {
   const db = await openIntelligenceDatabase(":memory:");
   const now = Date.parse("2026-12-30T10:00:00Z");
   const config = resolveIntelligenceConfig({});
   const target = ensureEntity(db, { kg_entity_id: "kg_target", canonical_name: "目标公司", entity_type: "Company" });
   insertWatch(db, "reader", target.id, { notify_direct: true, notify_indirect: true }, now - 3_600_000, null, null);
-  const items = Array.from({ length: 26 }, (_, index) => ({
+  const items = Array.from({ length: count }, (_, index) => ({
     ku_id: `ku_default_${index}`,
-    unit_type: "debt_default",
+    unit_type: index >= count - filtered ? "product_launch" : "debt_default",
     summary: `供应商第 ${index + 1} 笔债券违约`,
     time: { event_time: "2026-12-30T08:00:00Z" },
     entities: ["actor", "counterparty"].map((role) => ({
       mention: "供应商", entity_id: "kg_supplier", entity_type: "Company", role,
     })),
   }));
+  let exhausted = false;
   const syncClient: SyncApiClientLike = {
     isConfigured: () => true,
     isAvailable: () => true,
@@ -230,15 +231,47 @@ await test("同一关联方在每个 KU 有两个角色时，50 条事件窗口�
         count: 1, has_more: false,
       };
     },
-    async getEventsFeed() {
-      return { items, count: items.length, has_more: false, next_cursor: null, sync_cursor: "done" };
+    async getEventsFeed(params) {
+      const offset = exhausted ? count : Number(params.cursor ?? 0);
+      const page = items.slice(offset, offset + 100);
+      const more = offset + page.length < count;
+      exhausted = !more;
+      return { items: page, count: page.length, has_more: more, next_cursor: more ? String(offset + page.length) : null, sync_cursor: "done" };
     },
   };
 
-  const result = await syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => now }, target, now);
-  assert.equal(result.newItems, items.length);
-  const feed = queryFeed(db, { userId: "reader", kind: "indirect", unreadOnly: false, limit: 50, cursor: null });
-  assert.deepEqual(new Set(feed.map((row) => row.ku_id)), new Set(items.map((item) => item.ku_id)));
+  const run = (at: number) => syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => at }, target, at);
+  const verify = () => {
+    const feed = queryFeed(db, { userId: "reader", kind: "indirect", unreadOnly: false, limit: count, cursor: null });
+    assert.deepEqual(new Set(feed.map((row) => row.ku_id)), new Set(items.slice(0, count - filtered).map((item) => item.ku_id)));
+  };
+  return { db, run, now, verify };
+}
+
+for (const [count, filtered] of [[26, 0], [49, 0], [50, 0], [51, 0], [51, 3]]) {
+  await test(`同毫秒多角色：${count} 个 KU，过滤 ${filtered} 个，下一轮不重复`, async () => {
+    const { db, run, now, verify } = await indirectBatch(count, filtered);
+    assert.equal((await run(now)).newItems, count - filtered);
+    verify();
+    assert.equal((await run(now + 1000)).newItems, 0);
+    db.close();
+  });
+}
+
+await test("本地预警中断回滚，空上游页可续扫同毫秒余量", async () => {
+  const { db, run, now, verify } = await indirectBatch(205);
+  db.exec(`CREATE TRIGGER interrupt_alert BEFORE INSERT ON intelligence_items
+    WHEN (SELECT COUNT(*) FROM intelligence_items) = 55
+    BEGIN SELECT RAISE(ABORT, 'interrupted'); END`);
+  await assert.rejects(run(now), /interrupted/);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM intelligence_items")?.n, 0);
+  assert.equal(db.get<{ cursor: string }>("SELECT cursor FROM sync_cursors WHERE endpoint='/events/feed'")?.cursor, "done");
+  assert.equal(db.get<{ last_sync_at: number | null }>("SELECT last_sync_at FROM relations")?.last_sync_at, null);
+  db.exec("DROP TRIGGER interrupt_alert");
+  assert.equal((await run(now + 1000)).newItems, 200);
+  assert.equal((await run(now + 2000)).newItems, 5);
+  verify();
+  assert.equal((await run(now + 3000)).newItems, 0);
   db.close();
 });
 
