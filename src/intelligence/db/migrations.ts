@@ -424,7 +424,78 @@ CREATE INDEX IF NOT EXISTS idx_feedback_attempts_time
     // 存量按本地已知角色重算：mentioned_only 与旧 unknown 写法混合同样命中泛提及 low
     backfill: backfillSignalLevels,
   },
+  {
+    version: 15,
+    name: "indirect-material-changes",
+    sql: `
+-- 每个 KU 的所有参与方共享最新序号。仅索引需要扫描的行，旧事件没有默认重放。
+ALTER TABLE event_entities ADD COLUMN indirect_seq INTEGER;
+ALTER TABLE sync_cursors ADD COLUMN indirect_seq INTEGER;
+
+-- V14 可能只有关系共享水位。已有分方向进度优先，绝不推进对向游标。
+WITH directions AS (
+  SELECT from_id AS target, id, last_sync_at FROM relations WHERE last_sync_at IS NOT NULL
+  UNION ALL
+  SELECT to_id, id, last_sync_at FROM relations WHERE last_sync_at IS NOT NULL
+)
+INSERT OR IGNORE INTO sync_cursors(scope_key,endpoint,last_sync_at,updated_at)
+SELECT 'local:indirect:'||target||':'||id, 'local:indirect', last_sync_at, last_sync_at FROM directions;
+
+-- 首轮入库后、首次本地扫描提交前中断：仅接续与关系刷新同一轮的已提交 feed，
+-- 不从无水位的关系推断更早历史。V14 同一轮所有页使用同一个 now。
+WITH directions AS (
+  SELECT from_id AS target, id, updated_at FROM relations WHERE last_sync_at IS NULL AND verification_status='explicit'
+  UNION ALL
+  SELECT to_id, id, updated_at FROM relations WHERE last_sync_at IS NULL AND verification_status='explicit'
+)
+INSERT OR IGNORE INTO sync_cursors(scope_key,endpoint,last_sync_at,updated_at)
+SELECT 'local:indirect:'||d.target||':'||d.id, 'local:indirect', d.updated_at-1, d.updated_at
+FROM directions d JOIN sync_cursors f ON f.scope_key='relfeed:'||d.target
+WHERE f.endpoint='/events/feed' AND f.last_sync_at=d.updated_at;
+
+-- 按原有 (时间, KU) 顺序将未完成区间映射到初始序号。null 游标表示整个毫秒已完成。
+CREATE TEMP TABLE indirect_seed(seq INTEGER PRIMARY KEY, seen INTEGER NOT NULL, ku TEXT UNIQUE);
+INSERT INTO indirect_seed(seen,ku)
+SELECT first_seen_at, ku_id FROM events
+WHERE first_seen_at >= (SELECT MIN(last_sync_at) FROM sync_cursors WHERE endpoint='local:indirect')
+ORDER BY first_seen_at, ku_id;
+CREATE INDEX indirect_seed_time ON indirect_seed(seen,ku);
+
+UPDATE sync_cursors AS c SET indirect_seq=COALESCE(
+  CASE WHEN c.cursor IS NULL THEN
+    (SELECT seq FROM indirect_seed WHERE seen<=c.last_sync_at ORDER BY seen DESC,ku DESC LIMIT 1)
+  ELSE
+    (SELECT seq FROM indirect_seed WHERE (seen,ku)<=(c.last_sync_at,c.cursor) ORDER BY seen DESC,ku DESC LIMIT 1)
+  END, 0), cursor=NULL
+WHERE endpoint='local:indirect';
+UPDATE event_entities SET indirect_seq=s.seq FROM indirect_seed s WHERE ku_id=s.ku;
+INSERT INTO schema_meta(key,value) SELECT 'indirect_baseline', COALESCE(MAX(seq),0) FROM indirect_seed;
+INSERT INTO schema_meta(key,value) SELECT 'indirect_seq',value FROM schema_meta WHERE key='indirect_baseline';
+DROP TABLE indirect_seed;
+
+CREATE INDEX idx_indirect_actor_seq ON event_entities(entity_id,indirect_seq,ku_id) WHERE indirect_seq IS NOT NULL;
+
+-- 触发器随写事务提交或回滚，也覆盖旧版 SQL、参与方单独补全和实体重新关联。
+-- 无参与方的 KU 还不能命中；其首个参与方插入时分配序号。
+${indirectTrigger("event", "UPDATE OF event_type,summary,description,event_time ON events",
+  "OLD.event_type IS NOT NEW.event_type OR OLD.summary IS NOT NEW.summary OR OLD.description IS NOT NEW.description OR OLD.event_time IS NOT NEW.event_time")}
+${indirectTrigger("join", "INSERT ON event_entities")}
+${indirectTrigger("leave", "DELETE ON event_entities", "", "OLD")}
+${indirectTrigger("identity", "UPDATE OF entity_id,kg_entity_id,mention,entity_type,role ON event_entities",
+  "OLD.entity_id IS NOT NEW.entity_id OR OLD.kg_entity_id IS NOT NEW.kg_entity_id OR OLD.mention IS NOT NEW.mention OR OLD.entity_type IS NOT NEW.entity_type OR OLD.role IS NOT NEW.role")}
+`,
+  },
 ];
+
+function indirectTrigger(name: string, action: string, condition = "", row = "NEW"): string {
+  return `CREATE TRIGGER indirect_${name} AFTER ${action}
+  ${condition ? "WHEN " + condition : ""}
+  BEGIN
+    UPDATE schema_meta SET value=value+1 WHERE key='indirect_seq';
+    UPDATE event_entities SET indirect_seq=(SELECT value FROM schema_meta WHERE key='indirect_seq')
+      WHERE ku_id=NULLIF(${row}.ku_id,(SELECT value FROM schema_meta WHERE key='indirect_batch'));
+  END;`;
+}
 
 function backfillSortAndBaseline(db: IntelligenceDatabase): void {
   const updateEvent = db.prepare("UPDATE events SET sort_at = ? WHERE ku_id = ?");

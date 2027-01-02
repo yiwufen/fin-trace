@@ -2,9 +2,12 @@
 // 运行: npx tsx tests/unit/intelligence-indirect-v2.test.ts
 
 import { strict as assert } from "node:assert";
-import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
-import { runMigrations } from "../../src/intelligence/db/migrations.js";
+import { DatabaseSync } from "node:sqlite";
+import { persistUnitsDetailed } from "../../src/intelligence/services/event-sync.js";
+import { IntelligenceDatabase, openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
+import { MIGRATIONS, runMigrations } from "../../src/intelligence/db/migrations.js";
 import {
+  dismissItem, getSyncCursor, indirectSequence, listIndirectEventKeys, markItemRead, touchRelationSync, upsertRelation, upsertSyncCursor,
   countUnread, ensureEntity, insertWatch, listRelationsForEntity, queryFeed, setUserRelationWatch, upsertEvent, upsertEventParticipant,
 } from "../../src/intelligence/db/repositories.js";
 import { resolveIntelligenceConfig } from "../../src/intelligence/config.js";
@@ -30,18 +33,18 @@ async function test(name: string, fn: () => void | Promise<void>): Promise<void>
 
 const noopGateway: KgGatewayLike = {
   async call() {
-    return { result: { tool_name: "timeline", args: {}, success: true, data: { knowledge_units: [] }, total_count: 0 }, durationMs: 1 };
+    return { result: { tool_name: "timeline", args: {}, success: true, data: { knowledge_units: [] }, total_count: 0 }, durationMs: 1, attempts: 1, timedOut: false };
   },
   async close() {},
 };
 
-// 1. 迁移幂等性（当前 user_version = 14，Sprint 4A 追加主数据列 / 参与方快照列 / 反馈表）
+// 1. 迁移幂等性（V15 增加参与方与关系游标的变更序号）
 await test("迁移幂等执行且表结构完整（V13 关系列与 V14 反馈表均在）", async () => {
   const db = await openIntelligenceDatabase(":memory:");
   // 重复执行 runMigrations 应完全幂等
   runMigrations(db);
   const ver = db.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-  assert.equal(ver, 14);
+  assert.equal(ver, 15);
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
   assert.ok(tables.includes("sync_cursors"));
   assert.ok(tables.includes("user_relation_watches"));
@@ -201,8 +204,8 @@ await test("消费 Neo4j 四大边类、5 道防噪音门禁、多边命中去�
   db.close();
 });
 
-async function indirectBatch(count: number, filtered = 0) {
-  const db = await openIntelligenceDatabase(":memory:");
+async function indirectBatch(count: number, filtered = 0, existing?: IntelligenceDatabase) {
+  const db = existing ?? await openIntelligenceDatabase(":memory:");
   const now = Date.parse("2026-12-30T10:00:00Z");
   const config = resolveIntelligenceConfig({});
   const target = ensureEntity(db, { kg_entity_id: "kg_target", canonical_name: "目标公司", entity_type: "Company" });
@@ -232,7 +235,7 @@ async function indirectBatch(count: number, filtered = 0) {
       };
     },
     async getEventsFeed(params) {
-      const offset = exhausted ? count : Number(params.cursor ?? 0);
+      const offset = exhausted ? count : Number(params?.cursor ?? 0);
       const page = items.slice(offset, offset + 100);
       const more = offset + page.length < count;
       exhausted = !more;
@@ -245,7 +248,7 @@ async function indirectBatch(count: number, filtered = 0) {
     const feed = queryFeed(db, { userId: "reader", kind: "indirect", unreadOnly: false, limit: count, cursor: null });
     assert.deepEqual(new Set(feed.map((row) => row.ku_id)), new Set(items.slice(0, count - filtered).map((item) => item.ku_id)));
   };
-  return { db, run, now, verify, config, syncClient };
+  return { db, run, now, verify, config, syncClient, target };
 }
 
 for (const [count, filtered] of [[26, 0], [49, 0], [50, 0], [51, 0], [51, 3]]) {
@@ -298,8 +301,233 @@ await test("时钟回退不丢弃同毫秒的待续 KU 或回退已完成水位"
   assert.equal((await run(now + 1)).newItems, 3);
   verify();
   assert.equal((await run(now - 1)).newItems, 0);
-  const row = db.get("SELECT last_sync_at, cursor FROM sync_cursors WHERE endpoint='local:indirect'");
+  const row = db.get<{ last_sync_at: number; cursor: string | null }>("SELECT last_sync_at, cursor FROM sync_cursors WHERE endpoint='local:indirect'");
   assert.deepEqual({ ...row }, { last_sync_at: now + 1, cursor: null });
+  db.close();
+});
+
+function contract(ku_id: string) {
+  return {
+    ku_id, event_type: "debt_default", summary: "供应商债券违约", description: "债券违约",
+    event_time: "2026-12-30", published_at: null, cluster_id: null, source_name: null, source_url: null, payload: null,
+  };
+}
+
+function supplierIn(db: IntelligenceDatabase) {
+  return ensureEntity(db, { kg_entity_id: "kg_supplier", canonical_name: "供应商", entity_type: "Company" });
+}
+
+function writeDefault(db: IntelligenceDatabase, key: string, time: number) {
+  upsertEvent(db, contract(key), time);
+  upsertEventParticipant(db, key, { mention: "供应商", entity_id: supplierIn(db).id, role: "actor", resolved: true });
+}
+
+await test("同毫秒游标两侧和迟到事件均入队一次，完成后补到仍可见", async () => {
+  const { db, run, now } = await indirectBatch(203);
+  assert.equal((await run(now)).newItems, 200);
+  for (const key of ["aaa", "zzz"]) writeDefault(db, key, now);
+  writeDefault(db, "older", now - 100);
+  assert.equal((await run(now)).newItems, 6);
+  writeDefault(db, "after", now - 500);
+  assert.equal((await run(now - 1)).newItems, 0);
+  assert.equal((await run(now + 1)).newItems, 1);
+  assert.equal((await run(now + 2)).newItems, 0);
+  assert.equal(countUnread(db, "reader"), 207);
+  db.close();
+});
+
+await test("证据占位补全、仅参与方补全、失败事务和重复写入", async () => {
+  const { db, run, now } = await indirectBatch(0);
+  upsertEvent(db, contract("link"), now - 100);
+  await run(now);
+  const seq = () => indirectSequence(db, "indirect_seq");
+  const before = seq();
+  assert.throws(() => db.transaction(() => {
+    writeDefault(db, "ku_supply_contract", now + 1);
+    throw new Error("abort");
+  }), /abort/);
+  assert.equal(seq(), before);
+  assert.equal((await run(now + 2)).newItems, 0);
+  writeDefault(db, "ku_supply_contract", now + 3);
+  const parent = () => db.get("SELECT * FROM events WHERE ku_id='link'");
+  const old = parent();
+  const link = () => upsertEventParticipant(db, "link", {
+    mention: "供应商", entity_id: supplierIn(db).id, resolved: true, role: "actor",
+  });
+  link();
+  assert.deepEqual(parent(), old);
+  assert.equal((await run(now + 4)).newItems, 2);
+  const after = seq();
+  link();
+  writeDefault(db, "ku_supply_contract", now + 5);
+  assert.equal(seq(), after);
+  assert.equal((await run(now + 6)).newItems, 0);
+  db.close();
+});
+
+await test("权威快照去重、旧版本拒绝、短暂命中撤销和删除目标参与方", async () => {
+  const { db, run, now } = await indirectBatch(0);
+  await run(now);
+  const actor = { entity_id: "kg_supplier", mention: "供应商", role: "actor" };
+  const target = { entity_id: "kg_target", mention: "目标公司", role: "target" };
+  const snapshot = (version: number, participants: typeof actor[]) => persistUnitsDetailed(db, [{
+    ...contract("snap"), evidence_texts: [], time_resolution: null, time_grain: null, confidence: null,
+    source_doc_id: null, raw: {}, participants, participant_snapshot_at: version,
+  }], now + version);
+  snapshot(1, [actor]);
+  snapshot(2, [actor, target]);
+  assert.equal((await run(now + 3)).newItems, 0);
+  const seq = indirectSequence(db, "indirect_seq");
+  snapshot(4, [target, actor, actor]);
+  assert.ok(snapshot(1, [actor]).staleKuIds.has("snap"));
+  assert.equal(indirectSequence(db, "indirect_seq"), seq);
+  snapshot(5, [actor]);
+  assert.equal((await run(now + 6)).newItems, 1);
+  assert.equal((await run(now + 7)).newItems, 0);
+  db.close();
+});
+
+await test("新增更高优先级边不覆盖原路径、已读、忽略和未读", async () => {
+  const { db, run, now, syncClient } = await indirectBatch(3);
+  const { createdItemIds } = await run(now);
+  markItemRead(db, "reader", createdItemIds[0], now + 1);
+  dismissItem(db, "reader", createdItemIds[1], null, now + 1);
+  const snapshot = () => [
+    db.all("SELECT * FROM user_item_states ORDER BY item_id"),
+    db.all<{ item_id: string }>("SELECT * FROM intelligence_paths ORDER BY item_id,position"),
+    db.all<{ id: string }>("SELECT id,created_at,alert_meta FROM intelligence_items ORDER BY id"),
+  ] as const;
+  const before = snapshot();
+  const original = syncClient.getEntityRelations!;
+  syncClient.getEntityRelations = async (params) => {
+    const page = await original(params);
+    return { ...page, count: 2, relations: [...page.relations, {
+      ...page.relations[0], relation_type: "RISK", subtype: "诉讼", source_ku_ids: ["risk"],
+    }] };
+  };
+  writeDefault(db, "fresh", now + 2);
+  const result = await run(now + 3);
+  assert.equal(result.newItems, 1);
+  assert.equal(countUnread(db, "reader"), 2);
+  const id = result.createdItemIds[0];
+  assert.equal(db.get<{ cat: string }>("SELECT json_extract(alert_meta,'$.relation_category') cat FROM intelligence_items WHERE id=?", id)?.cat, "RISK");
+  const [states, paths, items] = snapshot();
+  assert.deepEqual([states, paths.filter((p) => p.item_id !== id), items.filter((i) => i.id !== id)], before);
+  db.close();
+});
+
+await test("批量参与方写入中断回滚，重试只产生一个信号", async () => {
+  const { db, run, now } = await indirectBatch(0);
+  await run(now);
+  const persist = () => persistUnitsDetailed(db, [{
+    ...contract("batch"), evidence_texts: [], time_resolution: null, time_grain: null, confidence: null,
+    source_doc_id: null, raw: {}, participants: [
+      { entity_id: "kg_supplier", mention: "供应商", role: "actor" },
+      { entity_id: "kg_supplier", mention: "供应商", role: "counterparty" },
+      { entity_id: "kg_supplier", mention: "供应商", role: "target" },
+    ],
+  }], now);
+  const before = indirectSequence(db, "indirect_seq");
+  db.exec(`CREATE TRIGGER interrupt_batch BEFORE INSERT ON event_entities
+    WHEN NEW.role='counterparty' BEGIN SELECT RAISE(ABORT,'batch failed'); END`);
+  assert.throws(persist, /batch failed/);
+  assert.equal(indirectSequence(db, "indirect_seq"), before);
+  assert.equal(db.get("SELECT 1 FROM schema_meta WHERE key='indirect_batch'"), undefined);
+  assert.equal(db.get("SELECT 1 FROM events WHERE ku_id='batch'"), undefined);
+  db.exec("DROP TRIGGER interrupt_batch");
+  persist();
+  assert.equal((await run(now + 1)).newItems, 1);
+  const after = indirectSequence(db, "indirect_seq");
+  persist();
+  assert.equal(indirectSequence(db, "indirect_seq"), after);
+  assert.equal((await run(now + 2)).newItems, 0);
+  db.close();
+});
+
+await test("多关联方合并同一 KU，跨页时各边各自接续且不回退", async () => {
+  const { db, run, now } = await indirectBatch(0);
+  await run(now);
+  const a = supplierIn(db).id;
+  const b = ensureEntity(db, { kg_entity_id: "kg_second", canonical_name: "第二供应商", entity_type: "Company" }).id;
+  for (const k of ["a", "b", "both"]) {
+    upsertEvent(db, contract(k), now);
+    if (k !== "b") upsertEventParticipant(db, k, { mention: "供应商", entity_id: a, role: "actor" });
+    if (k !== "a") upsertEventParticipant(db, k, { mention: "第二供应商", entity_id: b, role: "actor" });
+  }
+  const windows = [{ actor: a, relation: "A", after: 0 }, { actor: b, relation: "B", after: 0 }];
+  const first = listIndirectEventKeys(db, windows, 2);
+  assert.deepEqual(first.map((row) => row.ku_id), ["a", "b"]);
+  const next = listIndirectEventKeys(db, windows.map((w) => ({ ...w, after: first[1].seq })), 2);
+  assert.deepEqual(next.map((row) => row.ku_id), ["both"]);
+  assert.deepEqual(next[0].edges, new Set(["A", "B"]));
+  windows[0].after = next[0].seq;
+  assert.deepEqual(listIndirectEventKeys(db, windows, 2)[1].edges, new Set(["B"]));
+  db.close();
+});
+
+async function legacyFixture() {
+  const db = new IntelligenceDatabase(new DatabaseSync(":memory:"));
+  db.exec("PRAGMA foreign_keys=ON; CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)");
+  for (const m of MIGRATIONS.filter((m) => m.version <= 14)) {
+    db.transaction(() => { db.exec(m.sql); m.backfill?.(db); });
+  }
+  db.exec("PRAGMA user_version=14");
+  const fixture = await indirectBatch(0, 0, db);
+  const actor = supplierIn(db);
+  const relation = upsertRelation(db, {
+    from_id: actor.id, to_id: fixture.target.id, type: "COMMERCIAL:供应", verification_status: "explicit",
+  }, fixture.now);
+  return { ...fixture, actor, relation, scope: `local:indirect:${fixture.target.id}:${relation}` };
+}
+
+for (const cursor of [null, "middle"] as const) {
+  await test(`V14 水位 ${cursor} 迁移中断回滚、重试及前向接续`, async () => {
+    const { db, scope, run, now, relation } = await legacyFixture();
+    for (const key of ["aaa", "middle", "zzz"]) writeDefault(db, key, now);
+    writeDefault(db, "historical", now - 1);
+    writeDefault(db, "pending", now + 1);
+    touchRelationSync(db, relation, now + 2);
+    upsertSyncCursor(db, { scope_key: scope, endpoint: "local:indirect", cursor }, now);
+    db.exec("CREATE INDEX idx_indirect_actor_seq ON event_entities(role)");
+    assert.throws(() => runMigrations(db), /already exists/);
+    assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 14);
+    assert.equal(getSyncCursor(db, scope)?.cursor, cursor);
+    db.exec("DROP INDEX idx_indirect_actor_seq");
+    runMigrations(db);
+    runMigrations(db);
+    assert.equal(countUnread(db, "reader"), 0);
+    writeDefault(db, "historical", now + 3);
+    assert.equal((await run(now + 4)).newItems, cursor ? 2 : 1);
+    const events = db.all<{ event_id: string }>("SELECT event_id FROM intelligence_items ORDER BY event_id");
+    assert.deepEqual(events.map((e) => e.event_id), cursor ? ["pending", "zzz"] : ["pending"]);
+    assert.equal((await run(now + 5)).newItems, 0);
+    db.close();
+  });
+}
+
+await test("V14 无水位不会自动重放旧遗漏；旧版写入 SQL 仍推进变更序号", async () => {
+  const { db, run, now, actor } = await legacyFixture();
+  for (let i = 0; i < 5; i++) writeDefault(db, "missing_" + i, now - 1);
+  upsertEvent(db, contract("participant"), now - 1);
+  runMigrations(db);
+  assert.equal((await run(now)).newItems, 0);
+  assert.equal(countUnread(db, "reader"), 0);
+  db.run("INSERT INTO event_entities(ku_id,entity_id,mention,role,resolved) VALUES ('participant',?,'供应商','actor',1)", actor.id);
+  db.run("UPDATE events SET event_type='sanction' WHERE ku_id='missing_0'");
+  assert.equal((await run(now + 1)).newItems, 2);
+  assert.equal(countUnread(db, "reader"), 2);
+  assert.equal((await run(now + 2)).newItems, 0);
+  db.close();
+});
+
+await test("V14 首轮 feed 已提交、本地扫描未提交时只续扫同一轮及后续事件", async () => {
+  const { db, run, target, now } = await legacyFixture();
+  writeDefault(db, "past", now - 10);
+  writeDefault(db, "in-flight", now);
+  upsertSyncCursor(db, { scope_key: `relfeed:${target.id}`, endpoint: "/events/feed", cursor: "done" }, now);
+  runMigrations(db);
+  assert.equal((await run(now + 1)).newItems, 1);
+  assert.equal(db.get<{ event_id: string }>("SELECT event_id FROM intelligence_items")?.event_id, "in-flight");
   db.close();
 });
 

@@ -3,9 +3,9 @@
 
 import type { IntelligenceDatabase } from "../db/database.js";
 import {
-  countEventsForEntity, deleteEventParticipants, deleteSyncCursor, getEntity, getSyncCursor, getSyncState,
+  countEventsForEntity, deleteSyncCursor, getEntity, getSyncCursor, getSyncState,
   listEventEntities, listEventsForEntity, listNewEventIdsForEntity, lowerWatchBaselinesToSyncStart, setParticipantSnapshotAt,
-  upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertSyncCursor, upsertSyncState, listWatchPreferences,
+  upsertEvent, writeEventParticipants, upsertIntelligenceItem, upsertSyncCursor, upsertSyncState, listWatchPreferences,
   type ItemUpsert,
 } from "../db/repositories.js";
 import { recomputeSignalLevelsForEvent } from "./signal.js";
@@ -172,7 +172,7 @@ interface ParticipantWrite {
  * 解析映射优先用当前身份解析；同一上游 ID 未变且本次没有新解析结果时沿用上一快照已解析的本地 ID，明确不同的 KG ID 不沿用
  */
 function prepareSnapshotParticipants(
-  db: IntelligenceDatabase, kuId: string, participants: NormalizedUnit["participants"],
+  db: IntelligenceDatabase, previous: ReturnType<typeof listEventEntities>, participants: NormalizedUnit["participants"],
   resolveCache: Map<string, EntityRecord | null>,
 ): ParticipantWrite[] | null {
   const byPk = new Map<string, { participant: NormalizedUnit["participants"][number]; kgId: string | null }>();
@@ -189,7 +189,7 @@ function prepareSnapshotParticipants(
 
   // 上一快照的已解析本地 ID（按 mention 取首行），在删除旧行之前读取
   const previousResolved = new Map<string, { kgId: string | null; entityId: string | null }>();
-  for (const row of listEventEntities(db, kuId)) {
+  for (const row of previous) {
     if (!previousResolved.has(row.mention)) previousResolved.set(row.mention, { kgId: row.kg_entity_id, entityId: row.entity_id });
   }
 
@@ -278,10 +278,16 @@ export function persistUnitsDetailed(db: IntelligenceDatabase, units: Normalized
 
       // 快照新于当前值才允许替换；显式空数组（有有效时间）走同一分支清空全部参与方
       if (incomingSnapshot !== null && (currentSnapshot === null || incomingSnapshot > currentSnapshot)) {
-        const prepared = prepareSnapshotParticipants(db, unit.ku_id, unit.participants, resolveCache);
+        const previous = existed ? listEventEntities(db, unit.ku_id) : [];
+        const prepared = prepareSnapshotParticipants(db, previous, unit.participants, resolveCache);
         if (prepared !== null) {
-          deleteEventParticipants(db, unit.ku_id);
-          for (const row of prepared) upsertEventParticipant(db, unit.ku_id, row);
+          // 顺序和版本号变化不能把相同参与方集合当作新信号。
+          const identity = (p: ParticipantWrite | typeof previous[number]) =>
+            JSON.stringify([p.mention, p.role, p.entity_id, p.kg_entity_id, p.entity_type, !!p.resolved]);
+          const keys = new Set(previous.map(identity));
+          if (prepared.length !== previous.length || prepared.some((p) => !keys.has(identity(p)))) {
+            writeEventParticipants(db, unit.ku_id, prepared, previous.length > 0);
+          }
           setParticipantSnapshotAt(db, unit.ku_id, incomingSnapshot);
           recomputeSignalLevelsForEvent(db, unit.ku_id);
           return existed ? "existing" : "new";
@@ -302,21 +308,22 @@ export function persistUnitsDetailed(db: IntelligenceDatabase, units: Normalized
         const knownMentions = new Set(listEventEntities(db, unit.ku_id).map((row) => row.mention));
         participants = participants.filter((participant) => !knownMentions.has(participant.mention));
       }
-      for (const participant of participants) {
+      const rows = participants.map((participant) => {
         const key = `${participant.entity_id ?? ""}|${participant.mention}`;
         if (!resolveCache.has(key)) {
           resolveCache.set(key, resolveParticipant(db, participant));
         }
         const resolved = resolveCache.get(key) ?? null;
-        upsertEventParticipant(db, unit.ku_id, {
+        return {
           mention: participant.mention,
           entity_id: resolved?.id ?? null,
           kg_entity_id: participant.entity_id ?? null,
           entity_type: participant.entity_type ?? null,
           role: participant.role ?? "unknown",
           resolved: !!resolved,
-        });
-      }
+        };
+      });
+      writeEventParticipants(db, unit.ku_id, rows, false);
       if (existed) {
         recomputeSignalLevelsForEvent(db, unit.ku_id);
         return "existing";

@@ -58,7 +58,7 @@ const iso = new Date(now).toISOString();
 
 await test("迁移版本与表结构（V14：主数据列 / 参与方快照列 / 反馈表）", () => {
   const row = db.get<{ user_version: number }>("PRAGMA user_version");
-  assert.equal(row?.user_version, 14);
+  assert.equal(row?.user_version, 15);
   const eventCols = db.all<{ name: string }>("PRAGMA table_info(events)").map((c) => c.name);
   for (const col of ["source_doc_id", "evidence_texts", "time_resolution", "time_grain", "confidence", "sort_at", "participant_snapshot_at"]) {
     assert.ok(eventCols.includes(col), `events 应含列 ${col}`);
@@ -120,7 +120,7 @@ await test("V13 → V14 升级：存量库按新角色口径回填 signal，重�
   assert.equal(raw.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id = ?", legacyItem.id)?.signal_level, "high");
   // 升级到 V14：backfillSignalLevels 把 mentioned_only 视同泛提及 → low
   runMigrations(raw);
-  assert.equal(raw.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 14);
+  assert.equal(raw.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 15);
   assert.equal(raw.get<{ signal_level: string }>("SELECT signal_level FROM intelligence_items WHERE id = ?", legacyItem.id)?.signal_level, "low");
   // 存量实体新列默认值：未走过 Sync 的实体 requestOrder=0、无 no_market 标记、无短名
   const upgradedDefaults = raw.get<{ master_search_order: number; master_no_market: number; master_short_name: string | null }>(

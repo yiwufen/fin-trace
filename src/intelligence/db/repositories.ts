@@ -901,6 +901,29 @@ export function upsertEventParticipant(
   );
 }
 
+/**
+ * 同一 KU 的参与方批量变更只在末尾更新一次索引，避免每插入一行就重写全部参与方。
+ * 标记、触发器取号和最终写入共用事务，旧版单行调用没有标记，仍由触发器直接更新。
+ */
+export function writeEventParticipants(
+  db: IntelligenceDatabase, kuId: string, rows: Parameters<typeof upsertEventParticipant>[2][], replace: boolean,
+): void {
+  // 调用方已有单 KU 事务；小批量避免额外 savepoint 和标记写入。
+  if (!replace && rows.length <= 2) {
+    for (const row of rows) upsertEventParticipant(db, kuId, row);
+    return;
+  }
+  db.transaction(() => {
+    const before = indirectSequence(db, "indirect_seq");
+    db.run("INSERT INTO schema_meta(key,value) VALUES ('indirect_batch',?)", kuId);
+    if (replace) deleteEventParticipants(db, kuId);
+    for (const row of rows) upsertEventParticipant(db, kuId, row);
+    db.run("DELETE FROM schema_meta WHERE key='indirect_batch'");
+    const after = indirectSequence(db, "indirect_seq");
+    if (after !== before) db.run("UPDATE event_entities SET indirect_seq=? WHERE ku_id=?", after, kuId);
+  });
+}
+
 export function getEvent(db: IntelligenceDatabase, kuId: string): EventRecord | null {
   const row = db.get<EventRow>("SELECT * FROM events WHERE ku_id = ?", kuId);
   if (!row) return null;
@@ -1825,30 +1848,53 @@ export function listCooccurringEntities(
   );
 }
 
-/** 多条关系共享同一 KU 时一起裁决；只读取一批键和一个探测键，不加载余量的正文。 */
+/** 每个关联方一次有界索引查找。多角色先去重，多条边在同一 KU 上共同裁决。 */
 export function listIndirectEventKeys(
   db: IntelligenceDatabase,
-  windows: { relation: string; actor: string; since: number; after: string | null }[],
-  through: number,
+  windows: { relation: string; actor: string; after: number }[],
   limit: number,
 ) {
-  if (!windows.length) return [];
-  return db.all<{ ku_id: string; first_seen_at: number; matched_edges: string }>(
-    `WITH windows AS (
-       SELECT value ->> 'relation' AS relation_id, value ->> 'actor' AS actor_id,
-              value ->> 'since' AS since_ms, value ->> 'after' AS after_ku
-       FROM json_each(?)
-     )
-     SELECT e.ku_id, e.first_seen_at,
-            (SELECT json_group_array(w.relation_id) FROM windows w
-             WHERE (e.first_seen_at > w.since_ms OR (e.first_seen_at = w.since_ms AND e.ku_id > w.after_ku))
-               AND EXISTS (SELECT 1 FROM event_entities ee WHERE ee.ku_id = e.ku_id AND ee.entity_id = w.actor_id)
-            ) AS matched_edges
-     FROM events e
-     WHERE e.first_seen_at BETWEEN ? AND ? AND matched_edges <> '[]'
-     ORDER BY e.first_seen_at, e.ku_id
-     LIMIT ?`,
-    JSON.stringify(windows), Math.min(...windows.map((window) => window.since)), through, limit,
+  const byActor = new Map<string, typeof windows>();
+  for (const window of windows) {
+    const group = byActor.get(window.actor) ?? [];
+    group.push(window);
+    byActor.set(window.actor, group);
+  }
+  const keys = new Map<string, { ku_id: string; seq: number; edges: Set<string> }>();
+  const query = db.prepare(
+    `SELECT DISTINCT indirect_seq AS seq, ku_id FROM event_entities
+     WHERE entity_id=? AND indirect_seq>?
+     ORDER BY indirect_seq, ku_id LIMIT ?`,
+  );
+  for (const [actor, group] of byActor) {
+    const after = Math.min(...group.map((window) => window.after));
+    for (const row of query.all(actor, after, limit)) {
+      const ku_id = row.ku_id as string;
+      const seq = row.seq as number;
+      const key = keys.get(ku_id) ?? { ku_id, seq, edges: new Set<string>() };
+      for (const window of group) {
+        if (seq > window.after) key.edges.add(window.relation);
+      }
+      keys.set(ku_id, key);
+    }
+  }
+  return Array.from(keys.values()).sort((a, b) => a.seq - b.seq).slice(0, limit);
+}
+
+export function indirectSequence(db: IntelligenceDatabase, key: "indirect_baseline" | "indirect_seq"): number {
+  const value = db.get<{ value: string }>("SELECT value FROM schema_meta WHERE key=?", key)?.value;
+  const seq = Number(value);
+  if (!Number.isSafeInteger(seq) || seq < 0) throw new Error("关联预警序号无效");
+  return seq;
+}
+
+export function saveIndirectProgress(db: IntelligenceDatabase, scope: string, seq: number, now: number): void {
+  db.run(
+    `INSERT INTO sync_cursors(scope_key,endpoint,last_sync_at,updated_at,indirect_seq)
+     VALUES (?, 'local:indirect', ?, ?, ?)
+     ON CONFLICT(scope_key) DO UPDATE SET cursor=NULL, last_sync_at=excluded.last_sync_at,
+       updated_at=excluded.updated_at, indirect_seq=excluded.indirect_seq`,
+    scope, now, now, seq,
   );
 }
 
@@ -2236,6 +2282,7 @@ export function pruneOldNotificationData(db: IntelligenceDatabase, cutoffMs: num
 // ─── #69 确定性同步游标、单条关系监控开关与间接预警频控 ───
 
 export interface SyncCursorRow {
+  indirect_seq: number | null;
   scope_key: string;
   endpoint: string;
   cursor: string | null;
