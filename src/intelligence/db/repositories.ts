@@ -1828,11 +1828,12 @@ export function listCooccurringEntities(
 export function listEventsForEntitySince(
   db: IntelligenceDatabase, entityId: string, sinceMs: number, limit: number,
 ): EventRecord[] {
-  const rows = db.all<EventRow>(
-    `SELECT e.* FROM events e
+  // 一个关联方在同一 KU 可有多个角色，先按事件去重再截取同步窗口。
+  const rows = db.all<{ ku_id: string }>(
+    `SELECT DISTINCT e.ku_id, e.first_seen_at FROM events e
      JOIN event_entities ee ON ee.ku_id = e.ku_id
      WHERE ee.entity_id = ? AND e.first_seen_at > ?
-     ORDER BY e.first_seen_at DESC
+     ORDER BY e.first_seen_at DESC, e.ku_id DESC
      LIMIT ?`,
     entityId, sinceMs, limit,
   );

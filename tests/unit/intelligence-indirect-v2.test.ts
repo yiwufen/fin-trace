@@ -201,6 +201,47 @@ await test("消费 Neo4j 四大边类、5 道防噪音门禁、多边命中去�
   db.close();
 });
 
+await test("同一关联方在每个 KU 有两个角色时，50 条事件窗口仍应覆盖全部 26 个 KU", async () => {
+  const db = await openIntelligenceDatabase(":memory:");
+  const now = Date.parse("2026-12-30T10:00:00Z");
+  const config = resolveIntelligenceConfig({});
+  const target = ensureEntity(db, { kg_entity_id: "kg_target", canonical_name: "目标公司", entity_type: "Company" });
+  insertWatch(db, "reader", target.id, { notify_direct: true, notify_indirect: true }, now - 3_600_000, null, null);
+  const items = Array.from({ length: 26 }, (_, index) => ({
+    ku_id: `ku_default_${index}`,
+    unit_type: "debt_default",
+    summary: `供应商第 ${index + 1} 笔债券违约`,
+    time: { event_time: "2026-12-30T08:00:00Z" },
+    entities: ["actor", "counterparty"].map((role) => ({
+      mention: "供应商", entity_id: "kg_supplier", entity_type: "Company", role,
+    })),
+  }));
+  const syncClient: SyncApiClientLike = {
+    isConfigured: () => true,
+    isAvailable: () => true,
+    async getEntityEvents() { throw new Error("unused"); },
+    async getEntityRelations() {
+      return {
+        relations: [{
+          relation_type: "COMMERCIAL", subtype: "供应", direction: "incoming",
+          counterpart: { entity_id: "kg_supplier", canonical_name: "供应商", entity_type: "Company" },
+          confidence: 0.9, evidence_count: 1, source_ku_ids: ["ku_supply_contract"],
+        }],
+        count: 1, has_more: false,
+      };
+    },
+    async getEventsFeed() {
+      return { items, count: items.length, has_more: false, next_cursor: null, sync_cursor: "done" };
+    },
+  };
+
+  const result = await syncRelations({ db, gateway: noopGateway, config, syncClient, now: () => now }, target, now);
+  assert.equal(result.newItems, items.length);
+  const feed = queryFeed(db, { userId: "reader", kind: "indirect", unreadOnly: false, limit: 50, cursor: null });
+  assert.deepEqual(new Set(feed.map((row) => row.ku_id)), new Set(items.map((item) => item.ku_id)));
+  db.close();
+});
+
 // 4. 24h 同目标×同关联方实时推送频控（最多 2 条）
 await test("24h 同目标×同关联方实时间接预警最多触发 2 条，第 3 条不入实时队列但进日报", async () => {
   const db = await openIntelligenceDatabase(":memory:");
