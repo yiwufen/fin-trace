@@ -3,14 +3,13 @@
 #
 # 用法：
 #   bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:...             # 正常发布
-#   bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:... --rollback # 人工回滚
-#   bash scripts/deploy.sh --tag vX.Y.Z --rollback                     # 兼容旧 tag，服务器解析 digest
+#   人工回滚见 docs/deploy.md，须先核验配套恢复。
 #
 # 设计约束：
 #   - build once, deploy many：服务器只 pull 镜像，不构建
-#   - 发布按 digest 拉取；IMAGE_TAG 与 IMAGE_REFERENCE 在切换成功前不落盘
+#   - 发布按 digest 拉取；切换期间以恢复标记区分待核验的 .env
 #   - Compose 配置取目标 tag 的提交快照，数据与 config.json 仍使用当前部署目录
-#   - 任一步切换失败自动回滚到部署前的 digest 与配置快照（仅正常发布）
+#   - 启动后状态可能已迁移；失败时保留现场并阻断后续部署
 #   - 镜像拉取带有限次重试：服务器经代理访问 GHCR 不稳定，重试耗尽才视为失败
 
 set -Eeuo pipefail
@@ -20,27 +19,24 @@ SERVICE="fin-trace"
 COMPOSE_FILENAME="docker-compose.yml"
 HEALTH_URL="http://127.0.0.1:3001/api/health"
 STATE_DIR=".deploy"
-ENV_BACKUP_FILE="$STATE_DIR/env.backup"
+RECOVERY_DIR="$STATE_DIR/recovery-required"
+RESTORE_VERIFIED=0
 
 TAG=""
 DIGEST=""
 ROLLBACK_MODE=0
 ROOT_DIR=""
 TARGET_COMPOSE=""
-PREV_TAG=""
-PREV_DIGEST=""
-PREV_COMPOSE=""
 IMAGE_REF=""
 TAG_AND_DIGEST=""
 DEPLOY_STARTED=0
-ENV_BACKUP_EXISTS=0
 
 log()  { printf '[deploy] %s\n' "$*"; }
 warn() { printf '[deploy] WARN: %s\n' "$*" >&2; }
 
 # 服务器经代理拉 GHCR 的失败形态有 TLS handshake timeout、拉到一半 EOF、以及对真实存在的
 # digest 报 not found（代理链路假阴性），重跑即恢复。有限次重试并线性退避，让单次 run 内自愈，
-# 避免人工重跑 workflow。只包裹拉取动作；切换后的失败仍直接走回滚，不重试。
+# 避免人工重跑 workflow。只包裹拉取动作；切换后的失败保留现场，不重试。
 RETRY_ATTEMPTS="${RETRY_ATTEMPTS:-3}"
 RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-15}"
 
@@ -64,11 +60,12 @@ with_retry() {
 
 usage() {
   cat <<'USAGE'
-Usage: bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:... [--rollback]
+Usage: bash scripts/deploy.sh --tag vX.Y.Z --digest sha256:... [--rollback --paired-restore-verified]
 
   --tag vX.Y.Z       要部署的镜像 tag（必须已存在于 GHCR）
-  --digest sha256:... 已发布镜像的 digest（正常发布必填）
-  --rollback         人工回滚模式：失败时不再自动重启上一版
+  --digest sha256:... 已发布镜像的 digest（必填）
+  --rollback         人工回滚，须有 .deploy-hold 和匹配的已恢复 .env
+  --paired-restore-verified  运维确认已验证备份并恢复配套数据与配置
 USAGE
 }
 
@@ -90,12 +87,6 @@ current_reference() {
   sed -n 's/^IMAGE_REFERENCE=//p' .env | tail -n 1 | tr -d '\r'
 }
 
-reference_digest() {
-  local ref="$1" digest="${1##*@}"
-  valid_digest "$digest" || return 1
-  printf '%s\n' "$digest"
-}
-
 write_env() {
   local tag="$1" ref="$2" tmp
   tmp="$(mktemp "${ROOT_DIR}/.env.XXXXXX")"
@@ -110,22 +101,6 @@ write_env() {
     return 1
   fi
   mv -f "$tmp" "$ROOT_DIR/.env"
-}
-
-restore_env_backup() {
-  if [ "$ENV_BACKUP_EXISTS" = "1" ]; then
-    cp -p "$ENV_BACKUP_FILE" .env
-  else
-    rm -f .env
-  fi
-}
-
-resolve_image_digest() {
-  local tag="$1" digests
-  with_retry "docker pull ${IMAGE_REPO}:${tag}" docker pull "${IMAGE_REPO}:${tag}"
-  digests="$(docker image inspect "${IMAGE_REPO}:${tag}" --format '{{range .RepoDigests}}{{println .}}{{end}}')"
-  printf '%s\n' "$digests" | awk -v prefix="${IMAGE_REPO}@" \
-    'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }'
 }
 
 health_check() {
@@ -174,44 +149,13 @@ compose_with() {
     docker compose "${args[@]}" -f "$compose_file" "$@"
 }
 
-rollback_to() {
-  local tag="$1" digest="$2" compose_file="$3" ref expected running
-  trap - ERR
-  ref="${IMAGE_REPO}@${digest}"
-  warn "回滚到 ${ref}（配置 ${compose_file}）"
-  write_env "$tag" "$ref" || return 1
-  compose_with "$compose_file" "${tag}@${digest}" "$ref" config --quiet || return 1
-  compose_with "$compose_file" "${tag}@${digest}" "$ref" pull "$SERVICE" \
-    || warn "回滚镜像 pull 失败，尝试使用本地镜像"
-  expected="$(docker image inspect "$ref" --format '{{.Id}}')" || return 1
-  compose_with "$compose_file" "${tag}@${digest}" "$ref" \
-    up -d --remove-orphans --wait --wait-timeout 180 "$SERVICE" || return 1
-  health_check compat || { warn "回滚后健康检查仍失败"; return 1; }
-  running="$(docker inspect "$SERVICE" --format '{{.Image}}')"
-  [ "$running" = "$expected" ] || {
-    warn "回滚后运行镜像 (${running}) 与目标镜像 (${expected}) 不一致"
-    return 1
-  }
-  warn "回滚完成：${tag} ${digest}"
-}
-
 die() {
-  local msg="$1" rolled_back=0
-  trap - ERR
-  printf '[deploy] ERROR: %s\n' "$msg" >&2
+  trap - ERR INT TERM
+  printf '[deploy] ERROR: %s\n' "$1" >&2
   if [ "$DEPLOY_STARTED" = "1" ]; then
-    if [ "$ROLLBACK_MODE" = "0" ] && valid_tag "${PREV_TAG:-}" \
-       && valid_digest "${PREV_DIGEST:-}" && [ -n "$PREV_COMPOSE" ]; then
-      if rollback_to "$PREV_TAG" "$PREV_DIGEST" "$PREV_COMPOSE"; then
-        rolled_back=1
-      else
-        printf '[deploy] ERROR: 自动回滚到 %s 失败，请人工介入\n' "$PREV_TAG" >&2
-      fi
-    fi
-    if [ "$rolled_back" = "0" ]; then
-      # 人工回滚或自动回滚失败时恢复部署前记录，避免 .env 指向未确认版本。
-      restore_env_backup || warn "无法恢复部署前的 .env，请立即人工检查"
-    fi
+    warn "状态可能已迁移；保留 $RECOVERY_DIR，禁止自动回滚。请按 docs/deploy.md 验证配套恢复。"
+    compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" stop "$SERVICE" \
+      || warn "停止失败，请立即隔离写入并核实容器状态"
   fi
   exit 1
 }
@@ -240,6 +184,10 @@ while [ $# -gt 0 ]; do
       ROLLBACK_MODE=1
       shift
       ;;
+    --paired-restore-verified)
+      RESTORE_VERIFIED=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -254,17 +202,31 @@ if [ -z "$TAG" ]; then
   TAG="$(current_tag)"
 fi
 valid_tag "$TAG" || die "镜像 tag 必须形如 vX.Y.Z（收到：${TAG:-<empty>}）"
-if [ -n "$DIGEST" ]; then
-  valid_digest "$DIGEST" || die "镜像 digest 必须形如 sha256:...（收到：${DIGEST}）"
-elif [ "$ROLLBACK_MODE" = "0" ]; then
-  die "正常发布必须通过 --digest 提供已扫描镜像的 digest"
-fi
+valid_digest "$DIGEST" || die "必须提供已核验的 --digest sha256:..."
 
 # ─── 预检 ───
 ROOT_DIR="$PWD"
 [ -f "$COMPOSE_FILENAME" ] || die "请在 ~/fin-trace 下运行（缺少 $COMPOSE_FILENAME）"
 [ -f config.json ] || die "缺少 config.json；请先在服务器创建后再部署"
 [ -d data ] || die "缺少 data/ 目录；请先创建并确保属主为 uid 1000"
+[ ! -e "$RECOVERY_DIR" ] || die "检测到未完成切换，请先按 docs/deploy.md 验证配套恢复"
+IMAGE_REF="${IMAGE_REPO}@${DIGEST}"
+TAG_AND_DIGEST="${TAG}@${DIGEST}"
+previous="$(current_tag)"
+previous_ref="$(current_reference)"
+if [ "$ROLLBACK_MODE" = "1" ]; then
+  [ "$RESTORE_VERIFIED" = "1" ] && [ -f .deploy-hold ] || die "回滚须冻结更新并确认已验证配套恢复"
+  [ "$previous" = "$TAG" ] && [ "$previous_ref" = "$IMAGE_REF" ] || die "已恢复 .env 与回滚目标不匹配"
+else
+  [ "$RESTORE_VERIFIED" = "0" ] || die "恢复确认仅用于 --rollback"
+  if [ -n "$previous" ]; then
+    valid_tag "$previous" || die "无法确认当前版本"
+    if [ "$previous" = "$TAG" ] && [ -n "$previous_ref" ] && [ "$previous_ref" != "$IMAGE_REF" ]; then
+      die "同一版本禁止更换 digest"
+    fi
+    [ "$(printf '%s\n' "$previous" "$TAG" | sort -V | head -n 1)" = "$previous" ] || die "降级请按配套恢复流程回滚"
+  fi
+fi
 command -v docker >/dev/null 2>&1 || die "未找到 docker"
 docker compose version >/dev/null 2>&1 || die "未找到 docker compose v2"
 command -v curl >/dev/null 2>&1 || die "未找到 curl"
@@ -291,57 +253,27 @@ git merge-base --is-ancestor "$tag_commit" HEAD \
 TARGET_COMPOSE="$(prepare_release "$TAG")" \
   || die "无法生成 tag ${TAG} 的部署配置快照"
 
-if [ -z "$DIGEST" ]; then
-  log "解析 tag ${TAG} 的镜像 digest"
-  DIGEST="$(resolve_image_digest "$TAG")"
-  valid_digest "$DIGEST" || die "无法从 GHCR 镜像 ${TAG} 解析 digest"
-fi
-IMAGE_REF="${IMAGE_REPO}@${DIGEST}"
-TAG_AND_DIGEST="${TAG}@${DIGEST}"
-
-if [ "$ROLLBACK_MODE" = "0" ]; then
-  PREV_TAG="$(current_tag)"
-  if valid_tag "$PREV_TAG" && [ "$PREV_TAG" != "$TAG" ]; then
-    PREV_DIGEST="$(reference_digest "$(current_reference)")" || true
-    if [ -z "$PREV_DIGEST" ]; then
-      log "解析部署前版本 ${PREV_TAG} 的 digest，供失败回滚使用"
-      PREV_DIGEST="$(resolve_image_digest "$PREV_TAG")" || true
-    fi
-    if valid_digest "$PREV_DIGEST"; then
-      PREV_COMPOSE="$(prepare_release "$PREV_TAG")" \
-        || die "无法生成部署前版本 ${PREV_TAG} 的回滚配置快照"
-    else
-      warn "部署前版本 ${PREV_TAG} 无法按 digest 固定，本次失败时不自动回滚"
-      PREV_TAG=""
-      PREV_DIGEST=""
-      PREV_COMPOSE=""
-    fi
-  else
-    PREV_TAG=""
-    PREV_DIGEST=""
-    PREV_COMPOSE=""
-  fi
-  log "当前版本：${PREV_TAG:-<none>}；目标版本：${TAG}"
-else
-  log "人工回滚模式：目标 ${IMAGE_REF}（配置 ${TARGET_COMPOSE}）"
-fi
-
 log "拉取已扫描镜像 ${IMAGE_REF}"
 with_retry "docker pull ${IMAGE_REF}" docker pull "$IMAGE_REF"
 compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" config --quiet
 with_retry "compose pull ${TAG_AND_DIGEST}" compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" pull "$SERVICE"
 expected_image="$(docker image inspect "$IMAGE_REF" --format '{{.Id}}')"
 
+# mkdir 互斥；进程意外退出时标记也会保留。旧配置只供核对，不自动覆盖现场。
 mkdir -p "$STATE_DIR"
-if [ -f .env ]; then
-  cp -p .env "$ENV_BACKUP_FILE"
-  ENV_BACKUP_EXISTS=1
-else
-  ENV_BACKUP_EXISTS=0
+mkdir -m 700 "$RECOVERY_DIR" || die "无法取得切换标记"
+[ "$(current_tag)" = "$previous" ] && [ "$(current_reference)" = "$previous_ref" ] || die "预检后版本记录已变化，请核验现场"
+if [ "$ROLLBACK_MODE" = "1" ]; then
+  [ -f .deploy-hold ] || die "更新冻结已解除，停止回滚"
 fi
-DEPLOY_STARTED=1
+if [ -f .env ]; then
+  cp -p .env "$RECOVERY_DIR/env.before"
+fi
 write_env "$TAG" "$IMAGE_REF"
 
+# 即使 up 返回失败，也可能已经启动过迁移。
+trap 'die "部署中断"' INT TERM
+DEPLOY_STARTED=1
 log "启动服务（等待 healthy）"
 compose_with "$TARGET_COMPOSE" "$TAG_AND_DIGEST" "$IMAGE_REF" \
   up -d --remove-orphans --wait --wait-timeout 180 "$SERVICE"
@@ -356,8 +288,11 @@ running_image="$(docker inspect "$SERVICE" --format '{{.Image}}')"
 [ "$running_image" = "$expected_image" ] \
   || die "运行镜像 (${running_image}) 与拉取镜像 (${expected_image}) 不一致"
 
-# 健康与镜像 ID 均已确认；后续清理失败不再触发回滚。
+# 健康与镜像 ID 均已确认；清除切换标记。
 DEPLOY_STARTED=0
+trap - INT TERM
+rm -f "$RECOVERY_DIR/env.before"
+rmdir "$RECOVERY_DIR"
 log "部署成功：${IMAGE_REF}"
 log "镜像 ID：${expected_image}"
 log "Compose 配置：${TARGET_COMPOSE}"

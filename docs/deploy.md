@@ -13,7 +13,7 @@ GitHub Actions (发布构建)                     个人主机（与 news 同机
 │  tag-on-main 校验              │  (Pull)    │        └─ bash scripts/deploy.sh      │
 │  typecheck + 单元测试          │            │            ├─ 目标 tag 配置快照       │
 │  单次构建 OCI 归档             │            │            ├─ digest pull → 健康检查  │
-│  Trivy CRITICAL 扫描(阻断)     │            │            └─ 失败自动回滚            │
+│  Trivy CRITICAL 扫描(阻断)     │            │            └─ 失败阻断，人工配套恢复            │
 │  Skopeo 保留 digest 推送       │            │                                       │
 │  输出 tag + digest 发布摘要    │            │ 运行: fin-trace (:3001, 127.0.0.1)     │
 └───────────────────────────────┘            │   ├─ /api/health  └─ data/ (volume)   │
@@ -35,7 +35,7 @@ GitHub Actions (发布构建)                     个人主机（与 news 同机
 | `ci.yml` | push main / PR | 质量门禁：`npm ci` → typecheck → 单元测试 → buildx OCI 构建 → 解包 OCI layout → Trivy 扫描（应用依赖 CRITICAL 阻断，与发布同一规则；不推送） |
 | `deploy.yml` | push tag `vX.Y.Z` | 发布（pull-only）：tag-on-main + 版本一致性校验 → 测试 → 单次构建 OCI 归档 → Trivy 扫描（应用依赖阻断 / OS 报告）→ Skopeo 保留 digest 推送同一归档（`:vX.Y.Z` + `:latest`，provenance/SBOM）→ 输出带 digest 与立即拉取命令的 Job Summary |
 
-> 原 `rollback.yml`（SSH 触发百度云回滚）已随百度云下线移除；回滚改为在个人主机本地执行 `scripts/deploy.sh --rollback`（见下方「回滚」节）。
+> 原 `rollback.yml`（SSH 触发百度云回滚）已随百度云下线移除；回滚改为在个人主机本地执行配套恢复流程（见下方「回滚」节）。
 
 发布质量门禁：
 
@@ -152,26 +152,18 @@ git tag vX.Y.Z main && git push origin vX.Y.Z
 
 ## 回滚
 
-在个人主机本地执行（不重新构建，使用目标 tag 的 Compose 配置快照并自动解析 digest）：
+**涉及持久化迁移的发布**（含 v3.3.0）：在打 tag 前按主机更新器互斥流程确认无人部署，创建并核实 FinTrace 专用的 `~/fin-trace/.deploy-hold`。发布前确认主机实际执行的是已审核的新脚本，不能依赖旧脚本执行途中的 git pull。预拉取并核实新旧镜像的 digest、镜像 ID 和版本，记录旧 tag、提交及配置快照。关闭流量并暂停写入，完成下文的配套备份和恢复核验后才允许切换。启动后还要检查情报模块可用性、数据库版本、业务数据和镜像 ID；仅健康检查通过不能证明迁移完整。
+
+1. 切换失败时保持冻结和流量隔离，确认部署进程已退出，核实容器已停止、无其他写入者。脚本会尝试停止 FinTrace，强制中断或停止失败时须人工确认。保留失败后的完整数据、配置、日志和 `.deploy/recovery-required/`，单独存放并限制访问。禁止直接重启旧镜像。
+2. 经批准后，从同一备份点在隔离目录恢复完整数据和配置，核对下文的检查项及旧镜像。保留失败现场，核实切换回已验证的配套目录、权限和挂载；不要把旧库与失败后的 WAL 混用。若切换后已有写入，先评估差异和可接受的数据损失。任何证据缺失都保持停机。
+3. 核对已恢复的 `.env` 中 `IMAGE_TAG` 和 `IMAGE_REFERENCE` 与旧版清单完全一致（后者为 `ghcr.io/yiwufen/fin-trace@sha256:…`）。在互斥保护下将恢复标记目录移入受保护的故障档案，再按实际清单执行下列命令。`--paired-restore-verified` 是运维对上述核验的显式确认；脚本检查冻结、版本和 digest，不代替数据验证。
 
 ```bash
 cd ~/fin-trace
-# 1. 先创建冻结标记，防止次日 03:30 定时更新把版本自动升回故障版
-touch ~/fin-trace/.deploy-hold
-
-# 2. 回滚到已知可用版本
-bash scripts/deploy.sh --tag vX.Y.Z --rollback
+bash scripts/deploy.sh --tag "$OLD_TAG" --digest "$OLD_DIGEST" --rollback --paired-restore-verified
 ```
 
-修复问题并发布新版本后，删除冻结标记恢复自动更新：
-
-```bash
-rm -f ~/fin-trace/.deploy-hold
-```
-
-- `--rollback` 表示人工回滚：使用目标 tag 的配置快照，仍执行 digest 拉取、健康检查与镜像 ID 校验；失败时不再自动重启上一版，但会恢复部署前的 `.env`，避免版本记录指向未确认版本。
-- 健康检查兼容旧镜像：优先 `/api/health`，旧版本没有该端点时回退到 `/`。
-- GHCR 保留全部历史 tag。`.env` 同时记录 `IMAGE_TAG` 与 `IMAGE_REFERENCE`；回滚后下一个正常 release 会原子更新两者，无需手动恢复。
+4. 复核实际镜像 ID、健康、情报状态、会话与关注数据后才开放流量。旧版健康检查兼容根路径。继续保留冻结，待修复版本验收和批准后再解除。重复失败须重新保全现场并验证恢复。
 
 ## 运维
 
@@ -208,15 +200,9 @@ sudo systemctl start host-auto-updater.service   # 手动立即巡检全部应�
 
 ## 数据备份
 
-```bash
-tar czf fin-trace-data-backup-$(date +%F).tar.gz -C ~/fin-trace data
-```
+在无写入者的同一时间点，将完整 `data/`（用户、设置、会话、分享和 SQLite 及其 WAL 配套文件）、实际数据库路径（如另配）、`config.json`、`.env` 与运行镜像和 Compose 快照标识一起保存到受保护的独立位置。记录校验和、属主权限、数据库版本、关键表计数和业务文件清单。在线 SQLite 备份可用于预演，不能单独保证文件与数据库一致。
 
-`data/` 自 V3.0 起含 SQLite 数据库 `intelligence.db`（WAL 模式，运行时旁边会有 `-wal` / `-shm` 文件），保存关注的公司、事件缓存、情报、已读与收藏。上面的命令会把整个目录一起打包，但服务运行中打包不保证数据库快照一致。发版或回退前需要可恢复的一致备份时，先停服务再打包，打完立即启动：
-
-```bash
-cd ~/fin-trace && docker compose stop fin-trace && tar czf ~/fin-trace-data-backup-$(date +%F).tar.gz data; docker compose start fin-trace
-```
+在隔离副本中核对校验和与清单、SQLite `integrity_check`、`foreign_key_check`、`user_version`、关键表计数和业务文件可读性，禁用外联与投递，用匹配的旧镜像验证副本。切换前保持写入暂停，禁止自动覆盖在线数据。
 
 ## 环境参考
 
@@ -258,14 +244,7 @@ cd ~/fin-trace && docker compose stop fin-trace && tar czf ~/fin-trace-data-back
 
 ### 部署失败 / 健康检查失败
 
-`scripts/deploy.sh` 会打印容器日志并自动回滚到部署前的 digest 与配置快照（仅当旧 tag 为 `vX.Y.Z`）。若自动回滚也失败，脚本会恢复部署前的 `.env`；此时仍须立即检查实际运行容器：
-
-```bash
-cd ~/fin-trace && docker compose logs --tail 100 fin-trace
-cd ~/fin-trace && docker compose ps
-```
-
-修复后重新打 tag，或先 `touch ~/fin-trace/.deploy-hold` 再本地执行 `bash scripts/deploy.sh --tag vX.Y.Z --rollback` 回滚到已知可用版本。**不要**在主机上手工 `docker compose up` 绕过脚本，否则 `.env` 与实际运行版本可能不一致。
+拉取或 Compose 校验失败时尚未启动候选容器。切换前脚本建立 `.deploy/recovery-required/`，保存原有 `.env` 副本（若存在），再写入候选配置。目录存在时拒绝后续部署和回滚；此时 `.env` 只表示尝试过的目标。即使 `up` 报错也可能已执行迁移。请按[回滚](#回滚)保全并核验现场，禁止绕过脚本执行 `compose up`。
 
 ### 历史遗留：本地 Registry（已于 2026-08 下线）
 

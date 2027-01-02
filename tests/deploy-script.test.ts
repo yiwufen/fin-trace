@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -47,6 +48,9 @@ interface Scenario {
   tag?: string;
   digest?: string;
   rollback?: boolean;
+  verified?: boolean;
+  hold?: boolean;
+  recover?: boolean;
   initialEnv?: string;
   name: string;
 }
@@ -91,11 +95,18 @@ function runDeploy(scenario: Scenario) {
     }
 
     const log = join(state, "commands.log");
+    const marker = join(dir, ".deploy", "recovery-required");
+    const schema = join(dir, "data", "schema");
+    const shares = join(dir, "data", "shares");
+    writeFileSync(schema, "V12");
+    writeFileSync(shares, "old");
+    if (scenario.hold) writeFileSync(join(dir, ".deploy-hold"), "held");
     const args = ["--tag", scenario.tag ?? "v1.2.3"];
     if (scenario.digest !== undefined) args.push("--digest", scenario.digest);
     if (scenario.rollback) args.push("--rollback");
+    if (scenario.verified) args.push("--paired-restore-verified");
     const bash = process.env.BASH ?? (process.platform === "win32" ? "C:\\Program Files\\Git\\bin\\bash.exe" : "bash");
-    const result = spawnSync(
+    const invoke = (options: string[]) => spawnSync(
       bash,
       [
         "-c",
@@ -103,7 +114,7 @@ function runDeploy(scenario: Scenario) {
         "deploy-test",
         bashPath(bin),
         bashPath(join(ROOT, "scripts", "deploy.sh")),
-        ...args,
+        ...options,
       ],
       {
         cwd: dir,
@@ -119,12 +130,35 @@ function runDeploy(scenario: Scenario) {
         },
       },
     );
+    const result = invoke(args);
+    if (scenario.recover) {
+      assert.equal(result.status, 1);
+      assert.equal(readFileSync(join(marker, "env.before"), "utf8"), scenario.initialEnv);
+      const rollback = ["--tag", "v1.2.2", "--digest", D2, "--rollback", "--paired-restore-verified"];
+      assert.equal(invoke(args).status, 1);
+      assert.equal(invoke(rollback).status, 1);
+      assert.equal(readFileSync(schema, "utf8"), "V14");
+      assert.equal(readFileSync(shares, "utf8"), "new");
+      // 模拟经授权的离线配套恢复，保留失败现场。
+      renameSync(join(dir, "data"), join(state, "failed-data"));
+      mkdirSync(join(dir, "data"));
+      writeFileSync(schema, "V12");
+      writeFileSync(shares, "old");
+      copyFileSync(join(marker, "env.before"), join(dir, ".env"));
+      renameSync(marker, join(state, "failed-switch"));
+      const recovered = invoke(rollback);
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.equal(readFileSync(join(state, "failed-data", "schema"), "utf8"), "V14");
+      assert.equal(readFileSync(join(dir, ".deploy-hold"), "utf8"), "held");
+    }
     const commits = {
       v2: git(dir, "rev-parse", "v1.2.2^{commit}"),
       v3: git(dir, "rev-parse", "v1.2.3^{commit}"),
     };
     return {
       dir,
+      blocked: existsSync(marker),
+      schema: readFileSync(schema, "utf8"),
       status: result.status,
       stdout: result.stdout,
       stderr: result.stderr,
@@ -189,6 +223,7 @@ await test("正常发布按 digest 拉取并使用目标 tag 的配置", () => {
     initialEnv: `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\n`,
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.blocked, false);
   assert.ok(result.env.includes(`IMAGE_TAG=v1.2.3\n`));
   assert.ok(result.env.includes(`IMAGE_REFERENCE=${REPO}@${D3}`));
   assert.ok(linesContaining(result.log, `docker pull ${REPO}@${D3}`).length === 1);
@@ -217,40 +252,64 @@ await test("镜像拉取重试耗尽时部署失败且不改动 .env", () => {
   assert.notEqual(result.status, 0);
   assert.equal(linesContaining(result.log, `docker pull ${REPO}@${D3}`).length, 3);
   assert.equal(result.env, initialEnv);
+  assert.equal(result.blocked, false);
+  assert.equal(result.schema, "V12");
   assert.equal(linesContaining(result.log, "command=up").length, 0);
 });
-await test("健康检查失败后用旧 digest 和旧配置自动回滚", () => {
-  const result = runDeploy({
-    name: "health_fail_target",
-    digest: D3,
-    initialEnv: `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\n`,
+const oldEnv = `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\n`;
+const newEnv = `IMAGE_TAG=v1.2.3\nIMAGE_REFERENCE=${REPO}@${D3}\n`;
+
+for (const name of ["health_fail_target", "up_fail_all", "wrong_image"]) {
+  await test(`${name}：保留迁移现场，停止目标且不启动旧镜像`, () => {
+    const result = runDeploy({ name, digest: D3, initialEnv: oldEnv });
+    assert.equal(result.status, 1);
+    assert.equal(result.schema, "V14");
+    assert.equal(result.blocked, true);
+    assert.equal(result.env, newEnv);
+    assert.equal(linesContaining(result.log, "command=up").length, 1);
+    assert.equal(linesContaining(result.log, "command=stop").length, 1);
+    assert.ok(!result.log.includes("older-start"));
   });
-  assert.notEqual(result.status, 0);
-  assert.ok(result.env.includes("IMAGE_TAG=v1.2.2"));
-  assert.ok(result.env.includes(`IMAGE_REFERENCE=${REPO}@${D2}`));
+}
+
+await test("禁止普通降级、未冻结、未确认、缺少 digest 或与配套版本不符的回滚", () => {
+  const approved = { name: "success", tag: "v1.2.2", digest: D2, rollback: true, verified: true, hold: true, initialEnv: oldEnv };
+  for (const options of [
+    { rollback: false, verified: false, initialEnv: newEnv }, { hold: false }, { verified: false },
+    { digest: undefined }, { digest: D3 }, { initialEnv: newEnv },
+    { rollback: false, verified: false, digest: D3 },
+  ]) {
+    const result = runDeploy({ ...approved, ...options });
+    assert.equal(result.status, 1);
+    assert.equal(linesContaining(result.log, "command=up").length, 0);
+  }
+});
+
+await test("失败阻断重试，经配套恢复后才用旧 digest 和旧配置启动", () => {
+  const result = runDeploy({ name: "health_fail_target", digest: D3, initialEnv: oldEnv, hold: true, recover: true });
+  assert.equal(result.env, oldEnv);
+  assert.equal(result.blocked, false);
+  assert.deepEqual(linesContaining(result.log, "older-start"), ["older-start V12 old"]);
   const contexts = linesContaining(result.log, "command=up");
   assert.equal(contexts.length, 2);
-  assert.ok(contexts[0].includes(`.deploy/releases/${result.v3}/docker-compose.yml`));
   assert.ok(contexts[1].includes(`.deploy/releases/${result.v2}/docker-compose.yml`));
   assert.ok(contexts[1].includes(`IMAGE_TAG=v1.2.2@${D2}`));
 });
 
-await test("旧版人工回滚解析 digest 并兼容根路径健康检查", () => {
-  const result = runDeploy({
-    name: "legacy_health",
-    tag: "v1.2.2",
-    rollback: true,
-    initialEnv: `IMAGE_TAG=v1.2.3\nIMAGE_REFERENCE=${REPO}@${D3}\n`,
-  });
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.ok(result.env.includes("IMAGE_TAG=v1.2.2"));
-  assert.ok(result.env.includes(`IMAGE_REFERENCE=${REPO}@${D2}`));
-  assert.ok(linesContaining(result.log, `docker pull ${REPO}:v1.2.2`).length === 1);
-  assert.ok(linesContaining(result.log, `docker pull ${REPO}@${D2}`).length === 1);
-  assert.ok(linesContaining(result.log, "curl http://127.0.0.1:3001/").length > 0);
-  const contexts = linesContaining(result.log, "command=up");
-  assert.equal(contexts.length, 1);
-  assert.ok(contexts[0].includes(`.deploy/releases/${result.v2}/docker-compose.yml`));
+await test("人工回滚启动失败仍阻断，不能重启另一版本", () => {
+  const result = runDeploy({ name: "up_fail_all", tag: "v1.2.2", digest: D2,
+    rollback: true, verified: true, hold: true, initialEnv: oldEnv });
+  assert.equal(result.status, 1);
+  assert.equal(result.blocked, true);
+  assert.equal(linesContaining(result.log, "command=up").length, 1);
+  assert.equal(linesContaining(result.log, "command=stop").length, 1);
+});
+
+await test("已确认恢复的旧镜像兼容根路径健康检查", () => {
+  const result = runDeploy({ name: "legacy_health", tag: "v1.2.2", digest: D2,
+    rollback: true, verified: true, hold: true, initialEnv: oldEnv });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.log.includes("curl http://127.0.0.1:3001/"));
 });
 
 await test("Compose 校验失败不修改 .env", () => {
@@ -258,14 +317,9 @@ await test("Compose 校验失败不修改 .env", () => {
   const result = runDeploy({ name: "config_fail_target", digest: D3, initialEnv });
   assert.notEqual(result.status, 0);
   assert.equal(result.env, initialEnv);
+  assert.equal(result.blocked, false);
+  assert.equal(result.schema, "V12");
   assert.equal(linesContaining(result.log, "command=up").length, 0);
-});
-
-await test("自动回滚也失败时恢复部署前 .env", () => {
-  const initialEnv = `IMAGE_TAG=v1.2.2\nIMAGE_REFERENCE=${REPO}@${D2}\nCUSTOM=value\n`;
-  const result = runDeploy({ name: "up_fail_all", digest: D3, initialEnv });
-  assert.notEqual(result.status, 0);
-  assert.equal(result.env, initialEnv);
 });
 
 await test("正常发布缺少 digest 时在预检阶段拒绝", () => {
@@ -273,6 +327,8 @@ await test("正常发布缺少 digest 时在预检阶段拒绝", () => {
   const result = runDeploy({ name: "success", initialEnv });
   assert.notEqual(result.status, 0);
   assert.equal(result.env, initialEnv);
+  assert.equal(result.blocked, false);
+  assert.equal(result.schema, "V12");
   assert.equal(linesContaining(result.log, "command=up").length, 0);
 });
 

@@ -90,7 +90,7 @@ push tag vX.Y.Z ─→ tag/版本校验       host-auto-updater.timer (每日 03
                     解包扫描 OCI layout   git pull origin main（同步部署脚本）
                     Skopeo 保留 digest    bash scripts/deploy.sh --tag --digest
                     推送同一归档到 GHCR    目标 tag 快照 + digest pull + up -d --wait
-                                          /api/health + 镜像 ID 校验（失败自动回滚）
+                                          /api/health + 镜像 ID 校验（失败阻断，人工配套恢复）
 push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy）
 
 镜像: ghcr.io/yiwufen/fin-trace@sha256:...（:vX.Y.Z 与 :latest 指向同一 digest，package public，provenance/SBOM）
@@ -108,8 +108,8 @@ push main / PR ─→ CI 质量门禁（typecheck + tests + 镜像构建 + Trivy
 - **宿主机端口只绑 127.0.0.1** — 禁止直接暴露 3001；默认接入共享外部入口网络 `edge-net`（`edge-caddy` / `edge-cloudflared` 在 `~/edge/`；与 `knowledge-net` 的 Neo4j 隔离，同时可经 `edge-net` 直连 `http://knowledge-mcp:8000/mcp`；需要时可通过 `.env` 的 `INGRESS_NETWORK` 覆盖）
 - **容器加固** — read-only rootfs + `/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、json-file 日志轮转（10m×5）、内存/CPU/PID 限制；运行时镜像移除 npm/corepack（Trivy 会扫描其捆绑依赖，曾因此阻断发布）
 - **CI 质量门禁** — PR/push main 运行 typecheck + 单元测试 + 镜像构建 + Trivy 扫描（应用依赖 CRITICAL 且有修复即阻断，与发布同一规则）；tag 发布单次构建 OCI 归档 → Trivy（应用依赖阻断，OS 包 CRITICAL 报告）→ 通过后原样推送 GHCR（SBOM/provenance）；Dependabot 每周提依赖更新 PR（`.github/dependabot.yml`）
-- **部署脚本统一入口** — `scripts/deploy.sh`：预检 → 目标 tag 配置快照 → digest pull → compose 校验/拉取 → `up -d --wait` → `/api/health` → 镜像 ID 校验；失败自动回滚到部署前的 digest 与配置快照
-- **本地回滚 + 冻结保护** — 个人主机执行 `touch ~/fin-trace/.deploy-hold && bash scripts/deploy.sh --tag <旧版> --rollback`（`.deploy-hold` 防止次日定时任务自动升级回去，问题修复后删除）
+- **部署脚本统一入口** — `scripts/deploy.sh`：预检 → 目标 tag 配置快照 → digest pull → compose 校验/拉取 → `up -d --wait` → `/api/health` → 镜像 ID 校验；切换失败保留现场并阻断重试，按 docs/deploy.md 验证配套恢复
+- **本地回滚 + 冻结保护** — 个人主机先冻结 FinTrace，按 docs/deploy.md 核验配套数据恢复后，以旧 tag、digest 和 `--rollback --paired-restore-verified` 回滚（`.deploy-hold` 防止次日定时任务自动升级回去，问题修复后删除）
 - 完整部署文档：`docs/deploy.md`
 - `config.json` — runtime configuration (gitignored; see `config.example.json`，首次启动会自动生成)
 - `data/` — runtime data: sessions, `settings.json`（含 admin_token/invite_codes）, `users.json`, share tokens (gitignored)
