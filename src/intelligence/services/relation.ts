@@ -7,7 +7,7 @@ import type { IntelligenceDatabase } from "../db/database.js";
 import {
   addRelationEvidence, attachPath, deleteSyncCursor, ensureEntity, getEntity, getSyncCursor,
   isRelationWatchedByAnyActiveUser, listCooccurringEntities, listEventsForEntity,
-  getEventsByKuIds, listIndirectEventKeys, listExplicitRelationsFrom, listExplicitRelationsTo,
+  getEventsByKuIds, indirectSequence, listIndirectEventKeys, saveIndirectProgress, listExplicitRelationsFrom, listExplicitRelationsTo,
   listRelationsForEntity, listWatchPreferences, upsertIntelligenceItem,
   upsertRelation, upsertSyncCursor,
 } from "../db/repositories.js";
@@ -812,16 +812,17 @@ export async function syncRelations(
   return deps.db.transaction(() => {
     const limit = 200;
     const lookbackMs = config.sync.lookback_days * DAY_MS;
+    const baseline = indirectSequence(deps.db, "indirect_baseline");
+    const through = indirectSequence(deps.db, "indirect_seq");
     const windows = watchedRelations.flatMap((relation) => {
       const actor = relation.from_id === entity.id ? relation.to_id : relation.from_id;
       if (!relatedEntityMap.has(actor)) return [];
       const scope = localScope(relation);
       const progress = getSyncCursor(deps.db, scope);
-      const since = progress?.last_sync_at ?? relation.last_sync_at ?? now - lookbackMs;
-      if (now < since) return [];
-      return [{ relation: relation.id, actor, scope, since, after: progress?.cursor ?? null }];
+      if (progress && now < progress.last_sync_at) return [];
+      return [{ relation: relation.id, actor, scope, after: progress?.indirect_seq ?? baseline }];
     });
-    const keys = listIndirectEventKeys(deps.db, windows, now, limit + 1);
+    const keys = listIndirectEventKeys(deps.db, windows, limit + 1);
     const hasMore = keys.length > limit;
     if (hasMore) keys.pop();
     const boundary = keys.at(-1);
@@ -834,7 +835,7 @@ export async function syncRelations(
       const page = keys.slice(offset, offset + 50);
       const ids = page.map((key) => key.ku_id);
       const events = getEventsByKuIds(deps.db, ids);
-      const edges = new Map(page.map((key) => [key.ku_id, new Set<string>(JSON.parse(key.matched_edges))]));
+      const edges = new Map(page.map((key) => [key.ku_id, key.edges]));
       const batch = matchIndirectEvents(deps, entity, watchedRelations, relatedEntityMap, events, edges, now, lookbackMs);
       skipped += batch.skipped;
       createdItemIds.push(...batch.createdItemIds);
@@ -842,19 +843,8 @@ export async function syncRelations(
 
     if (hasMore) limitations.add("关联预警仍有积压，下轮从已处理的事件继续");
     for (const window of windows) {
-      if (hasMore && boundary) {
-        // 不回退已有进度（不同关系的起点可能不同）；与 SQLite BINARY 的字节序一致。
-        if (boundary.first_seen_at < window.since) continue;
-        if (boundary.first_seen_at === window.since && (window.after === null ||
-          Buffer.compare(Buffer.from(boundary.ku_id), Buffer.from(window.after)) <= 0)) continue;
-        upsertSyncCursor(deps.db, {
-          scope_key: window.scope, endpoint: "local:indirect", cursor: boundary.ku_id,
-        }, boundary.first_seen_at);
-      } else {
-        // null 表示该毫秒已扫完。通用 upsert 会保留旧游标，先在同一事务内清除续扫键。
-        if (window.after !== null) deleteSyncCursor(deps.db, window.scope);
-        upsertSyncCursor(deps.db, { scope_key: window.scope, endpoint: "local:indirect", cursor: null }, now);
-      }
+      const end = hasMore && boundary ? boundary.seq : through;
+      saveIndirectProgress(deps.db, window.scope, Math.max(window.after, end), now);
     }
     return {
       relations: watchedRelations.length, newItems: createdItemIds.length, createdItemIds,
@@ -934,6 +924,9 @@ function matchIndirectEvents(
       return (b.relation.confidence ?? 0) - (a.relation.confidence ?? 0);
     });
 
+    // 已投递的卡片保留首次命中时的路径、说明和用户状态；不因重扫追加路径或再通知。
+    if (deps.db.get("SELECT 1 FROM intelligence_items WHERE target_entity_id=? AND event_id=? AND kind='indirect'",
+      entity.id, event.ku_id)) continue;
     const primary = matches[0];
     const alertMeta = buildIndirectAlertMeta({
       target: entity,
