@@ -4,7 +4,7 @@
 import { strict as assert } from "node:assert";
 import { openIntelligenceDatabase } from "../../src/intelligence/db/database.js";
 import {
-  addRelationEvidence, attachPath, ensureEntity, listRelationsForEntity, touchRelationSync,
+  addRelationEvidence, attachPath, deleteSyncCursor, ensureEntity, listRelationsForEntity, touchRelationSync,
   upsertEvent, upsertEventParticipant, upsertIntelligenceItem, upsertRelation,
 } from "../../src/intelligence/db/repositories.js";
 import { classifyUnit, syncRelations } from "../../src/intelligence/services/relation.js";
@@ -163,6 +163,8 @@ await test("无业务信号的关联事件不生成间接情报", async () => {
 await test("明确供应关系 + 相关事件生成间接线索并保留路径", async () => {
   const rel = db.get<{ id: string }>("SELECT id FROM relations WHERE from_id = ? AND to_id = ? AND type = 'supplier'", b.id, a.id);
   assert.ok(rel);
+  // 此用例复用上一用例的数据库，模拟尚无分方向游标的旧库。
+  deleteSyncCursor(db, `local:indirect:${a.id}:${rel!.id}`);
   touchRelationSync(db, rel!.id, now - 2 * 86_400_000);
   upsertEvent(db, {
     ku_id: "ku_supply_hit", event_type: "sanction", summary: "乙公司供应合同受到监管处罚",
